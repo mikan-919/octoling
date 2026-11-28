@@ -29,6 +29,8 @@ pub struct Params {
     pub seed: u64,
     /// 最初のトークンをこの中から選ぶ。tool_choice の required で、本文ではなく関数名から書き始めさせる
     pub first_tokens: Option<Vec<u32>>,
+    /// stop になったら生成をやめる。文字列または配列はすべて。空の文字列は除く
+    pub stop: Vec<String>,
 }
 
 /// tool_choice の指定
@@ -52,6 +54,27 @@ fn parse_tool_choice(v: &Value) -> Result<ToolChoice, String> {
             Some(name) if !name.is_empty() => Ok(ToolChoice::Named(name.to_string())),
             _ => Err("tool_choice は auto・none・required・関数の指定".into()),
         },
+    }
+}
+
+/// stop の指定。文字列または配列。空の文字列は除く
+fn parse_stop(v: &Value) -> Result<Vec<String>, String> {
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) if !s.is_empty() => Ok(vec![s.as_str().to_string()]),
+        Value::String(_) => Ok(Vec::new()),
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    Value::String(s) if !s.is_empty() => out.push(s.as_str().to_string()),
+                    Value::String(_) => {}
+                    _ => return Err("stop は文字列または文字列の配列".into()),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("stop は文字列または文字列の配列".into()),
     }
 }
 
@@ -253,13 +276,19 @@ impl Engine {
         self.remember(prompt, false);
         let t0 = std::time::Instant::now();
 
-        let mut out = Out { mode: if prompt.last() == Some(&self.sp.invoke_tool) { Mode::Tool } else { Mode::None }, pending: vec![] };
+        let mut out = Out {
+            mode: if prompt.last() == Some(&self.sp.invoke_tool) { Mode::Tool } else { Mode::None },
+            pending: vec![],
+            hold: String::new(),
+            stops: p.stop.clone(),
+            stop_matched: false,
+        };
         let (mut n, mut steps, mut t_draft, mut t_verify) = (0, 0, 0f64, 0f64);
         let greedy = p.temperature <= 0.0 || p.top_k == 1;
         let mut rng = p.seed | 1;
         // if let で self.draft を借りたままにすると、中の self.emit を呼べない
         #[allow(clippy::unnecessary_unwrap)]
-        let finish = if self.draft.is_some() {
+        let mut finish = if self.draft.is_some() {
             // 投機的デコード: 下書きをまとめて検証し、本体の分布から選んだトークンと一致した先頭までを受け入れる。
             // 1行ごとの選び方は1トークンずつ生成するときと同じなので、出力の分布は変わらない
             let mut next = sample(&logits, p, &mut rng);
@@ -323,7 +352,14 @@ impl Engine {
                 self.cached.push(t);
             }
         };
-        self.flush(&mut out.pending, out.mode, true, &mut on);
+        if out.stop_matched {
+            out.pending.clear();
+            out.hold = String::new();
+        }
+        self.flush(&mut out, true, &mut on);
+        if out.stop_matched {
+            finish = "stop";
+        }
         let dt = t0.elapsed().as_secs_f64();
         let spec = if steps > 0 {
             let k = 1e3 / steps as f64;
@@ -371,50 +407,117 @@ impl Engine {
     }
 
     /// 生成したトークン t を断片として渡す。特殊トークンで、思考と本文のどちらを書いているかが切り替わる。
-    /// 受け手が止めたら false
+    /// 受け手が止めたら false。stop に当て付けられたら false
     fn emit(&self, t: u32, out: &mut Out, on: &mut impl FnMut(Piece) -> bool) -> bool {
         if t >= 199998 {
             let ok = if matches!(out.mode, Mode::Tool) {
                 let s = self.tok.decode(&out.pending, false).unwrap();
                 out.pending.clear();
+                out.hold.clear();
                 on(Piece::Tool(s))
             } else {
-                self.flush(&mut out.pending, out.mode, true, on)
+                self.flush(out, true, on)
             };
             out.mode = match t {
                 _ if t == self.sp.thinking => Mode::Thinking,
                 _ if t == self.sp.invoke_tool => Mode::Tool,
                 _ if t == self.sp.end_message || t == self.sp.model => Mode::None,
-                _ => Mode::Text, // <|content_text|> と、本文として扱うその他の内容
+                _ => Mode::Text, //  と、本文として扱うその他の内容
             };
             ok
         } else {
             out.pending.push(t);
-            matches!(out.mode, Mode::Tool) || self.flush(&mut out.pending, out.mode, false, on)
+            matches!(out.mode, Mode::Tool) || self.flush(out, false, on)
         }
     }
 
-    /// まだ渡していないトークンを文字列にして渡す。UTF-8 の途中で切れている間は (force でなければ) 待つ
-    fn flush(&self, pending: &mut Vec<u32>, mode: Mode, force: bool, on: &mut impl FnMut(Piece) -> bool) -> bool {
-        if pending.is_empty() {
-            return true;
+    /// まだ渡していないトークンと hold の文字列を文字列にして渡す。UTF-8 途中の切れは待つ (force でなければ)。
+    /// stop に当て付けたら止める (戻り値 false)
+    fn flush(&self, out: &mut Out, force: bool, on: &mut impl FnMut(Piece) -> bool) -> bool {
+        if matches!(out.mode, Mode::Tool) {
+            return true; // Tool 模式の途中の断片は捨てる (emit が Tool 文を送る)
         }
-        let s = self.tok.decode(pending, false).unwrap();
-        if !force && s.contains('\u{FFFD}') {
-            return true;
-        }
-        pending.clear();
-        match mode {
-            Mode::Thinking => on(Piece::Thinking(s)),
-            Mode::Text => on(Piece::Text(s)),
-            Mode::None | Mode::Tool => true, // 途中で切れたツール呼び出しは捨てる
+        let ok = if out.pending.is_empty() {
+            if force && !out.hold.is_empty() {
+                let s = out.hold.clone();
+                out.hold.clear();
+                match out.mode {
+                    Mode::Thinking => on(Piece::Thinking(s)),
+                    Mode::Text => on(Piece::Text(s)),
+                    Mode::None => true,
+                    Mode::Tool => true,
+                }
+            } else {
+                true
+            }
+        } else {
+            let s = self.tok.decode(&out.pending, false).unwrap();
+            if !force && s.contains('\u{FFFD}') {
+                return true;
+            }
+            out.pending.clear();
+            let (emitted, new_hold, matched) = flush_piece(&out.hold, &s, &out.stops, force);
+            out.stop_matched |= matched;
+            out.hold = new_hold;
+            let mode = out.mode;
+            if !emitted.is_empty() {
+                match mode {
+                    Mode::Thinking => on(Piece::Thinking(emitted)),
+                    Mode::Text => on(Piece::Text(emitted)),
+                    Mode::None => true,
+                    Mode::Tool => true,
+                }
+            } else {
+                true
+            }
+        };
+        if out.stop_matched { false } else { ok }
+    }
+}
+/// デコード済みの断片を Stop に当てるために返す: (emitted, new_hold, stop_matched)
+/// force でないとき、FFFD を含む断片は何も出さない（途中の UTF-8 は待つ）
+fn flush_piece(hold: &str, decoded: &str, stops: &[String], force: bool) -> (String, String, bool) {
+    if !force && decoded.contains('\u{FFFD}') {
+        // 途中で切れた UTF-8 のまま待たせる
+        return (String::new(), hold.to_string(), false);
+    }
+    let s = hold.to_string() + decoded;
+    // いずれかの stop に当たる場合: 当たる位置までの文字列を出し、stop_matched にする
+    let mut pos = usize::MAX;
+    for stop in stops {
+        if let Some(p) = s.find(stop)
+            && p < pos
+        {
+            pos = p;
         }
     }
+    if pos < usize::MAX {
+        return (s[..pos].to_string(), String::new(), true);
+    }
+    if force {
+        return (s, String::new(), false);
+    }
+    // stop の途中の部分を待たせる: stop の前半分に当たる末尾の部分を hold に留す
+    let mut cut = 0;
+    for stop in stops {
+        for k in 1..stop.len() {
+            if stop.is_char_boundary(k) && s.ends_with(&stop[..k]) {
+                cut = cut.max(k);
+            }
+        }
+    }
+    if cut == 0 {
+        return (s, String::new(), false);
+    }
+    (s[..s.len() - cut].to_string(), s[s.len() - cut..].to_string(), false)
 }
 
 struct Out {
     mode: Mode,
     pending: Vec<u32>,
+    hold: String,
+    stops: Vec<String>,
+    stop_matched: bool,
 }
 
 /// allowed にない位置を -∞ にして、最初のトークンを allowed の中から選ばせる
@@ -680,6 +783,10 @@ fn chat(engine: &mut Engine, req: &Value, s: &mut TcpStream) -> std::io::Result<
         _ => None,
     };
     let num = |k: &str| req[k].as_f64();
+    let stop = match parse_stop(&req["stop"]) {
+        Ok(s) => s,
+        Err(e) => return respond(s, 400, &err_json(&e)),
+    };
     let params = Params {
         max_tokens: num("max_completion_tokens").or(num("max_tokens")).map_or(engine.gpu.max_ctx(), |n| n as usize),
         temperature: num("temperature").unwrap_or(1.0) as f32,
@@ -687,6 +794,7 @@ fn chat(engine: &mut Engine, req: &Value, s: &mut TcpStream) -> std::io::Result<
         top_k: num("top_k").unwrap_or(0.0) as usize,
         seed: req["seed"].as_u64().unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64),
         first_tokens,
+        stop,
     };
     let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let id = format!("chatcmpl-{created}{:x}", params.seed & 0xffffff);
@@ -840,5 +948,52 @@ mod tests {
         // 改行のない行を上限より多く送っても、読む量は上限で止まる
         let (m, _, _) = read_sent(vec![b'a'; 2 * (MAX_HEAD + MAX_BODY)]).unwrap();
         assert_eq!(m.len(), MAX_HEAD + MAX_BODY);
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn parse_stop_handles_string_and_array() {
+        assert_eq!(parse_stop(&Value::Null).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_stop(&json!("")).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_stop(&json!("END")).unwrap(), vec!["END".to_string()]);
+        assert_eq!(parse_stop(&json!(["", "A", "B"])).unwrap(), vec!["A".to_string(), "B".to_string()]);
+        assert!(parse_stop(&json!({"a": 1})).is_err());
+        assert!(parse_stop(&json!(["ok", 1])).is_err());
+    }
+
+    #[test]
+    fn flush_piece_detects_stop() {
+        // stop に当たると: その位置までを出し、stop_matched にする
+        let (emitted, hold, matched) = flush_piece("", "abc END def", &["END".to_string()], false);
+        assert_eq!(emitted, "abc ");
+        assert_eq!(hold, "");
+        assert!(matched);
+        // 途中で待てる長の proper prefix も待たせる
+        let (emitted, hold, matched) = flush_piece("", "abc E", &["END".to_string()], false);
+        assert_eq!(emitted, "abc ");
+        assert_eq!(hold, "E");
+        assert!(!matched);
+        // force では全文を出る
+        let (emitted, _hold, matched) = flush_piece("", "abc END", &["END".to_string()], true);
+        assert_eq!(emitted, "abc ");
+        assert!(matched);
+    }
+
+    #[test]
+    fn flush_piece_nonforce_waits_on_fffd() {
+        // UTF-8 途中で切れた断片なら、待たせて何も出さない
+        let (emitted, hold, matched) = flush_piece("k", "\u{FFFD}", &["END".to_string()], false);
+        assert_eq!(emitted, "");
+        assert_eq!(hold, "k");
+        assert!(!matched);
+        // hold と組み合わせて proper prefix を待たせる
+        let (emitted, hold, matched) = flush_piece("abc", "E", &["END".to_string()], false);
+        assert_eq!(emitted, "abc");
+        assert_eq!(hold, "E");
+        assert!(!matched);
     }
 }
