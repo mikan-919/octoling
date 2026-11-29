@@ -3,6 +3,16 @@ name = "octoling"
 version = "0.2.0"
 license = "MIT"
 edition = "2024"
+description = "Inference engine for Thinking Machines Lab's Inkling-2 Mini on a single NVIDIA GPU"
+repository = "https://github.com/mikan-919/octoling"
+homepage = "https://github.com/mikan-919/octoling"
+documentation = "https://docs.rs/octoling"
+keywords = ["inference", "llm", "cuda", "gpu", "rust"]
+categories = ["artificial-intelligence"]
+readme = "README.md"
+authors = ["mikan-919"]
+# 開発のみに使うファイル。重み (models/) も .gitignore にあるため自動で除外される
+exclude = [".github/**", ".cargo/config.toml", "rustfmt.toml", "flake.nix", "flake.lock", "prompt.txt", "prompt_eng.txt"]
 
 [dependencies]
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13030", "dynamic-loading"] }
