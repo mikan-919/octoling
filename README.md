@@ -92,7 +92,7 @@ prefill の expert の計算を int8 にした commit cd7fe40 では、prefill �
 - DFlash2 の suffix drafter / window rule — octoling の DFlash2（`src/gpu/dflash2.rs`）が suffix drafter 未使用。検証要。
 - DSpark の slot placement — 小カード（<24 GiB）向けの slot cap。検証要。
 - Route tail skip（`STRATA_ROUTE_TAIL_SKIP`）— rank=7 default で品質影響あり想定。デフォルト off の opt-in のみ検討。
-- 4-row CPU expert（`STRATA_DOT_X4`）— ≥2 tokens の検証で効く。**ソース変更済み**：`src/kernels.rs` に `dot_4x4`（4 行 x 4 トークン）を追加し、`src/model.rs` の `block_gemm` で `OCTO_DOT_X4` 設定時に 4-row パスを使う。検証・計測は実機で行う。
+- 4-row CPU expert（`STRATA_DOT_X4`）— ≥2 tokens の検証で効く。**ソース変更済み**：`src/kernels.rs` に `dot_4x4`（4 行 x 4 トークン）を追加し、`src/model.rs` の `block_gemm` で `OCTO_DOT_X4` 設定時に 4-row パスを使う。**実測（32-token 英文プロント / SQ-10 / RTX 5060 Ti）**：`octoling bench` ベース prefill 83 ms（386.0 tok/s）・生成 128 token 98.6 tok/s、`OCTO_DOT_X4=1` prefill 81 ms（394.1 tok/s）・生成 99.5 tok/s。`spec_bench`（`OCTO_CTX=16384` `OCTO_DRAFT=dspark`）：ベース 99.2 tok/s（accepted 1.72/step, 送 2.33/step）、`OCTO_DOT_X4=1` 99.4 tok/s（同一）、first diff at 35（greedy 150924 vs spec 168243, top-2 gap 0.05507）は不変。
 
 **見送り / すでに実装済み**
 - Tool result に tool name を付ける（0.2.22）— octoling の `serve.rs` で tool name はすでに `name` フィールドで返却済み。
