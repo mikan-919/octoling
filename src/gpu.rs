@@ -909,7 +909,18 @@ impl Gpu {
             && let Some(gs) = self.graphs.borrow().get(&key)
         {
             if t == 1 {
-                gs[0].launch().unwrap();
+                if self.cpu.layers[MXFP8_FROM].experts.gg.is_some() {
+                    // GGUF expert は recording 時に層ごとでグラフを切っているので、
+                    // 再生でも切れ目で CPU MoE をはさんで全グラフを launch する
+                    for (i, g) in gs.iter().enumerate() {
+                        g.launch().unwrap();
+                        if i + 1 < gs.len() {
+                            self.cpu_moe(MXFP8_FROM + i, 1);
+                        }
+                    }
+                } else {
+                    gs[0].launch().unwrap();
+                }
                 self.serve_host();
                 return;
             }
