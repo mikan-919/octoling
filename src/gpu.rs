@@ -1419,9 +1419,30 @@ impl Gpu {
     /// 層 li (20 + li 層) の MoE。選ばれた expert のうち枠にあって中身が届いているものを GPU に頼み (route)、残りを同時に CPU で計算して y に書く。
     /// そのあと、CPU で計算した expert のうち選ばれた回数の多いものを、空いた枠か回数の最も少ない枠へ送ると決める。
     /// 転送は、CPU の計算と主記憶の帯域を取り合わず、GPU がまだ枠を読んでいるかもしれないので、このトークンのグラフが終わってから出す
+    /// (デバッグ) OCTO_GPU_DUMP に、CPU の OCTO_DUMP と同じ形式で MoE の入力 h と route を書く。
+    /// 層 (u32)、h [D] (f32)、expert [8] (u32)、重み [8] (f32) の繰り返し。
+    fn gpu_dump(li: usize, h: &[f32], sel: &[usize], wts: &[f32]) {
+        use std::io::Write;
+        static F: std::sync::LazyLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::LazyLock::new(|| {
+            std::env::var_os("OCTO_GPU_DUMP")
+                .map(|p| std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).expect("OCTO_GPU_DUMP のファイルを作れない"))))
+        });
+        if let Some(f) = &*F {
+            let mut b = (li as u32).to_le_bytes().to_vec();
+            h.iter().for_each(|x| b.extend(x.to_le_bytes()));
+            sel.iter().for_each(|&e| b.extend((e as u32).to_le_bytes()));
+            wts.iter().for_each(|x| b.extend(x.to_le_bytes()));
+            f.lock().unwrap().write_all(&b).unwrap();
+        }
+    }
+
     fn host_layer(&self, li: usize, h: &[f32], gg: bool) {
         if gg {
             // GGUF expert は枠に積めないので、CPU で MoE 全体を計算して y だけを渡す
+            if std::env::var_os("OCTO_GPU_DUMP").is_some() {
+                let (sel, wts) = self.cpu.route(&self.cpu.layers[li], h);
+                Self::gpu_dump(li, h, &sel, &wts);
+            }
             let y = self.cpu.moe(&self.cpu.layers[li], h);
             unsafe {
                 std::ptr::copy_nonoverlapping(y.as_ptr(), self.hx_at::<f32>(li, HX_Y), D);
