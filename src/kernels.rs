@@ -103,7 +103,6 @@ pub fn dot_2x4(w: [&[f32]; 2], x: [&[f32]; 4]) -> [[f32; 4]; 2] {
     }
 }
 
-
 /// 4本の w と4本の x の、16通りの内積。読み込み20回で FMA 16回を回し、16本の独立な積和で FMA の待ち時間を埋める。
 /// `OCTO_DOT_X4` を設定したときだけ block_gemm で使われる。
 pub fn dot_4x4(w: [&[f32]; 4], x: [&[f32]; 4]) -> [[f32; 4]; 4] {
@@ -212,12 +211,7 @@ mod tests {
     fn dot_4x4_matches_scalar() {
         let x4: Vec<Vec<f32>> = (0..4).map(|_i| rand_x(2048)).collect();
         let w4: Vec<Vec<f32>> = (0..4).map(|_i| rand_x(2048)).collect();
-        let mut want: [[f32; 4]; 4] = [
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-        ];
+        let mut want: [[f32; 4]; 4] = [[0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]];
         for r in 0..4 {
             for j in 0..4 {
                 want[r][j] = (0..2048).map(|i| w4[r][i] * x4[j][i]).sum();
