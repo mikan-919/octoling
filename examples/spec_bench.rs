@@ -51,11 +51,7 @@ fn main() {
             } else {
                 d.as_mut().unwrap().reset();
             }
-            let mut next = if suffix_mode {
-                argmax(&g.prefill(p))
-            } else {
-                argmax(&g.prefill_with(p, |g, c| d.as_mut().unwrap().add_ctx(g, c)))
-            };
+            let mut next = if suffix_mode { argmax(&g.prefill(p)) } else { argmax(&g.prefill_with(p, |g, c| d.as_mut().unwrap().add_ctx(g, c))) };
             if let Some(f) = &force {
                 next = f[0];
             }
