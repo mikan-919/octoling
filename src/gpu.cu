@@ -3654,12 +3654,26 @@ __device__ __forceinline__ int gg_group_bytes(unsigned ty) {
 __device__ __forceinline__ float gg_row(unsigned ty, const u8* w, const u8* tab, int row_bytes, const float* x, int n, int lane) {
     int gb = gg_group_bytes(ty);
     float acc = 0.f;
-    for (int g = 0; g < n / 256; g++) {
+    int groups = n / 256;
+    for (int g = 0; g < groups; g++) {
         float v[8];
         gg_lane8(ty, w + (size_t)g * gb, tab, lane, v);
         const float* xx = x + g * 256 + lane * 8;
         #pragma unroll
         for (int j = 0; j < 8; j++) acc += v[j] * xx[j];
+    }
+    // down の FF=1152 は 256 の倍数ではない。Q2_0 / IQ4_NL はブロックが 64 / 32 なので、
+    // 最後の 128 要素を読まないと重みの 1 割が欠ける (256 要素のブロックの形式ではあり得ない)
+    int tail = n - groups * 256;
+    if (tail > 0 && (ty == 42 || ty == 20)) {
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = 0.f;
+        if (lane * 8 < tail) gg_lane8(ty, w + (size_t)groups * gb, tab, lane, v);
+        const float* xx = x + groups * 256 + lane * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; j++)
+            if (lane * 8 + j < tail) acc += v[j] * xx[j];
     }
     return acc;
 }

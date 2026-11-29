@@ -4977,6 +4977,35 @@ mod tests {
         }
     }
 
+    /// CUDA の gg_row と同じ順で内積を取る (FF=1152 の端数も読む)
+    fn row_dot(ty: u32, raw: &[u8], tab: &[u8], x: &[f32]) -> f32 {
+        let (blk, gb) = layout(ty).unwrap();
+        let per = gb * (256 / blk);
+        let groups = x.len() / 256;
+        let mut acc = 0.0;
+        let add = |g: usize, lim: usize, acc: &mut f32| {
+            for i in 0..32 {
+                if i * 8 >= lim {
+                    continue;
+                }
+                let v = lane8(ty, &raw[g * per..], tab, i);
+                for (j, w) in v.into_iter().enumerate() {
+                    if i * 8 + j < lim {
+                        *acc += w * x[g * 256 + i * 8 + j];
+                    }
+                }
+            }
+        };
+        for g in 0..groups {
+            add(g, 256, &mut acc);
+        }
+        let tail = x.len() - groups * 256;
+        if tail > 0 && matches!(ty, 42 | 20) {
+            add(groups, tail, &mut acc);
+        }
+        acc
+    }
+
     /// CUDA と同じ 256 要素グループ分割で、各行の全要素が decode_row と一致することを確かめる
     #[test]
     fn gpu_lane_dequant_matches_cpu() {
@@ -5006,6 +5035,34 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// down の行 (FF=1152) の端数 128 要素を含めて、GPU と同じ内積が CPU の展開と一致する
+    #[test]
+    fn gpu_row_dot_matches_cpu() {
+        let tab = gpu_tables();
+        let mut seed = 0x9abc_def0u64;
+        let mut rand = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        let n = FF;
+        let x: Vec<f32> = (0..n).map(|_| rand() as f32 / 64.0 - 2.0).collect();
+        for ty in [42u32, 20, 21] {
+            let (blk, gb) = layout(ty).unwrap();
+            let mut raw: Vec<u8> = (0..n / blk * gb).map(|_| rand()).collect();
+            // f16 の d を 2.0 に固定して、無限大や NaN が出ないようにする
+            for b in raw.chunks_mut(gb) {
+                b[..2].copy_from_slice(&0x4000u16.to_le_bytes());
+            }
+            let mut w = vec![0f32; n];
+            decode_row(ty, &raw, &mut w, "test");
+            let got = row_dot(ty, &raw, &tab, &x);
+            // 256 要素のブロックの形式 (IQ3_S) は CPU も端数を読まないので、こちらも同じ範囲だけ見る
+            let lim = if matches!(ty, 42 | 20) { n } else { n / 256 * 256 };
+            let want: f32 = w[..lim].iter().zip(&x[..lim]).map(|(a, b)| a * b).sum();
+            assert!((got - want).abs() <= want.abs().max(1.0) * 1e-4, "ty {ty}: {got} != {want}");
         }
     }
 }
