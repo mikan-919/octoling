@@ -1,7 +1,7 @@
 //! Inkling 2 Mini のテキスト部の順伝播。1トークンずつ処理する。
 //! 仕様は llama.cpp の src/models/inkling2.cpp と inkling2-loop.cpp に合わせている。
 
-use crate::kernels::{dequant_mxfp8, dot_2x4, dot_bf16, dot_mxfp8, dot_nvfp4};
+use crate::kernels::{dequant_mxfp8, dot_2x4, dot_4x4, dot_bf16, dot_mxfp8, dot_nvfp4};
 use crate::st::SafeTensors;
 
 pub const D: usize = 2304;
@@ -454,6 +454,40 @@ impl Model {
         idx.sort_by(|&a, &b| (p[b] + l.router_bias[b]).total_cmp(&(p[a] + l.router_bias[a])));
         let sel: [usize; TOP_K] = idx[..TOP_K].try_into().unwrap();
         let sum: f32 = sel.iter().map(|&e| p[e]).sum::<f32>() + 1e-20;
+
+        // OCTO_ROUTE_TAIL_SKIP (opt-in, default off): Strata 0.2.23 の route tail skip —
+        // rank >= first_rank (1-based; 7 = ranks 7,8) の sigmoid share (p / sum of 8) が
+        // 0.05 以下なら drop（weight=0）し、残りは route_scale へ re-normalize。
+        let tail = std::env::var("OCTO_ROUTE_TAIL_SKIP").ok();
+        if let Some(v) = tail {
+            let rank = v.parse::<usize>().ok().unwrap_or(0);
+            if rank == 0 || rank > TOP_K {
+                return (sel, sel.map(|e| p[e] / sum * ROUTE_SCALE));
+            }
+            let mut wts = [0.0f32; TOP_K];
+            let mut kept = [0usize; TOP_K];
+            let mut cum = 0.0f32;
+            for (i, &e) in sel.iter().enumerate() {
+                let rank_pos = i + 1;
+                let share = p[e] / sum;
+                if rank_pos >= rank && share <= 0.05 && cum + share <= 0.08 {
+                    cum += share;
+                    kept[i] = 0;
+                    wts[i] = 0.0;
+                } else {
+                    kept[i] = e;
+                    wts[i] = p[e] / sum * ROUTE_SCALE;
+                }
+            }
+            let kept_sum: f32 = wts.iter().sum::<f32>() + 1e-20;
+            for w in wts.iter_mut() {
+                if *w > 0.0 {
+                    *w = *w / kept_sum * ROUTE_SCALE;
+                }
+            }
+            return (kept, wts);
+        }
+
         (sel, sel.map(|e| p[e] / sum * ROUTE_SCALE))
     }
 
@@ -464,7 +498,10 @@ impl Model {
 
     /// 1トークンの MoE のうち、expert sel (重み wts、route_scale 込み) の分の和
     pub(crate) fn moe_some(&self, l: &Layer, x: &[f32], sel: &[usize], wts: &[f32]) -> Vec<f32> {
-        let n = sel.len();
+        let keep: Vec<usize> = (0..sel.len()).filter(|&k| wts[k] > 0.0).collect();
+        let sel: Vec<usize> = keep.iter().map(|&k| sel[k]).collect();
+        let wts: Vec<f32> = keep.iter().map(|&k| wts[k]).collect();
+        let n = keep.len();
         let e = &l.experts;
         let tq = |ex: usize, m: usize| e.tq.and_then(|(t, il)| t.mat(il, ex, m));
         let xr = e.tq.map(|(t, _)| t.rotate(x));
@@ -506,7 +543,7 @@ impl Model {
         let e = &l.experts;
         let mut lists = vec![vec![]; N_EXP];
         for (a, &ex) in ids.iter().enumerate() {
-            if mine(ex as usize) {
+            if wts[a] > 0.0 && mine(ex as usize) {
                 lists[ex as usize].push(a);
             }
         }
@@ -567,7 +604,7 @@ impl Model {
 }
 
 /// expert の重みの 64 行 (row0 から) と、list の各割り当ての入力 x(a) (長さ k) の積を out(a, 行, 値) に渡す。
-/// 64 行を f32 に展開し、列を KB ずつに区切って 2行 x 4トークンの組で積和する。
+/// 64 行を f32 に展開し、列を KB ずつに区切って 2行 x 4トークン (または OCTO_DOT_X4 設定時は 4行 x 4トークン) の組で積和する。
 /// 4トークン分の x の区間 (4 x KB x 4 バイト) が L1 に残り、重みの行は L2 から読む。
 fn block_gemm<'a>(
     e: &Experts,
@@ -601,15 +638,32 @@ fn block_gemm<'a>(
     }
     let n4 = l4.len();
     let mut acc = vec![0.0; ROWS * n4];
+    // 4-row CPU expert (STRATA_DOT_X4 相当, OCTO_DOT_X4) — 8 以上の割り当て で 4 行 × 4 トークン の組で積和。
+    let use_x4 = std::env::var_os("OCTO_DOT_X4").is_some();
     for kb in (0..k).step_by(KB) {
         let kl = KB.min(k - kb);
         for (g, tg) in l4.chunks(4).enumerate() {
             let xs = [0, 1, 2, 3].map(|j| &x(tg[j])[kb..kb + kl]);
-            for r in (0..ROWS).step_by(2) {
-                let v = dot_2x4([&wb[r * k + kb..][..kl], &wb[(r + 1) * k + kb..][..kl]], xs);
-                for j in 0..4 {
-                    acc[r * n4 + g * 4 + j] += v[0][j];
-                    acc[(r + 1) * n4 + g * 4 + j] += v[1][j];
+            if use_x4 {
+                for r in (0..ROWS).step_by(4) {
+                    let w0 = &wb[r * k + kb..][..kl];
+                    let w1 = &wb[(r + 1) * k + kb..][..kl];
+                    let w2 = &wb[(r + 2) * k + kb..][..kl];
+                    let w3 = &wb[(r + 3) * k + kb..][..kl];
+                    let v = dot_4x4([w0, w1, w2, w3], xs);
+                    for j in 0..4 {
+                        for r_ in 0..4 {
+                            acc[(r + r_) * n4 + g * 4 + j] += v[r_][j];
+                        }
+                    }
+                }
+            } else {
+                for r in (0..ROWS).step_by(2) {
+                    let v = dot_2x4([&wb[r * k + kb..][..kl], &wb[(r + 1) * k + kb..][..kl]], xs);
+                    for j in 0..4 {
+                        acc[r * n4 + g * 4 + j] += v[0][j];
+                        acc[(r + 1) * n4 + g * 4 + j] += v[1][j];
+                    }
                 }
             }
         }

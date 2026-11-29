@@ -2,7 +2,9 @@
 //! 使い方: spec_bench <重みのディレクトリ> <プロンプト;プロンプト...> <生成するトークン数>
 //! プロンプトはトークン ID の列か @ファイル名。OCTO_REPEAT 回繰り返す
 //! OCTO_FORCE=ファイル (トークン ID の列) を付けると、投機的デコードの本体の選択をその列に置き換える (同じ文での下書きの当たり方と速さを比べる)
+//! OCTO_SUFFIX を付けると、Suffix-lookup drafter (Strata 0.2.23 の依頼) を使う (重みなし / GPU なし / 下書きモデルは不要)。
 use octoling::gpu::{Drafter, Gpu, SPEC_T, VRAM_CTX};
+use octoling::suffix::SuffixDrafter;
 use std::path::Path;
 use std::time::Instant;
 
@@ -24,7 +26,9 @@ fn main() {
     let m = octoling::model::Model::open(dir);
     let ctx = std::env::var("OCTO_CTX").map_or(VRAM_CTX, |s| s.parse().unwrap());
     let mut g = Gpu::new(m, ctx);
-    let mut d = Drafter::load(&g, &Drafter::file(dir).expect("下書きモデルが無い"));
+    let suffix_mode = std::env::var("OCTO_SUFFIX").is_ok();
+    let mut d = if suffix_mode { None } else { Some(Drafter::load(&g, &Drafter::file(dir).expect("下書きモデルが無い"))) };
+    let mut sfx = suffix_mode.then(SuffixDrafter::default);
     let repeat = std::env::var("OCTO_REPEAT").map_or(1, |s| s.parse().unwrap());
     let force: Option<Vec<u32>> =
         std::env::var("OCTO_FORCE").ok().map(|f| std::fs::read_to_string(f).unwrap().trim().split(',').map(|t| t.parse().unwrap()).collect());
@@ -41,8 +45,13 @@ fn main() {
             let base = n as f64 / t0.elapsed().as_secs_f64();
 
             g.reset();
-            d.reset();
-            let mut next = argmax(&g.prefill_with(p, |g, c| d.add_ctx(g, c)));
+            if let Some(s) = &mut sfx {
+                s.reset();
+                s.append(&p.iter().map(|&t| t as i32).collect::<Vec<i32>>());
+            } else {
+                d.as_mut().unwrap().reset();
+            }
+            let mut next = if suffix_mode { argmax(&g.prefill(p)) } else { argmax(&g.prefill_with(p, |g, c| d.as_mut().unwrap().add_ctx(g, c))) };
             if let Some(f) = &force {
                 next = f[0];
             }
@@ -54,7 +63,14 @@ fn main() {
                 let room = (n - got.len()).min(SPEC_T);
                 let mut chunk = vec![next];
                 let t = Instant::now();
-                chunk.extend(d.draft(&g, next, room - 1));
+                if suffix_mode {
+                    let s = sfx.as_mut().unwrap();
+                    s.append(&[next as i32]);
+                    let proposed_tokens = s.propose(room - 1);
+                    chunk.extend(proposed_tokens.iter().map(|&t| t as u32).collect::<Vec<u32>>());
+                } else {
+                    chunk.extend(d.as_mut().unwrap().draft(&g, next, room - 1));
+                }
                 ms[0] += t.elapsed().as_secs_f64();
                 let t = Instant::now();
                 let mut pred = g.verify(&chunk);
@@ -69,7 +85,13 @@ fn main() {
                 }
                 let t = Instant::now();
                 g.rewind(k, chunk.len());
-                d.add_ctx(&g, k);
+                if suffix_mode {
+                    let s = sfx.as_mut().unwrap();
+                    // accepted proposals (chunk[1..k]) を文脈に加える
+                    s.append(&chunk[1..k].iter().map(|&t| t as i32).collect::<Vec<i32>>());
+                } else {
+                    d.as_mut().unwrap().add_ctx(&g, k);
+                }
                 ms[2] += t.elapsed().as_secs_f64();
                 got.extend(&chunk[..k]);
                 next = pred[k - 1];

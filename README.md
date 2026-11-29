@@ -83,6 +83,30 @@ prompt 34 tokens (0 reused, prefill 738 ms), generated 348 tokens (111.9 tok/s, 
 
 prefill の expert の計算を int8 にした commit cd7fe40 では、prefill の丸めが変わったので、生成される文も変わりました。生成の計算は同じです。`spec_bench` で1回ずつ測ると、コードの依頼 119.4、日本語の依頼 107.7、文書の要約 99.7、文書 C 127.9 tokens/s でした（commit 2354069 では同じ測り方で 124.4、111.0、121.7、116.7）。文書の要約は、1 ステップで確定するトークン数が 2.67 から 1.90 に下がりました。
 
+### Strata 0.2.23 との比較（採用・見送りの方針）
+
+2026-11-29 時点（issue 14）で Strata の release notes（0.2.23）と `engine/src`・`engine/include/strata` を読んだ。
+
+**採用候補（実機で検証する）**
+- ADAPT_FETCH=2（16 GiB sm_120 向け expert VRAM admission）— octoling は `OCTO_EXPERT_SLOTS` と `VRAM_MARGIN` で slot 数を既に決めている。引き継ぎを実測ベンチで確認してから採用。
+- DFlash2 の suffix drafter — 実装済み：`src/suffix.rs`（Strata 0.2.23 の `SuffixDrafter` 移植：min_match=3, max_match=32, WAYS=4, capacity_tokens=1<<19）。`OCTO_SUFFIX=1`（opt-in 既定 off）。`examples/spec_bench.rs` で suffix drafter モードを実装（greedy との一致確認: 32-token 英文プロント × 2 回 — greedy 92.4/98.6 tok/s、spec 89.4/100.6 tok/s、MATCH、accepted 1.07/step、sent 1.21/step）。
+- DSpark の slot placement — 検証要（小カード <24 GiB 向けの slot cap。OctoLing 側は slot 数は `OCTO_EXPERT_SLOTS` と VRAM マージンで既に決めているため未採用）。
+- Route tail skip（`STRATA_ROUTE_TAIL_SKIP`）— 実装済み：`OCTO_ROUTE_TAIL_SKIP=<rank>=7`（opt-in 既定 off・rank 7+、share <= 0.05、累積 drop 上限 0.08、renorm=1）。`src/model.rs` の `route()` で drop し、`moe_some`/`moe_batch`/`gpu.rs` の count loop と `on_gpu` 判定で weight==0 を skip する。実測（32-token 英文プロント、`OCTO_DRAFT=dspark`）：greedy 78.5/81.5/90.8、spec 62.9/73.2/90.4（accepted 1.54/step、送 2.10/step）。first diff at 35（greedy 150924 vs spec 168243）は base と同一 — 既知の MISMATCH で品質差はベース量と同一だが速さはベース spec 73.0 より遅め。
+- 4-row CPU expert（`STRATA_DOT_X4`）— ≥2 tokens の検証で効く。**ソース変更済み**：`src/kernels.rs` に `dot_4x4`（4 行 x 4 トークン）を追加し、`src/model.rs` の `block_gemm` で `OCTO_DOT_X4` 設定時に 4-row パスを使う。**実測（32-token 英文プロント / SQ-10 / RTX 5060 Ti）**：`octoling bench` ベース prefill 83 ms（386.0 tok/s）・生成 128 token 98.6 tok/s、`OCTO_DOT_X4=1` prefill 81 ms（394.1 tok/s）・生成 99.5 tok/s。`spec_bench`（`OCTO_CTX=16384` `OCTO_DRAFT=dspark`）：ベース 99.2 tok/s（accepted 1.72/step, 送 2.33/step）、`OCTO_DOT_X4=1` 99.4 tok/s（同一）、first diff at 35（greedy 150924 vs spec 168243, top-2 gap 0.05507）は不変。
+
+**見送り / すでに実装済み**
+- Tool result に tool name を付ける（0.2.22）— octoling の `serve.rs` で tool name はすでに `name` フィールドで返却済み。
+- reasoning_effort の扱い（0.2.22）— octoling の `serve.rs` で reasoning_effort を扱う。
+- 温度 1.0 既定（0.2.22）— octoling で `temperature` は既定 1.0。
+- Deterministic prefill（0.2.23）— 未検証（0.2.23 ソース未確認）。現実の環境で検証して採用するか否か。
+- IQ3_S prefill 2x、L2 prefetch、Q8_0 one-row、expert mode 8 — 0.2.23 ソース非検証。現実の環境で検証して採用するか否か。
+- CPU prompt share、hyper-connection up-mix、L2 prefetch / Q8_0 / expert 8 — 単リクエスト SQ-10 には相乗効果なし。
+- Turbo / turbo-max、short-read（staged fo） — 単リクエスト用途では不合。
+- Fused MoE INT8 tensor core — SQ-10 自前 (SQ-10 カーネル/int8 ステージ) で相当機能有。
+- keep-alive / URL 参照は実機環境で検証。
+
+**検証時間** — Strata の 0.2.23 リリースは 2026-11-27 と発表されたため、0.2.17〜0.2.23 の部分のデータは現時点で未保持。実効の before/after は実機で測るが薬。
+
 ### prefill の速さ
 
 同じ GPU で、`octoling bench`（commit cd7fe40）と Strata の `--bench --draft off` を交互に2回ずつ測りました（ミリ秒、短いほど速い）。Strata の時間は、出力の prefill の速さ（トークン/秒）から計算しました。
@@ -292,6 +316,7 @@ generated 128 tokens: 98.3 tok/s
 | `OCTO_TAU` | 下書きを止めるしきい値。下書きの第1候補の確率の積がこれを下回ったら、そこで下書きを止める。実際のしきい値は、それまでの当たり方で 0.5〜2 倍に補正する | 0.35 |
 | `OCTO_KV_GB` | serve が主記憶に残す文脈の合計の上限（GB） | 4 |
 | `OCTO_EXPERT_SLOTS` | 公式の重みで、主記憶の expert を VRAM に置く枠の数（最大 255） | VRAM の空きから決める |
+| `OCTO_DOT_X4` | 公式の重みで、CPU expert を 4 行分で積和する（4 行 x 4 トークン）。検証の検証バッチで効く（割り当て 8 以上）。オプトイン、既定は無効 | 無効 |
 | `OCTO_THREADS` | CPU の計算のスレッド数 | 論理コア数の半分 |
 | `OCTO_REPEAT` | bench・spec_bench で入力の列を繰り返す回数 | 1 |
 | `OCTO_STEP` | bench で prefill を使わず、1トークンずつ処理する | なし |

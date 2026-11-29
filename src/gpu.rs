@@ -1202,14 +1202,16 @@ impl Gpu {
         let (b, li) = (&self.small, il - MXFP8_FROM);
         let mut xc = self.xc.borrow_mut();
         self.xc_tick(&mut xc, li);
-        for &e in &ids {
-            xc.cnt[li][e as usize] += 1.0;
+        for (i, &e) in ids.iter().enumerate() {
+            if wts[i] > 0.0 {
+                xc.cnt[li][e as usize] += 1.0;
+            }
         }
         // 枠にある expert は GPU、残りは CPU。expert ごとに割り当てをまとめ、重みの読み出しを共有する
         let (mut on_gpu, mut on_cpu) = ([false; N_EXP], vec![]);
         let (mut order, mut off, mut u) = (vec![], vec![-1i32; 129], 0);
         for ex in 0..N_EXP {
-            let asg: Vec<i32> = (0..ids.len()).filter(|&a| ids[a] as usize == ex).map(|a| a as i32).collect();
+            let asg: Vec<i32> = (0..ids.len()).filter(|&a| ids[a] as usize == ex && wts[a] > 0.0).map(|a| a as i32).collect();
             if asg.is_empty() {
                 continue;
             }
@@ -1380,12 +1382,17 @@ impl Gpu {
         let (sel, wts) = self.cpu.route(l, h);
         let mut xc = self.xc.borrow_mut();
         self.xc_tick(&mut xc, li);
-        for &e in &sel {
-            xc.cnt[li][e] += 1.0;
+        for (i, &e) in sel.iter().enumerate() {
+            if wts[i] > 0.0 {
+                xc.cnt[li][e] += 1.0;
+            }
         }
         let (mut slots, mut g, mut n) = (0u64, [0.0f32; TOP_K], 0);
         let (mut on_cpu, mut cpu_wts) = (vec![], vec![]);
         for (&e, &w) in sel.iter().zip(&wts) {
+            if w == 0.0 {
+                continue;
+            }
             match xc.slot[li][e] {
                 Some(s) if xc.ready[s] => {
                     slots |= (s as u64) << (8 * n);
