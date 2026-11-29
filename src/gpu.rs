@@ -518,6 +518,8 @@ impl Gpu {
         };
         // GGUF の格子表は全層で共用する (33,936 バイト)
         let gg_tab = if cpu.layers.iter().any(|l| l.experts.gg.is_some()) { up.bytes(&crate::gguf::gpu_tables()) } else { 0 };
+        // OCTO_GG_CPU=1 で GGUF の MoE を CPU に戻す (GPU dequant の切り分け用)
+        let gg_cpu = std::env::var_os("OCTO_GG_CPU").is_some();
         let layers = cpu
             .layers
             .iter()
@@ -570,7 +572,7 @@ impl Gpu {
                     } else if let Some(gg) = &e.gg {
                         let (r13, t13, n13) = gg.raw13();
                         let (r2, t2, n2) = gg.raw2();
-                        if crate::gguf::gpu_supported(t13) && crate::gguf::gpu_supported(t2) {
+                        if !gg_cpu && crate::gguf::gpu_supported(t13) && crate::gguf::gpu_supported(t2) {
                             // 量子化バイト列を VRAM に常駐させ、カーネルが直接 dequant する
                             GExperts::Gg { w13: up.bytes(r13), w2: up.bytes(r2), ty13: t13, ty2: t2, row13: n13 as i32, row2: n2 as i32 }
                         } else {
