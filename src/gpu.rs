@@ -1427,41 +1427,59 @@ impl Gpu {
     /// OCTO_CPU_H に CPU 側ダンプのパスを渡すと、書き出しついでに先頭から比べて最初の差分を1行で出す (ファイルの添付が要らない)。
     fn gpu_dump(li: usize, h: &[f32], sel: &[usize], wts: &[f32]) {
         use std::io::Write;
-        static F: std::sync::LazyLock<
-            Option<(std::sync::Mutex<std::fs::File>, Option<Vec<u8>>, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicBool)>,
-        > = std::sync::LazyLock::new(|| {
+        type Dump = (
+            std::sync::Mutex<std::fs::File>, // 書き出し先
+            Option<Vec<u8>>,                 // CPU 側ダンプ (OCTO_CPU_H)
+            std::sync::atomic::AtomicUsize,  // 今何レコード目か
+            std::sync::Mutex<(f32, usize)>,  // 今までの最大差分とそのレコード
+            std::sync::atomic::AtomicBool,   // 大きい差分を1度だけ出すための旗
+        );
+        static F: std::sync::LazyLock<Option<Dump>> = std::sync::LazyLock::new(|| {
             std::env::var_os("OCTO_GPU_DUMP").map(|p| {
                 let path = p.to_string_lossy();
                 let cpu = std::env::var_os("OCTO_CPU_H").and_then(|p| std::fs::read(p).ok());
-                eprintln!("[gpu_dump] 有効: {path} (CPU 比較: {})", if cpu.is_some() { "あり" } else { "なし" });
+                eprintln!(
+                    "[gpu_dump] 有効: {path} (CPU 比較: {}、CPU レコード数: {})",
+                    if cpu.is_some() { "あり" } else { "なし" },
+                    cpu.as_ref().map_or(0, |v| v.len() / 9284)
+                );
                 (
                     std::sync::Mutex::new(std::fs::File::create(p).expect("OCTO_GPU_DUMP のファイルを作れない")),
                     cpu,
                     std::sync::atomic::AtomicUsize::new(0),
+                    std::sync::Mutex::new((0f32, 0)),
                     std::sync::atomic::AtomicBool::new(false),
                 )
             })
         });
-        let Some((f, cpu, count, printed)) = &*F else { return };
+        let Some((f, cpu, count, worst, printed)) = &*F else { return };
         let mut b = (li as u32).to_le_bytes().to_vec();
         h.iter().for_each(|x| b.extend(x.to_le_bytes()));
         sel.iter().for_each(|&e| b.extend((e as u32).to_le_bytes()));
         wts.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        let n = b.len();
         f.lock().unwrap().write_all(&b).unwrap();
         let i = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(cpu) = cpu {
-            if i * b.len() + b.len() <= cpu.len() {
-                let c = &cpu[i * b.len()..][..b.len()];
+            if (i + 1) * n <= cpu.len() {
+                let c = &cpu[i * n..][..n];
                 let mut d = 0f32;
                 for j in 0..D {
                     let x = f32::from_le_bytes(c[4 + j * 4..][..4].try_into().unwrap());
                     d = d.max((x - h[j]).abs());
                 }
-                if d > 1e-3 && !printed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let mut w = worst.lock().unwrap();
+                if d > w.0 {
+                    *w = (d, i);
+                }
+                // 1トークンは 48 回 layer() を通る。トークンごとの最大差分を出す
+                if i % 48 == 47 {
+                    eprintln!("[gpu_dump] token {} の終わり: 最大差分 {:.4} (record {})", i / 48, w.0, w.1);
+                }
+                if d > 0.05 && !printed.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     let at = |c: &[u8], k: usize| f32::from_le_bytes(c[4 + k * 4..][..4].try_into().unwrap()).to_string();
                     eprintln!(
-                        "[gpu_dump] first diff record {i} layer {} maxdiff {d:.4} cpu {} {} {} gpu {:.4} {:.4} {:.4}",
-                        u32::from_le_bytes(c[..4].try_into().unwrap()),
+                        "[gpu_dump] first big diff record {i} layer {li} maxdiff {d:.4} cpu {} {} {} gpu {:.4} {:.4} {:.4}",
                         at(c, 0),
                         at(c, 1),
                         at(c, 2),
