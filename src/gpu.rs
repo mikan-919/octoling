@@ -317,6 +317,7 @@ pub struct Gpu {
     // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに HA バイト。文脈が VRAM_CTX 以下なら使わない
     ha: (P, usize),
     host_seq: RefCell<Vec<HostEv>>, // 1トークンのグラフが CPU を待つ順番
+    moe_seq: RefCell<Vec<usize>>,   // グラフを切った順番の MoE の層番号 (GGUF は全層を切る)
     token_done: CudaEvent,          // 生成の1トークン分の CUDA Graph の終わり
 }
 
@@ -656,6 +657,7 @@ impl Gpu {
             hio: mapped(HIO_LOGITS + VOCAB * 4),
             ha: if host_kv { mapped(N_SLOT * HA) } else { (0, 0) },
             host_seq: RefCell::new(vec![]),
+            moe_seq: RefCell::new(vec![]),
             token_done: ev(),
             _ctx: ctx.clone(),
             stream,
@@ -909,13 +911,14 @@ impl Gpu {
             && let Some(gs) = self.graphs.borrow().get(&key)
         {
             if t == 1 {
-                if self.cpu.layers[MXFP8_FROM].experts.gg.is_some() {
-                    // GGUF expert は recording 時に層ごとでグラフを切っているので、
-                    // 再生でも切れ目で CPU MoE をはさんで全グラフを launch する
+                let moe_seq = self.moe_seq.borrow().clone();
+                if !moe_seq.is_empty() {
+                    // GGUF expert は recording 時に各層でグラフを切っているので、
+                    // 記録した層番号で CPU MoE をはさんで全グラフを launch する
                     for (i, g) in gs.iter().enumerate() {
                         g.launch().unwrap();
-                        if i + 1 < gs.len() {
-                            self.cpu_moe(MXFP8_FROM + i, 1);
+                        if let Some(&il) = moe_seq.get(i) {
+                            self.cpu_moe(il, 1);
                         }
                     }
                 } else {
@@ -926,6 +929,7 @@ impl Gpu {
             }
             // OCTO_PROF を付けると、区切りごとに GPU と CPU の時間 (ms) を交互に出す
             let prof = std::env::var_os("OCTO_PROF").is_some();
+            let moe_seq = self.moe_seq.borrow().clone();
             let mut ms = vec![];
             for (i, g) in gs.iter().enumerate() {
                 let t0 = Instant::now();
@@ -936,7 +940,7 @@ impl Gpu {
                 }
                 if i + 1 < gs.len() {
                     let t0 = Instant::now();
-                    self.cpu_moe(MXFP8_FROM + i, t);
+                    self.cpu_moe(moe_seq.get(i).copied().unwrap_or(MXFP8_FROM + i), t);
                     ms.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
             }
@@ -950,6 +954,9 @@ impl Gpu {
             self.take_big();
         }
         self.capturing.set(small);
+        if small {
+            self.moe_seq.borrow_mut().clear();
+        }
         if small && t == 1 {
             self.host_seq.borrow_mut().clear();
         }
@@ -1795,6 +1802,9 @@ impl Gpu {
                 k!(self, "add_host", D.div_ceil(256), 256, 0; b.yd, at(HX_Y), b.y);
             }
             GExperts::Host if t <= SPEC_T => {
+                if self.capturing.get() {
+                    self.moe_seq.borrow_mut().push(il);
+                }
                 self.end();
                 self.cpu_moe(il, t);
                 self.begin();
