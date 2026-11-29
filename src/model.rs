@@ -493,6 +493,13 @@ impl Model {
             let tau = 1.0 + 0.1 * ((pos as f32 + 1.0) / 8192.0).max(1.0).ln();
             q.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= tau);
         }
+        // GPU の KV キャッシュは f16。CPU 参照を同じ丸めにして差を切り分ける (OCTO_CPU_KV_F16)
+        if KV_F16.0 {
+            k.iter_mut().for_each(|x| *x = round_f16(*x));
+        }
+        if KV_F16.1 {
+            v.iter_mut().for_each(|x| *x = round_f16(*x));
+        }
         slot.k.extend_from_slice(&k);
         slot.v.extend_from_slice(&v);
 
@@ -983,6 +990,22 @@ fn control(cur: &[f32], msg: &[f32], c: &Ctrl) -> Vec<f32> {
     let gain = mv(c.gain, &g);
     let forget = mv(c.forget, &g);
     (0..D).map(|i| cur[i] - forget[i].tanh() * cur[i] + gain[i].tanh() * msg[i]).collect()
+}
+
+/// (デバッグ) GPU の KV キャッシュ (f16) と同じ丸めを CPU にもかける。"k"/"v" で片方だけ、"1" で両方
+static KV_F16: std::sync::LazyLock<(bool, bool)> = std::sync::LazyLock::new(|| {
+    let v = std::env::var("OCTO_CPU_KV_F16").unwrap_or_default();
+    (v == "1" || v == "k", v == "1" || v == "v")
+});
+
+/// f32 の下位13ビットを最近偶数に丸める (f16 の仮数10ビットと同じ精度)。指数は f32 のままなので値は f16 と等しい
+fn round_f16(x: f32) -> f32 {
+    let u = x.to_bits();
+    if u & 0x7f80_0000 == 0x7f80_0000 {
+        return x; // NaN / Inf はそのまま
+    }
+    let u = u.wrapping_add(0x1000 + ((u >> 13) & 1));
+    f32::from_bits(u & 0xffff_e000)
 }
 
 static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_TRACE").is_some());
