@@ -140,8 +140,8 @@ fn gguf_tensor(g: &'static crate::gguf::Gguf, name: &str, dtype: &str, shape: &[
         "attn_res.output_query" => simple("output_res_query.weight"),
         _ if short.starts_with("attn_res.attn_queries.") => {
             let i: usize = short.rsplit('.').next().unwrap().parse().unwrap();
-            let n = if GLOBAL_LAYERS.contains(&i) { 3 } else { 1 };
-            g.tensor(&format!("blk.{}.attn_res_query.weight", i + 1), dtype, &[D * n])
+            // 3面 (global) か1面 (SWA) かは次の層の種類で決まる。build() が渡す shape をそのまま使う
+            simple(&format!("blk.{}.attn_res_query.weight", i + 1))
         }
         _ if short.starts_with("attn_res.mlp_queries.") => {
             let i: usize = short.rsplit('.').next().unwrap().parse().unwrap();
