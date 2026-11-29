@@ -87,12 +87,12 @@ prefill の expert の計算を int8 にした commit cd7fe40 では、prefill �
 
 2026-11-29 時点（issue 14）で Strata の release notes（0.2.23）と `engine/src`・`engine/include/strata` を読んだ。
 
-**採用候補（実機で検証し、ソース変更は未着）**
+**採用候補（実機で検証する）**
 - ADAPT_FETCH=2（16 GiB sm_120 向け expert VRAM admission）— octoling は `OCTO_EXPERT_SLOTS` と `VRAM_MARGIN` で slot 数を既に決めている。引き継ぎを実測ベンチで確認してから採用。
 - DFlash2 の suffix drafter / window rule — octoling の DFlash2（`src/gpu/dflash2.rs`）が suffix drafter 未使用。検証要。
 - DSpark の slot placement — 小カード（<24 GiB）向けの slot cap。検証要。
 - Route tail skip（`STRATA_ROUTE_TAIL_SKIP`）— rank=7 default で品質影響あり想定。デフォルト off の opt-in のみ検討。
-- 4-row CPU expert（`STRATA_DOT_X4`）— ≥2 tokens の検証で効く。octoling の CPU expert は 1 行ずつで比較要。
+- 4-row CPU expert（`STRATA_DOT_X4`）— ≥2 tokens の検証で効く。**ソース変更済み**：`src/kernels.rs` に `dot_4x4`（4 行 x 4 トークン）を追加し、`src/model.rs` の `block_gemm` で `OCTO_DOT_X4` 設定時に 4-row パスを使う。検証・計測は実機で行う。
 
 **見送り / すでに実装済み**
 - Tool result に tool name を付ける（0.2.22）— octoling の `serve.rs` で tool name はすでに `name` フィールドで返却済み。
@@ -316,6 +316,7 @@ generated 128 tokens: 98.3 tok/s
 | `OCTO_TAU` | 下書きを止めるしきい値。下書きの第1候補の確率の積がこれを下回ったら、そこで下書きを止める。実際のしきい値は、それまでの当たり方で 0.5〜2 倍に補正する | 0.35 |
 | `OCTO_KV_GB` | serve が主記憶に残す文脈の合計の上限（GB） | 4 |
 | `OCTO_EXPERT_SLOTS` | 公式の重みで、主記憶の expert を VRAM に置く枠の数（最大 255） | VRAM の空きから決める |
+| `OCTO_DOT_X4` | 公式の重みで、CPU expert を 4 行分で積和する（4 行 x 4 トークン）。検証の検証バッチで効く（割り当て 8 以上）。オプトイン、既定は無効 | 無効 |
 | `OCTO_THREADS` | CPU の計算のスレッド数 | 論理コア数の半分 |
 | `OCTO_REPEAT` | bench・spec_bench で入力の列を繰り返す回数 | 1 |
 | `OCTO_STEP` | bench で prefill を使わず、1トークンずつ処理する | なし |

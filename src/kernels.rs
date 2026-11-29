@@ -103,6 +103,33 @@ pub fn dot_2x4(w: [&[f32]; 2], x: [&[f32]; 4]) -> [[f32; 4]; 2] {
     }
 }
 
+
+/// 4本の w と4本の x の、16通りの内積。読み込み20回で FMA 16回を回し、16本の独立な積和で FMA の待ち時間を埋める。
+/// `OCTO_DOT_X4` を設定したときだけ block_gemm で使われる。
+pub fn dot_4x4(w: [&[f32]; 4], x: [&[f32]; 4]) -> [[f32; 4]; 4] {
+    let n = w[0].len();
+    assert!(n.is_multiple_of(16) && w.iter().all(|w| w.len() == n) && x.iter().all(|x| x.len() == n));
+    // SAFETY: 長さは上で検査した
+    unsafe {
+        let mut acc = [[_mm512_setzero_ps(); 4]; 4];
+        for i in (0..n).step_by(16) {
+            let wv = [
+                _mm512_loadu_ps(w[0].as_ptr().add(i)),
+                _mm512_loadu_ps(w[1].as_ptr().add(i)),
+                _mm512_loadu_ps(w[2].as_ptr().add(i)),
+                _mm512_loadu_ps(w[3].as_ptr().add(i)),
+            ];
+            for j in 0..4 {
+                let xv = _mm512_loadu_ps(x[j].as_ptr().add(i));
+                for r in 0..4 {
+                    acc[r][j] = _mm512_fmadd_ps(wv[r], xv, acc[r][j]);
+                }
+            }
+        }
+        acc.map(|r| r.map(|a| _mm512_reduce_add_ps(a)))
+    }
+}
+
 /// MXFP8 の1行を f32 に展開する。
 pub fn dequant_mxfp8(w: &[u8], scales: &[u8], out: &mut [f32]) {
     assert!(w.len() == out.len() && scales.len() * 32 == out.len());
@@ -179,5 +206,28 @@ mod tests {
         dequant_mxfp8(&w, &scales, &mut row);
         close(dot_f32(&row, &x), want);
         close(dot_2x4([&x, &row], [&x; 4])[1][3], want);
+    }
+
+    #[test]
+    fn dot_4x4_matches_scalar() {
+        let x4: Vec<Vec<f32>> = (0..4).map(|i| rand_x(2048)).collect();
+        let w4: Vec<Vec<f32>> = (0..4).map(|i| rand_x(2048)).collect();
+        let want: [[f32; 4]; 4] = [
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+        ];
+        for r in 0..4 {
+            for j in 0..4 {
+                want[r][j] = (0..2048).map(|i| w4[r][i] * x4[j][i]).sum();
+            }
+        }
+        let got = dot_4x4([&w4[0], &w4[1], &w4[2], &w4[3]], [&x4[0], &x4[1], &x4[2], &x4[3]]);
+        for r in 0..4 {
+            for j in 0..4 {
+                close(got[r][j], want[r][j]);
+            }
+        }
     }
 }
