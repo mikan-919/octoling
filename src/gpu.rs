@@ -1191,7 +1191,9 @@ impl Gpu {
         let h: Vec<f32> = self.dtoh(self.small.h, t * D);
         let l = &self.cpu.layers[il];
         if l.experts.gg.is_some() {
-            self.htod(self.small.y, &self.cpu.moe(l, &h));
+            // GGUF expert は GPU の枠に積めないので、トークンごとに CPU で計算する
+            let y: Vec<f32> = h.chunks(D).flat_map(|x| self.cpu.moe(l, x)).collect();
+            self.htod(self.small.y, &y);
             return;
         }
         if t == 1 {
@@ -1448,8 +1450,10 @@ impl Gpu {
     fn hybrid_moe(&self, il: usize, t: usize) {
         let (b, l, cl) = (&self.big, &self.layers[il], &self.cpu.layers[il]);
         if cl.experts.gg.is_some() {
+            // GGUF expert は GPU の枠に積めないので、トークンごとに CPU で計算する
             let h: Vec<f32> = self.dtoh(b.h, t * D);
-            self.htod(b.y, &self.cpu.moe(cl, &h));
+            let y: Vec<f32> = h.chunks(D).flat_map(|x| self.cpu.moe(cl, x)).collect();
+            self.htod(b.y, &y);
             return;
         }
         let n = t * TOP_K;
@@ -1766,7 +1770,8 @@ impl Gpu {
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
                 }
             }
-            GExperts::Host if t == 1 && self.capturing.get() => {
+            // GGUF expert は GPU の枠に積まれないので、グラフ recording 中も CPU で計算する
+            GExperts::Host if t == 1 && self.capturing.get() && self.cpu.layers[il].experts.gg.is_none() => {
                 // CPU との受け渡しをグラフの中で待つ (serve_host)。枠にある expert は GPU で計算し、CPU の分と足す
                 let at = |off: usize| self.hx.0 + ((il - MXFP8_FROM) * HX + off) as u64;
                 let base = self.xc.borrow().base;
