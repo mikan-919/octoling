@@ -520,6 +520,9 @@ impl Gpu {
         let gg_tab = if cpu.layers.iter().any(|l| l.experts.gg.is_some()) { up.bytes(&crate::gguf::gpu_tables()) } else { 0 };
         // OCTO_GG_CPU=1 で GGUF の MoE を CPU に戻す (GPU dequant の切り分け用)
         let gg_cpu = std::env::var_os("OCTO_GG_CPU").is_some();
+        if std::env::var_os("OCTO_GPU_DUMP").is_some() {
+            eprintln!("[gpu_dump] OCTO_GPU_DUMP を見つけた (OCTO_GG_CPU={gg_cpu})");
+        }
         let layers = cpu
             .layers
             .iter()
@@ -1421,18 +1424,55 @@ impl Gpu {
     /// 転送は、CPU の計算と主記憶の帯域を取り合わず、GPU がまだ枠を読んでいるかもしれないので、このトークンのグラフが終わってから出す
     /// (デバッグ) OCTO_GPU_DUMP に、CPU の OCTO_DUMP と同じ形式で MoE の入力 h と route を書く。
     /// 層 (u32)、h [D] (f32)、expert [8] (u32)、重み [8] (f32) の繰り返し。
+    /// OCTO_CPU_H に CPU 側ダンプのパスを渡すと、書き出しついでに先頭から比べて最初の差分を1行で出す (ファイルの添付が要らない)。
     fn gpu_dump(li: usize, h: &[f32], sel: &[usize], wts: &[f32]) {
         use std::io::Write;
-        static F: std::sync::LazyLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::LazyLock::new(|| {
-            std::env::var_os("OCTO_GPU_DUMP")
-                .map(|p| std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).expect("OCTO_GPU_DUMP のファイルを作れない"))))
+        static F: std::sync::LazyLock<
+            Option<(std::sync::Mutex<std::fs::File>, Option<Vec<u8>>, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicBool)>,
+        > = std::sync::LazyLock::new(|| {
+            std::env::var_os("OCTO_GPU_DUMP").map(|p| {
+                let path = p.to_string_lossy();
+                let cpu = std::env::var_os("OCTO_CPU_H").and_then(|p| std::fs::read(p).ok());
+                eprintln!("[gpu_dump] 有効: {path} (CPU 比較: {})", if cpu.is_some() { "あり" } else { "なし" });
+                (
+                    std::sync::Mutex::new(std::fs::File::create(p).expect("OCTO_GPU_DUMP のファイルを作れない")),
+                    cpu,
+                    std::sync::atomic::AtomicUsize::new(0),
+                    std::sync::atomic::AtomicBool::new(false),
+                )
+            })
         });
-        if let Some(f) = &*F {
-            let mut b = (li as u32).to_le_bytes().to_vec();
-            h.iter().for_each(|x| b.extend(x.to_le_bytes()));
-            sel.iter().for_each(|&e| b.extend((e as u32).to_le_bytes()));
-            wts.iter().for_each(|x| b.extend(x.to_le_bytes()));
-            f.lock().unwrap().write_all(&b).unwrap();
+        let Some((f, cpu, count, printed)) = &*F else { return };
+        let mut b = (li as u32).to_le_bytes().to_vec();
+        h.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        sel.iter().for_each(|&e| b.extend((e as u32).to_le_bytes()));
+        wts.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        f.lock().unwrap().write_all(&b).unwrap();
+        let i = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(cpu) = cpu {
+            if i * b.len() + b.len() <= cpu.len() {
+                let c = &cpu[i * b.len()..][..b.len()];
+                let mut d = 0f32;
+                for j in 0..D {
+                    let x = f32::from_le_bytes(c[4 + j * 4..][..4].try_into().unwrap());
+                    d = d.max((x - h[j]).abs());
+                }
+                if d > 1e-3 && !printed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let at = |c: &[u8], k: usize| f32::from_le_bytes(c[4 + k * 4..][..4].try_into().unwrap()).to_string();
+                    eprintln!(
+                        "[gpu_dump] first diff record {i} layer {} maxdiff {d:.4} cpu {} {} {} gpu {:.4} {:.4} {:.4}",
+                        u32::from_le_bytes(c[..4].try_into().unwrap()),
+                        at(c, 0),
+                        at(c, 1),
+                        at(c, 2),
+                        h[0],
+                        h[1],
+                        h[2]
+                    );
+                }
+            }
+        } else if i == 0 {
+            eprintln!("[gpu_dump] 最初のレコード: layer {li} h [{:.4} {:.4} {:.4}]", h[0], h[1], h[2]);
         }
     }
 
