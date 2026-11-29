@@ -560,7 +560,7 @@ impl Gpu {
                         let base = up.bytes(&im.bytes);
                         let tab: Vec<[u64; 3]> = im.tab.iter().map(|m| [base + m[0], base + m[1], m[2]]).collect();
                         GExperts::Sk { tab: up.bytes(as_bytes(&tab)), ixd: f32s(&im.ixd, &mut up), tq: trellis.contains(&true) }
-                    } else if e.mx {
+                    } else if e.mx || e.gg.is_some() {
                         GExperts::Host
                     } else {
                         GExperts::Fp4([e.w13, e.s13, as_bytes(e.a13), e.w2, e.s2, as_bytes(e.a2)].map(|b| up.bytes(b)))
@@ -1190,6 +1190,10 @@ impl Gpu {
     fn cpu_moe(&self, il: usize, t: usize) {
         let h: Vec<f32> = self.dtoh(self.small.h, t * D);
         let l = &self.cpu.layers[il];
+        if l.experts.gg.is_some() {
+            self.htod(self.small.y, &self.cpu.moe(l, &h));
+            return;
+        }
         if t == 1 {
             // (トレース中だけ) グラフを使わないので、全部 CPU で計算する
             return self.htod(self.small.y, &self.cpu.moe(l, &h));
@@ -1443,6 +1447,11 @@ impl Gpu {
     /// b.h を読み b.y に書く
     fn hybrid_moe(&self, il: usize, t: usize) {
         let (b, l, cl) = (&self.big, &self.layers[il], &self.cpu.layers[il]);
+        if cl.experts.gg.is_some() {
+            let h: Vec<f32> = self.dtoh(b.h, t * D);
+            self.htod(b.y, &self.cpu.moe(cl, &h));
+            return;
+        }
         let n = t * TOP_K;
         self.gemm(l.router, b.h, b.rl, 128, D, t);
         k!(self, "topk", t, 128, 0; b.rl, l.router_bias, b.ids, b.wts);

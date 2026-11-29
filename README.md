@@ -6,7 +6,7 @@
 
 Thinking Machines Lab の言語モデル [Inkling-2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) の文章の部分を、NVIDIA の GPU 1枚で動かす推論エンジンです。Rust と CUDA で書いています。OpenAI 互換の HTTP API、ターミナルでの1回の質問、速さの測定の3つの使い方があります。
 
-重みは2つの形式を読めます。1つは公式の safetensors（NVFP4 と MXFP8）、もう1つは [Strata](https://github.com/Niko1221/Strata) が配布する量子化済みの SQ-10（`.strata`、約 10.5 GB）です。16 GB の GPU では SQ-10 を使うと全体が VRAM に載ります。生成には投機的デコード（小さなモデルが数トークン先を予想し、本体がそれを1回の計算でまとめて確かめる方法。採用するのは本体が確かめたトークンだけ）を使います。下書きモデルは、Inco AI が配布する [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)（`dflash2.safetensors`）か、公式の DSpark（`mtp.safetensors`）です。
+重みは3つの形式を読めます。公式の safetensors（NVFP4 と MXFP8）、[Strata](https://github.com/Niko1221/Strata) が配布する量子化済みの SQ-10（`.strata`、約 10.5 GB）、そして ISTA-DASLab が配布する GSQ-RCO 量子化の GGUF（`.gguf`）です。16 GB の GPU では SQ-10 を使うと全体が VRAM に載ります。生成には投機的デコード（小さなモデルが数トークン先を予想し、本体がそれを1回の計算でまとめて確かめる方法。採用するのは本体が確かめたトークンだけ）を使います。下書きモデルは、Inco AI が配布する [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)（`dflash2.safetensors`）か、公式の DSpark（`mtp.safetensors`）です。GGUF では下書きは使いません。
 
 開発と測定に使ったのは、RTX 5060 Ti 16 GB 1枚、Ryzen 7 7700、Windows 11 上の WSL2（割り当てた主記憶は約 25 GB）です。ほかの環境では確かめていません。
 
@@ -178,7 +178,7 @@ cargo build --release
 
 ## 重みの用意
 
-重みのディレクトリには `tokenizer.json` と、次のどちらかを置きます。下書きモデルは、`dflash2.safetensors` があれば DFlash2 を、無ければ `mtp.safetensors`（DSpark）を読みます。以下の例は [Hugging Face の CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)（`hf`）を使います。
+重みのディレクトリには `tokenizer.json` と、次のいずれかを置きます。下書きモデルは、`dflash2.safetensors` があれば DFlash2 を、無ければ `mtp.safetensors`（DSpark）を読みます（GGUF では下書きを使いません）。以下の例は [Hugging Face の CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)（`hf`）を使います。
 
 ### SQ-10（16 GB の GPU 向け）
 
@@ -197,13 +197,24 @@ octoling が読めるのは `.strata` の v1.1 で、expert が S2_K・S3_K・SF
 
 （実験）同じディレクトリに `experts.tq` があれば、そこにある expert は SQ-10 の S2_K・S3_K の代わりにトレリス量子化（重みを短いビット列の窓から計算で作る量子化。値の表を持たない）の重みで計算します。このとき `.strata` の該当する expert の本体は省けます。expert を平均約 2.1 ビットにした `experts.tq`（6.41 GB）と、expert の本体と使わない DSpark を除いた `.strata`（1.66 GB）の合計は 8.07 GB で、公式の重みとの KL ダイバージェンスは英語・コード・日本語の文章で SQ-10 より小さくなりました。生成の速さは SQ-10 の約 9 割です。`experts.tq` を作る道具はまだリポジトリにありません。
 
+### GSQ-RCO GGUF（IQ3_S）
+
+ISTA-DASLab が配布する [Inkling-2-Mini-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) は、混合同位量子化（GSQ）と RCO で expert を圧縮した重みです。GGUF ファイルの中に独自のチャットテンプレートが入っていますが、octoling は `serve` の組み込みテンプレートを使います。テンプレートは公式の `tokenizer.json` から取るので、公式リポジトリからコピーします。
+
+```sh
+hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --local-dir models/gsq-rco
+hf download thinkingmachines/Inkling-2-Mini tokenizer.json --local-dir models/gsq-rco
+```
+
+読みられるのは GGUF v3 で、expert が IQ1_S・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。重みのテンソルは必要なときに CPU でデ量子化するので、丸ごと主記憶に展開しません（`chat`・`bench`・`serve` で使えます）。
+
 ### 公式の重み
 
 ```sh
 hf download thinkingmachines/Inkling-2-Mini --local-dir models/official
 ```
 
-ディレクトリに `model-00001-of-00001.safetensors` があれば公式の重みを、無ければ `.strata` のファイルを読みます。画像の部分の重みは使いません。
+ディレクトリに `model-00001-of-00001.safetensors` があれば公式の重みを、無ければ `.gguf` のファイル、それも無ければ `.strata` のファイルを読みます。画像の部分の重みは使いません。
 
 ## 使い方
 
@@ -357,6 +368,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 | `src/gpu/dflash2.rs` | 下書きモデル DFlash2 |
 | `src/gpu/host_attn.rs` | 主記憶の KV に対する注意（CPU） |
 | `src/model.rs` | CPU だけの順伝播（GPU 版と比べる基準） |
+| `src/gguf.rs` | GSQ-RCO `.gguf` の読み込みとデ量子化 |
 | `src/strata.rs` | `.strata` の読み込み |
 | `src/tq.rs` | `experts.tq`（トレリス量子化の expert）の読み込み |
 | `src/st.rs`・`src/nvfp4.rs`・`src/kernels.rs` | safetensors の読み込み、NVFP4 の展開、AVX-512 の内積 |
@@ -377,7 +389,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 | 組み立てで `AVX-512 が必要` | CPU に AVX-512 があるか。`.cargo/config.toml` の `target-cpu=native` を消していないか |
 | 起動時に `Unable to dynamically load the "nvrtc" shared library` | `LD_LIBRARY_PATH` に `libnvrtc.so` のディレクトリがあるか。Nix では `nix develop -c` を付けて実行する |
 | カーネルの読み込みで失敗する | NVRTC の版がドライバより新しくないか。GPU が計算能力 12.0 か |
-| `に safetensors も .strata もない` | 重みのディレクトリに `model-00001-of-00001.safetensors` か `.strata` があるか |
+| `に safetensors も .strata もない` | 重みのディレクトリに `model-00001-of-00001.safetensors`、`.gguf`、`.strata` のいずれかがあるか |
 | `tokenizer.json を読めない` | 重みのディレクトリに `tokenizer.json` があるか |
 | 起動時に VRAM が足りない | ほかのプロセスが VRAM を使っていないか。`OCTO_CTX` を小さくするか、`OCTO_DRAFT=0` で下書きモデルを読まない |
 | HTTP 400 `文脈長の上限を超えている` | プロンプトが `OCTO_CTX` 以上の長さ。`OCTO_CTX` を大きくする |

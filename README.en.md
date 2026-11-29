@@ -6,7 +6,7 @@
 
 An inference engine that runs the text part of Thinking Machines Lab's [Inkling-2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on a single NVIDIA GPU. Written in Rust and CUDA. It has three modes: an OpenAI-compatible HTTP API, a one-shot question in the terminal, and a benchmark.
 
-It reads two weight formats: the official safetensors (NVFP4 and MXFP8), and SQ-10 (`.strata`, about 10.5 GB), a quantized format distributed by [Strata](https://github.com/Niko1221/Strata). With SQ-10 the whole model fits in VRAM on a 16 GB GPU. Generation uses speculative decoding: a small draft model guesses a few tokens ahead, the main model checks them in one pass, and only the tokens the main model confirms are kept. The draft model is either [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) from Inco AI (`dflash2.safetensors`) or the official DSpark (`mtp.safetensors`).
+It reads three weight formats: the official safetensors (NVFP4 and MXFP8), SQ-10 (`.strata`, about 10.5 GB) distributed by [Strata](https://github.com/Niko1221/Strata), and GSQ-RCO quantized GGUF (`.gguf`) distributed by ISTA-DASLab. With SQ-10 the whole model fits in VRAM on a 16 GB GPU. Generation uses speculative decoding: a small draft model guesses a few tokens ahead, the main model checks them in one pass, and only the tokens the main model confirms are kept. The draft model is either [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) from Inco AI (`dflash2.safetensors`) or the official DSpark (`mtp.safetensors`). GGUF does not use a draft model.
 
 Development and measurements were done on one RTX 5060 Ti 16 GB, a Ryzen 7 7700, and WSL2 on Windows 11 (about 25 GB of RAM assigned). Other environments have not been tested.
 
@@ -151,7 +151,7 @@ cargo build --release
 
 ## Getting the weights
 
-The weight directory holds `tokenizer.json` and one of the two formats below. For the draft model, `dflash2.safetensors` (DFlash2) is loaded if present, otherwise `mtp.safetensors` (DSpark). Set `OCTO_DRAFT=dspark` to use DSpark even when `dflash2.safetensors` is present, or `OCTO_DRAFT=0` to use no draft model. The examples use the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) (`hf`).
+The weight directory holds `tokenizer.json` and one of the formats below. For the draft model, `dflash2.safetensors` (DFlash2) is loaded if present, otherwise `mtp.safetensors` (DSpark). Set `OCTO_DRAFT=dspark` to use DSpark even when `dflash2.safetensors` is present, or `OCTO_DRAFT=0` to use no draft model (GGUF always uses no draft model). The examples use the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) (`hf`).
 
 ### SQ-10 (for 16 GB GPUs)
 
@@ -170,13 +170,24 @@ octoling reads only `.strata` v1.1 with SQ-10 experts (S2_K, S3_K, SF4). Other c
 
 (Experimental) If the directory also holds `experts.tq`, the experts it contains are computed from trellis-quantized weights (each weight is computed from a short window of a bit string, with no value table) instead of SQ-10's S2_K/S3_K, and the `.strata` may leave those experts out. An `experts.tq` at about 2.1 bits per expert weight (6.41 GB) plus a `.strata` without those experts and without the unused DSpark weights (1.66 GB) comes to 8.07 GB, with a lower KL divergence from the official weights than SQ-10 on English, code and Japanese text. Generation runs at about 90% of SQ-10's speed. The tools that build `experts.tq` are not in the repository yet.
 
+### GSQ-RCO GGUF (IQ3_S)
+
+[Inkling-2-Mini-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) from ISTA-DASLab compresses the experts with grouped activation quantization (GSQ) and RCO. The GGUF file contains its own chat template, but octoling uses the built-in template in `serve`, taken from the official `tokenizer.json`, so copy the tokenizer from the official repository.
+
+```sh
+hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --local-dir models/gsq-rco
+hf download thinkingmachines/Inkling-2-Mini tokenizer.json --local-dir models/gsq-rco
+```
+
+Supported builds are GGUF v3 with experts quantized as IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_0 or IQ4_NL, and other tensors as BF16, F32, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS. Other quantization combinations and `dspark-*.gguf` are not supported. Expert tensors are dequantized on CPU on demand rather than expanded into RAM all at once (`chat`, `bench` and `serve` work).
+
 ### Official weights
 
 ```sh
 hf download thinkingmachines/Inkling-2-Mini --local-dir models/official
 ```
 
-If the directory has `model-00001-of-00001.safetensors`, the official weights are loaded; otherwise the `.strata` file is. Vision weights are not used.
+If the directory has `model-00001-of-00001.safetensors`, the official weights are loaded; otherwise a `.gguf` file, and otherwise a `.strata` file. Vision weights are not used.
 
 ## Usage
 

@@ -34,6 +34,8 @@ pub(crate) type W = &'static [u16]; // BF16 の行優先行列 [out, in]
 
 pub(crate) struct Experts {
     pub(crate) mx: bool, // true なら MXFP8、false なら NVFP4
+    /// GGUF の量子化済み expert。w13/w2 は生のブロック列で、使う行だけ dequant する
+    pub(crate) gg: Option<&'static crate::gguf::GgufExperts>,
     pub(crate) w13: &'static [u8],
     pub(crate) s13: &'static [u8],
     pub(crate) a13: &'static [f32],
@@ -124,6 +126,81 @@ pub(crate) fn cast<T>(b: &'static [u8]) -> &'static [T] {
     mid
 }
 
+/// GGUF のテンソル名は safetensors と異なるので、build() が要求する名前を対応付ける。
+/// 2D テンソルは ggml の [in, out] をそのまま [out, in] として読めるが、clip/conv/router の
+/// ように座標軸が入れ替わっているものだけ transpose する。
+fn gguf_tensor(g: &'static crate::gguf::Gguf, name: &str, dtype: &str, shape: &[usize]) -> &'static [u8] {
+    let short = name.strip_prefix("model.llm.").unwrap_or(name);
+    let simple = |gn: &str| g.tensor(gn, dtype, shape);
+    match short {
+        "embed.weight" => simple("token_embd.weight"),
+        "embed_norm.weight" => simple("token_embd_norm.weight"),
+        "norm.weight" => simple("output_norm.weight"),
+        "unembed.weight" => simple("output.weight"),
+        "attn_res.output_query" => simple("output_res_query.weight"),
+        _ if short.starts_with("attn_res.attn_queries.") => {
+            let i: usize = short.rsplit('.').next().unwrap().parse().unwrap();
+            let n = if GLOBAL_LAYERS.contains(&i) { 3 } else { 1 };
+            g.tensor(&format!("blk.{}.attn_res_query.weight", i + 1), dtype, &[D * n])
+        }
+        _ if short.starts_with("attn_res.mlp_queries.") => {
+            let i: usize = short.rsplit('.').next().unwrap().parse().unwrap();
+            simple(&format!("blk.{i}.ffn_res_query.weight"))
+        }
+        _ if short.starts_with("layers.") => {
+            let rest = short.strip_prefix("layers.").unwrap();
+            let (li_s, tail) = rest.split_once('.').unwrap();
+            let prefix = format!("blk.{li_s}.");
+            let gn = |s: &str| format!("{prefix}{s}");
+            let li: usize = li_s.parse().unwrap();
+            let gl = GLOBAL_LAYERS.contains(&li);
+            match tail {
+                "attn_norm.weight" if !gl => simple(&gn("attn_norm.weight")),
+                "q_input_norm.weight" => simple(&gn("attn_q_inp_norm.weight")),
+                "k_input_norm.weight" => simple(&gn("attn_k_inp_norm.weight")),
+                "v_input_norm.weight" => simple(&gn("attn_v_inp_norm.weight")),
+                "attn.wq_du.weight" => simple(&gn("attn_q.weight")),
+                "attn.wr_du.weight" => simple(&gn("attn_rel.weight")),
+                "attn.gate_attn.weight" => simple(&gn("attn_gate.weight")),
+                "attn.wk_dv.weight" => simple(&gn("attn_k.weight")),
+                "attn.wv_dv.weight" => simple(&gn("attn_v.weight")),
+                "attn.wo_ud.weight" => simple(&gn("attn_output.weight")),
+                "attn.q_l2_clip.scale" => simple(&gn("attn_q_clip.weight")),
+                "attn.rel_l2_clip.scale" => simple(&gn("attn_rel_clip.weight")),
+                "attn.rel_logits_proj.proj" => simple(&gn("attn_rel_bias.weight")),
+                "attn.attn_sink_proj.weight" => simple(&gn("attn_sink_proj.weight")),
+                "attn.k_sconv.weight" => simple(&gn("attn_k_conv.weight")),
+                "attn.v_sconv.weight" => simple(&gn("attn_v_conv.weight")),
+                "attn.k_sconv.static_w" => simple(&gn("attn_k_conv.weight")),
+                "attn.v_sconv.static_w" => simple(&gn("attn_v_conv.weight")),
+                "attn.k_sconv.weight_proj" => simple(&gn("attn_k_conv_proj.weight")),
+                "attn.v_sconv.weight_proj" => simple(&gn("attn_v_conv_proj.weight")),
+                "attn_sconv.weight" => simple(&gn("attn_post_conv.weight")),
+                "mlp_sconv.weight" => simple(&gn("ffn_post_conv.weight")),
+                "mlp_norm.weight" => simple(&gn("ffn_norm.weight")),
+                "mlp.gate.weight" => simple(&gn("ffn_gate_inp.weight")),
+                "mlp.gate.bias" => simple(&gn("exp_probs_b.bias")),
+                _ if tail.starts_with("controllers.") => {
+                    let c = tail.strip_prefix("controllers.").unwrap().split('.').next().unwrap();
+                    let c = match c {
+                        "attn" => "q",
+                        x => x,
+                    };
+                    if tail.ends_with("down_weight") {
+                        simple(&gn(&format!("loop_{c}_ctrl_down.weight")))
+                    } else if tail.ends_with("gain_weight") {
+                        simple(&gn(&format!("loop_{c}_ctrl_gain.weight")))
+                    } else {
+                        simple(&gn(&format!("loop_{c}_ctrl_forget.weight")))
+                    }
+                }
+                _ => panic!("GGUF に {name} の対応がない"),
+            }
+        }
+        _ => panic!("GGUF に {name} の対応がない"),
+    }
+}
+
 impl Model {
     pub fn load(st: SafeTensors) -> Self {
         let st: &'static SafeTensors = Box::leak(Box::new(st));
@@ -145,6 +222,7 @@ impl Model {
             if i >= MXFP8_FROM {
                 Experts {
                     mx: true,
+                    gg: None,
                     w13: get(&e("w13_weight"), "F8_E4M3", &[N_EXP, 2 * FF, D]),
                     s13: get(&e("w13_weight_scale"), "U8", &[N_EXP, 2 * FF, D / 32]),
                     a13: &[],
@@ -157,6 +235,7 @@ impl Model {
             } else {
                 Experts {
                     mx: false,
+                    gg: None,
                     w13: get(&e("w13_weight"), "U8", &[N_EXP, 2 * FF, D / 2]),
                     s13: get(&e("w13_weight_scale"), "F8_E4M3", &[N_EXP, 2 * FF, D / 16]),
                     a13: f32s(&e("w13_weight_amax"), &[N_EXP]),
@@ -168,20 +247,34 @@ impl Model {
                 }
             }
         };
-        Self::build(&get, &experts, &|_| None, None)
+        Self::build(&get, &experts, &|_| None, None, None)
     }
 
-    /// dir の公式の重み (safetensors) か、なければ .strata を読む
+    /// dir の公式の重み (safetensors)、GSQ-RCO GGUF、または .strata を読む
     pub fn open(dir: &std::path::Path) -> Self {
         let st = dir.join("model-00001-of-00001.safetensors");
         if st.exists() {
             return Self::load(SafeTensors::open(st).expect("重みを開けない"));
         }
+        if let Some(path) = std::fs::read_dir(dir)
+            .expect("重みのディレクトリを読めない")
+            .filter_map(|e| Some(e.ok()?.path()))
+            .find(|p| p.extension().is_some_and(|x| x == "gguf") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("dspark-")))
+        {
+            let g: &'static crate::gguf::Gguf = Box::leak(Box::new(crate::gguf::Gguf::open(&path).unwrap_or_else(|e| panic!("{e}"))));
+            return Self::build(
+                &|name, dtype, shape| gguf_tensor(g, name, dtype, shape),
+                &|i| g.experts(i),
+                &|_| None,
+                None,
+                Some(&|j| cast(g.tensor(&format!("blk.{}.loop_msg_query.weight", CORE.0 + j), "F32", &[4, D]))),
+            );
+        }
         let pack = std::fs::read_dir(dir)
             .expect("重みのディレクトリを読めない")
             .filter_map(|e| Some(e.ok()?.path()))
             .find(|p| p.extension().is_some_and(|x| x == "strata"))
-            .unwrap_or_else(|| panic!("{} に safetensors も .strata もない", dir.display()));
+            .unwrap_or_else(|| panic!("{} に safetensors も .gguf も .strata もない", dir.display()));
         let pack = crate::strata::Pack::open(&pack).unwrap_or_else(|e| panic!("{e}"));
         let pack: &'static crate::strata::Pack = Box::leak(Box::new(pack));
         let mut m = Self::build(
@@ -189,6 +282,7 @@ impl Model {
             &|i| pack.experts(i),
             &|name| pack.q8(name),
             pack.s6("model.llm.unembed.weight"),
+            None,
         );
         // 同じディレクトリに experts.tq があれば、そこにある expert はトレリスの重みで計算する
         let tq_path = dir.join("experts.tq");
@@ -210,6 +304,9 @@ impl Model {
         experts: &dyn Fn(usize) -> Experts,
         q8: &dyn Fn(&str) -> Option<&'static [u8]>,
         unembed_s6: Option<&'static [u8]>,
+        // GGUF は loop_msg_query.weight を 1 テンソル [4, D] で持つ。None なら safetensors の
+        // middle_cycle_cross_pass_queries から組み立てる
+        loop_msg: Option<&dyn Fn(usize) -> &'static [f32]>,
     ) -> Self {
         let bf = |name: &str, shape: &[usize]| -> W { cast(get(name, "BF16", shape)) };
         let f32s = |name: &str, shape: &[usize]| -> &'static [f32] { cast(get(name, "F32", shape)) };
@@ -220,8 +317,11 @@ impl Model {
             let w = bf_f32(name, &[4, ch]);
             (0..ch).map(|c| [w[3 * ch + c], w[2 * ch + c], w[ch + c], w[c]]).collect()
         };
-        let q = f32s("model.llm.middle_cycle_cross_pass_queries", &[24, D]);
-        let kvq = f32s("model.llm.middle_cycle_cross_pass_kv_queries", &[24, D]);
+        let (q, kvq): (&[f32], &[f32]) = if loop_msg.is_some() {
+            (&[], &[])
+        } else {
+            (f32s("model.llm.middle_cycle_cross_pass_queries", &[24, D]), f32s("model.llm.middle_cycle_cross_pass_kv_queries", &[24, D]))
+        };
 
         let layers = (0..N_LAYER)
             .map(|i| {
@@ -281,12 +381,15 @@ impl Model {
                     router_bias: f32s(&n("mlp.gate.bias"), &[N_EXP]),
                     experts: experts(i),
                     ctrl: in_core.then(|| [ctrl("attn"), ctrl("k"), ctrl("v"), ctrl("mlp")]),
-                    msg_query: in_core.then(|| {
-                        let j = i - CORE.0;
-                        [&q[2 * j * D..], &kvq[2 * j * D..], &kvq[(2 * j + 1) * D..], &q[(2 * j + 1) * D..]]
-                            .iter()
-                            .flat_map(|r| r[..D].iter().copied())
-                            .collect()
+                    msg_query: in_core.then(|| match loop_msg {
+                        Some(f) => f(i - CORE.0).to_vec(),
+                        None => {
+                            let j = i - CORE.0;
+                            [&q[2 * j * D..], &kvq[2 * j * D..], &kvq[(2 * j + 1) * D..], &q[(2 * j + 1) * D..]]
+                                .iter()
+                                .flat_map(|r| r[..D].iter().copied())
+                                .collect()
+                        }
                     }),
                 }
             })
@@ -724,15 +827,18 @@ fn mv(w: W, x: &[f32]) -> Vec<f32> {
 impl Experts {
     /// gate/up と down の大域スケール。MXFP8 は 1
     fn g13(&self, ex: usize) -> f32 {
-        if self.mx { 1.0 } else { self.a13[ex] / 2688.0 }
+        if self.mx || self.gg.is_some() { 1.0 } else { self.a13[ex] / 2688.0 }
     }
 
     fn g2(&self, ex: usize) -> f32 {
-        if self.mx { 1.0 } else { self.a2[ex] / 2688.0 }
+        if self.mx || self.gg.is_some() { 1.0 } else { self.a2[ex] / 2688.0 }
     }
 
     /// expert ex の gate/up の行 r と x の内積
     fn up(&self, ex: usize, r: usize, x: &[f32]) -> f32 {
+        if let Some(g) = self.gg {
+            return g.up(ex, r, x);
+        }
         match &self.sk {
             Some(s) => s.up(ex, r, x),
             None => self.dot(self.w13, self.s13, ex * 2 * FF + r, x) * self.g13(ex),
@@ -741,6 +847,9 @@ impl Experts {
 
     /// expert ex の down の行 r と活性の内積
     fn down(&self, ex: usize, r: usize, act: &[f32]) -> f32 {
+        if let Some(g) = self.gg {
+            return g.down(ex, r, act);
+        }
         match &self.sk {
             Some(s) => s.down(ex, r, act),
             None => self.dot(self.w2, self.s2, ex * D + r, act) * self.g2(ex),
@@ -750,6 +859,16 @@ impl Experts {
     /// 行 row を f32 に展開する。NVFP4 は amax の大域スケールを掛ける前の値
     fn dequant(&self, w: &[u8], s: &[u8], row: usize, out: &mut [f32]) {
         let n = out.len();
+        if let Some(g) = self.gg {
+            if n == D {
+                let ex = row / (2 * FF);
+                g.dequant13(ex, row % (2 * FF), out);
+            } else {
+                let ex = row / D;
+                g.dequant2(ex, row % D, out);
+            }
+            return;
+        }
         if self.mx {
             dequant_mxfp8(&w[row * n..][..n], &s[row * n / 32..][..n / 32], out)
         } else {
@@ -760,6 +879,11 @@ impl Experts {
     /// 行 row と x の内積。NVFP4 は amax の大域スケールを掛ける前の値を返す。
     fn dot(&self, w: &[u8], s: &[u8], row: usize, x: &[f32]) -> f32 {
         let n = x.len();
+        if self.gg.is_some() {
+            let mut v = vec![0.0; n];
+            self.dequant(w, s, row, &mut v);
+            return v.iter().zip(x).map(|(v, x)| v * x).sum();
+        }
         if self.mx {
             dot_mxfp8(&w[row * n..][..n], &s[row * n / 32..][..n / 32], x)
         } else {
