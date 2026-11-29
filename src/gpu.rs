@@ -1,5 +1,5 @@
 //! GPU (CUDA) 版の順伝播。計算の順序は model.rs の CPU 版と同じ。
-//! 20〜23層の MXFP8 expert は VRAM に載らないので CPU で計算する。埋め込み表も CPU に置く。
+//! 20〜23層の MXFP8 expert は VRAM に載らないので CPU で計算する。GGUF の expert は量子化したまま VRAM に載せ、カーネルが直接 dequant する。埋め込み表も CPU に置く。
 //! 生成 (forward) は1トークンずつで、カーネル列を CUDA Graph に記録して再生する。
 //! prefill は最大 TMAX トークンをまとめて処理し、重みを読む回数をトークン数で割る。
 
@@ -161,9 +161,10 @@ fn q8_mat(parts: &[(Option<&'static [u8]>, W)], cols: usize) -> Option<Vec<u8>> 
 
 #[derive(Clone, Copy)]
 enum GExperts {
-    Fp4([P; 6]),                     // w13, s13, a13, w2, s2, a2
+    Fp4([P; 6]),                                                      // w13, s13, a13, w2, s2, a2
     Sk { tab: P, ixd: P, tq: bool }, // SQ 形式。tab は行列ごとの SkMat、ixd は活性の逆スケール [128][FF]。tq ならトレリスの expert がある
-    Host,                            // MXFP8。CPU と分担する
+    Gg { w13: P, w2: P, ty13: u32, ty2: u32, row13: i32, row2: i32 }, // GGUF。量子化バイト列を GPU で直接読む
+    Host,                            // MXFP8 など。CPU と分担する
 }
 
 struct GSlot {
@@ -290,6 +291,7 @@ pub struct Gpu {
     output_query: P,
     msg_queries: P, // ループの 12 層の msg_query を並べたもの [12][4][D]
     rot: [P; 4],    // トレリスの expert の入力側の回転 (D の符号, D の q, FF の符号, FF の q)。tq.rs の Rot
+    gg_tab: P,      // GGUF の格子表。gpu.cu の GG_* オフセットで参照する
     small: Bufs,
     big: Bufs, // expert の枠と同じ場所
     pos: usize,
@@ -317,7 +319,7 @@ pub struct Gpu {
     // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに HA バイト。文脈が VRAM_CTX 以下なら使わない
     ha: (P, usize),
     host_seq: RefCell<Vec<HostEv>>, // 1トークンのグラフが CPU を待つ順番
-    moe_seq: RefCell<Vec<usize>>,   // グラフを切った順番の MoE の層番号 (GGUF は全層を切る)
+    moe_seq: RefCell<Vec<usize>>,   // グラフを切った順番の MoE の層番号 (GPU カーネルの無い形式だけ)
     token_done: CudaEvent,          // 生成の1トークン分の CUDA Graph の終わり
 }
 
@@ -383,7 +385,7 @@ struct XCache {
 const GPU_PER_GROUP: f64 = 4.6e-3;
 const CPU_PER_ASSIGN: f64 = 32e-6;
 
-const KERNELS: [&str; 87] = [
+const KERNELS: [&str; 89] = [
     "moe_tqb",
     "rot_tq",
     "mv_bf16",
@@ -471,6 +473,8 @@ const KERNELS: [&str; 87] = [
     "mv_s6",
     "s6_to_bf16",
     "gemm_sk_i8",
+    "moe_up_gg",
+    "moe_down_gg",
 ];
 
 fn as_bytes<T>(v: &[T]) -> &[u8] {
@@ -495,7 +499,7 @@ impl Gpu {
         }
         let cpu: &'static Model = Box::leak(Box::new(cpu));
         // SQ 形式は VRAM に余裕があるので、長い文脈の KV も VRAM に置く
-        let host_kv = n_ctx > VRAM_CTX && cpu.layers.iter().any(|l| l.experts.mx);
+        let host_kv = n_ctx > VRAM_CTX && cpu.layers.iter().any(|l| l.experts.mx || l.experts.gg.is_some());
         let kvq = kv_format(n_ctx, host_kv);
         let kv_bytes = if kvq == 1 { 1024 } else { 2048 };
         let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
@@ -512,6 +516,8 @@ impl Gpu {
             Some(b) => M { p: up.bytes(&b), q8: true },
             None => M { p: bfs(&parts.iter().map(|p| p.1).collect::<Vec<W>>(), up), q8: false },
         };
+        // GGUF の格子表は全層で共用する (33,936 バイト)
+        let gg_tab = if cpu.layers.iter().any(|l| l.experts.gg.is_some()) { up.bytes(&crate::gguf::gpu_tables()) } else { 0 };
         let layers = cpu
             .layers
             .iter()
@@ -561,7 +567,16 @@ impl Gpu {
                         let base = up.bytes(&im.bytes);
                         let tab: Vec<[u64; 3]> = im.tab.iter().map(|m| [base + m[0], base + m[1], m[2]]).collect();
                         GExperts::Sk { tab: up.bytes(as_bytes(&tab)), ixd: f32s(&im.ixd, &mut up), tq: trellis.contains(&true) }
-                    } else if e.mx || e.gg.is_some() {
+                    } else if let Some(gg) = &e.gg {
+                        let (r13, t13, n13) = gg.raw13();
+                        let (r2, t2, n2) = gg.raw2();
+                        if crate::gguf::gpu_supported(t13) && crate::gguf::gpu_supported(t2) {
+                            // 量子化バイト列を VRAM に常駐させ、カーネルが直接 dequant する
+                            GExperts::Gg { w13: up.bytes(r13), w2: up.bytes(r2), ty13: t13, ty2: t2, row13: n13 as i32, row2: n2 as i32 }
+                        } else {
+                            GExperts::Host
+                        }
+                    } else if e.mx {
                         GExperts::Host
                     } else {
                         GExperts::Fp4([e.w13, e.s13, as_bytes(e.a13), e.w2, e.s2, as_bytes(e.a2)].map(|b| up.bytes(b)))
@@ -671,6 +686,7 @@ impl Gpu {
             output_query,
             msg_queries,
             rot,
+            gg_tab,
             small,
             big,
             pos: 0,
@@ -1797,6 +1813,14 @@ impl Gpu {
                     k!(self, "gemm_nvfp4_grouped", (D / 64, 128), 128, 0; w2, s2, a2, D as i32, FF as i32, b.act, 1i32, b.order, b.off, b.yd);
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
                 }
+            }
+            GExperts::Gg { w13, w2, ty13, ty2, row13, row2 } => {
+                // GGUF の量子化重みは VRAM に常駐しているので、CPU を挟まず dequant しながら計算する
+                let tab = self.gg_tab;
+                k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256), 256, 0;
+                    w13, tab, ty13 as i32, row13, b.ids, b.h, b.act, t as i32);
+                k!(self, "moe_down_gg", (t * D * 32).div_ceil(256), 256, 0;
+                    w2, tab, ty2 as i32, row2, b.ids, b.wts, b.act, b.y, t as i32);
             }
             // CPU との受け渡しをグラフの中で待つ (serve_host)。グラフを切らずに 1 トークンを回す
             GExperts::Host if t == 1 && self.capturing.get() => {

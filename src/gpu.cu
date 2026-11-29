@@ -3515,3 +3515,180 @@ extern "C" __global__ void done_host(const unsigned long long* best, unsigned lo
     __threadfence_system();
     *(volatile unsigned*)flag = 1;
 }
+
+// ---- GGUF の IQ 量子化重みを GPU で直接読む ----
+// 格子表は Rust (gguf.rs) が作って1回だけアップロードする。オフセットは gguf::gpu_tables と同じ。
+#define GG_KSIGNS 0
+#define GG_IQ2XXS 128
+#define GG_IQ2XS 2176
+#define GG_IQ2S 6272
+#define GG_IQ3XXS 14464
+#define GG_IQ3S 15488
+#define GG_IQ1S 17536
+#define GG_IQ4NL 33920
+
+__device__ __forceinline__ unsigned gg_u16(const u8* p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
+__device__ __forceinline__ unsigned gg_u32(const u8* p) { return gg_u16(p) | (gg_u16(p + 2) << 16); }
+__device__ __forceinline__ unsigned long long gg_grid(const u8* tab, int off, unsigned idx) {
+    return *(const unsigned long long*)(tab + off + (size_t)idx * 8);
+}
+__device__ __forceinline__ float gg_sign(u8 s, int j) { return (s & (1u << j)) ? -1.f : 1.f; }
+
+// 256 要素のグループの先頭 p から、レーン i が受け持つ 8 要素を v に展開する。
+// 計算と添字は gguf.rs の lane8 (CPU の decode_row と一致することをテスト済み) と同じ。
+__device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab, int i, float* v) {
+    if (ty == 19) { // IQ1_S
+        float d = h2f((half_t)gg_u16(p));
+        unsigned qh = gg_u16(p + 34 + 2 * (i >> 2));
+        float dl = d * (2.f * (float)((qh >> 12) & 7) + 1.f);
+        float delta = (qh & 0x8000) ? -0.125f : 0.125f;
+        unsigned idx = (unsigned)p[2 + 4 * (i >> 2) + (i & 3)] | ((((qh >> (3 * (i & 3))) & 7) << 8));
+        const u8* g = (const u8*)&((const unsigned long long*) (tab + GG_IQ1S))[idx];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = dl * ((float)(int)(signed char)g[j] + delta);
+    } else if (ty == 29) { // IQ1_M
+        int sh[4];
+        #pragma unroll
+        for (int k = 0; k < 4; k++) sh[k] = gg_u16(p + 48 + 2 * k);
+        unsigned bits = (sh[0] >> 12) | ((sh[1] >> 8) & 0x00f0) | ((sh[2] >> 4) & 0x0f00) | (sh[3] & 0xf000);
+        float d = h2f((half_t)bits);
+        int ib = i >> 2, l = i & 3;
+        unsigned sv = sh[ib >> 1];
+        float dl = d * (2.f * (float)((sv >> (6 * (ib & 1) + 3 * (l >> 1))) & 7) + 1.f);
+        unsigned q0 = p[32 + 2 * ib], q1 = p[33 + 2 * ib];
+        unsigned idx;
+        float delta;
+        if (l == 0) { idx = p[4 * ib] | ((q0 << 8) & 0x700); delta = (q0 & 0x08) ? -0.125f : 0.125f; }
+        else if (l == 1) { idx = p[4 * ib + 1] | ((q0 << 4) & 0x700); delta = (q0 & 0x80) ? -0.125f : 0.125f; }
+        else if (l == 2) { idx = p[4 * ib + 2] | ((q1 << 8) & 0x700); delta = (q1 & 0x08) ? -0.125f : 0.125f; }
+        else { idx = p[4 * ib + 3] | ((q1 << 4) & 0x700); delta = (q1 & 0x80) ? -0.125f : 0.125f; }
+        const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ1S))[idx];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = dl * ((float)(int)(signed char)g[j] + delta);
+    } else if (ty == 16) { // IQ2_XXS
+        float d = h2f((half_t)gg_u16(p));
+        int ib = i >> 2, l = i & 3;
+        unsigned a0 = gg_u32(p + 2 + 8 * ib), a1 = gg_u32(p + 6 + 8 * ib);
+        float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+        unsigned aux[2] = {a0, a1};
+        const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ2XXS))[((const u8*)aux)[l]];
+        u8 sg = tab[GG_KSIGNS + ((a1 >> (7 * l)) & 127)];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
+    } else if (ty == 17) { // IQ2_XS
+        float d = h2f((half_t)gg_u16(p));
+        int ib = i >> 2, l = i & 3;
+        unsigned sc = p[66 + ib];
+        float db = d * (0.5f + (float)((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
+        unsigned sv = gg_u16(p + 2 + 2 * (4 * ib + l));
+        const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ2XS))[sv & 511];
+        u8 sg = tab[GG_KSIGNS + (sv >> 9)];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
+    } else if (ty == 22) { // IQ2_S
+        float d = h2f((half_t)gg_u16(p));
+        int ib = i >> 2, l = i & 3;
+        unsigned sc = p[74 + ib];
+        float db = d * (0.5f + (float)((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
+        unsigned idx = (unsigned)p[2 + 4 * ib + l] | (((unsigned)p[66 + ib] << (8 - 2 * l)) & 0x300);
+        const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ2S))[idx];
+        u8 sg = p[2 + 32 + 4 * ib + l];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
+    } else if (ty == 18) { // IQ3_XXS
+        float d = h2f((half_t)gg_u16(p));
+        int sub = i >> 2, l = i & 3;
+        unsigned a = gg_u32(p + 66 + 4 * sub);
+        float db = d * (0.5f + (float)(a >> 28)) * 0.5f;
+        const u8* g1 = (const u8*)&((const unsigned int*)(tab + GG_IQ3XXS))[p[2 + 8 * sub + 2 * l]];
+        const u8* g2 = (const u8*)&((const unsigned int*)(tab + GG_IQ3XXS))[p[2 + 8 * sub + 2 * l + 1]];
+        u8 sg = tab[GG_KSIGNS + ((a >> (7 * l)) & 127)];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)((j < 4) ? g1[j] : g2[j - 4]) * gg_sign(sg, j);
+    } else if (ty == 21) { // IQ3_S
+        float d = h2f((half_t)gg_u16(p));
+        int sub = i >> 2, l = i & 3;
+        unsigned h = p[66 + sub];
+        int at = 8 * sub + 2 * l;
+        unsigned i1 = (unsigned)p[2 + at] | ((h << (8 - 2 * l)) & 256);
+        unsigned i2 = (unsigned)p[2 + at + 1] | ((h << (7 - 2 * l)) & 256);
+        const u8* g1 = (const u8*)&((const unsigned int*)(tab + GG_IQ3S))[i1];
+        const u8* g2 = (const u8*)&((const unsigned int*)(tab + GG_IQ3S))[i2];
+        u8 sg = p[74 + 4 * sub + l];
+        float db = d * (1.f + 2.f * (float)((p[106 + (sub >> 1)] >> (4 * (sub & 1))) & 15));
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)((j < 4) ? g1[j] : g2[j - 4]) * gg_sign(sg, j);
+    } else if (ty == 42) { // Q2_0
+        int blk = i >> 3, j = (i & 7) * 8;
+        float d = h2f((half_t)gg_u16(p + blk * 18));
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            unsigned q = (p[blk * 18 + 2 + (j + k) / 4] >> (2 * ((j + k) & 3))) & 3;
+            v[k] = (float)((int)q - 1) * d;
+        }
+    } else if (ty == 20) { // IQ4_NL
+        int blk = i >> 2, q = i & 3;
+        float d = h2f((half_t)gg_u16(p + blk * 18));
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            unsigned b = p[blk * 18 + 2 + (q & 1) * 8 + k];
+            int nib = (q < 2) ? (int)(b & 15) : (int)(b >> 4);
+            v[k] = d * (float)(int)(signed char)tab[GG_IQ4NL + nib];
+        }
+    }
+}
+
+// 256 要素あたりの量子化ブロックのバイト数
+__device__ __forceinline__ int gg_group_bytes(unsigned ty) {
+    if (ty == 19 || ty == 29) return 50;
+    if (ty == 16) return 66;
+    if (ty == 17) return 74;
+    if (ty == 22) return 82;
+    if (ty == 18) return 98;
+    if (ty == 21) return 110;
+    if (ty == 42) return 72;
+    return 144; // IQ4_NL
+}
+
+// 1 行 w (n 要素) と入力 x の内積の、このレーンの部分和
+__device__ __forceinline__ float gg_row(unsigned ty, const u8* w, const u8* tab, int row_bytes, const float* x, int n, int lane) {
+    int gb = gg_group_bytes(ty);
+    float acc = 0.f;
+    for (int g = 0; g < n / 256; g++) {
+        float v[8];
+        gg_lane8(ty, w + (size_t)g * gb, tab, lane, v);
+        const float* xx = x + g * 256 + lane * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc += v[j] * xx[j];
+    }
+    return acc;
+}
+
+// (GGUF) 選ばれた8 expert の gate/up を計算して SITU をかける。1ワープが割り当て a の1行を受け持つ
+extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* ids, const float* x, float* act, int T) {
+    int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (gw >= T * TOPK * FF) return;
+    PDL();
+    int a = gw / FF, i = gw % FF, ex = ids[a];
+    const float* xt = x + (size_t)(a / TOPK) * D;
+    size_t row = (size_t)ex * 2 * FF + 2 * i;
+    float g = warp_sum(gg_row(ty13, w13 + row * row13, tab, row13, xt, D, lane));
+    float u = warp_sum(gg_row(ty13, w13 + (row + 1) * row13, tab, row13, xt, D, lane));
+    if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
+}
+
+// (GGUF) down 射影と8 expert の重み付き和。1ワープがトークン t の1行を受け持つ
+extern "C" __global__ void moe_down_gg(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* ids, const float* wts, const float* act, float* y, int T) {
+    int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (gw >= T * D) return;
+    int t = gw / D, r = gw % D;
+    PDL();
+    float acc = 0.f;
+    for (int k = 0; k < TOPK; k++) {
+        int a = t * TOPK + k, ex = ids[a];
+        const u8* w = w2 + ((size_t)ex * D + r) * row2;
+        acc += gg_row(ty2, w, tab, row2, act + (size_t)a * FF, FF, lane) * wts[a];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t)t * D + r] = acc;
+}

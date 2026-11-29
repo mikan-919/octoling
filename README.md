@@ -206,7 +206,7 @@ hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --lo
 hf download thinkingmachines/Inkling-2-Mini tokenizer.json --local-dir models/gsq-rco
 ```
 
-読みられるのは GGUF v3 で、expert が IQ1_S・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。重みのテンソルは必要なときに CPU でデ量子化するので、丸ごと主記憶に展開しません（`chat`・`bench`・`serve` で使えます）。
+読みられるのは GGUF v3 で、expert が IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。expert の量子化バイト列は VRAM に載せ、計算時に GPU が格子表を使って直接デ量子化します（`chat`・`bench`・`serve` で使えます）。`bench` で `OCTO_CPU=1` なら従来どおり CPU でデ量子化します。
 
 ### 公式の重み
 

@@ -179,7 +179,7 @@ hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --lo
 hf download thinkingmachines/Inkling-2-Mini tokenizer.json --local-dir models/gsq-rco
 ```
 
-Supported builds are GGUF v3 with experts quantized as IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_0 or IQ4_NL, and other tensors as BF16, F32, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS. Other quantization combinations and `dspark-*.gguf` are not supported. Expert tensors are dequantized on CPU on demand rather than expanded into RAM all at once (`chat`, `bench` and `serve` work).
+Supported builds are GGUF v3 with experts quantized as IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_0 or IQ4_NL, and other tensors as BF16, F32, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS. Other quantization combinations and `dspark-*.gguf` are not supported. Expert tensors stay quantized in VRAM and the GPU dequantizes them with a shared lookup table while computing (`chat`, `bench` and `serve` work). With `OCTO_CPU=1` in `bench`, dequantization falls back to the CPU.
 
 ### Official weights
 

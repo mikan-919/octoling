@@ -276,6 +276,43 @@ impl GgufExperts {
         self.dequant2(ex, r, &mut w);
         w.iter().zip(act).map(|(w, x)| w * x).sum()
     }
+
+    /// GPU に送る gate/up の生データ、(量子化形式, 1 行のバイト数)
+    pub(crate) fn raw13(&self) -> (&'static [u8], u32, usize) {
+        (self.w13, self.w13_ty, self.w13_row)
+    }
+
+    /// GPU に送る down の生データ、(量子化形式, 1 行のバイト数)
+    pub(crate) fn raw2(&self) -> (&'static [u8], u32, usize) {
+        (self.w2, self.w2_ty, self.w2_row)
+    }
+}
+
+/// GPU の dequant カーネルが扱える量子化形式
+pub(crate) fn gpu_supported(ty: u32) -> bool {
+    matches!(ty, 19 | 29 | 16 | 17 | 22 | 18 | 21 | 42 | 20)
+}
+
+/// CUDA の dequant カーネルが読む格子表。gpu.cu の GG_* オフセットと同じ順で並べる。
+/// 合計 33,936 バイトで、すべて 16 バイト境界から始まる。
+pub(crate) fn gpu_tables() -> Vec<u8> {
+    let mut v = Vec::with_capacity(34_000);
+    v.extend_from_slice(as_bytes(&KSIGNS_IQ2XS));
+    v.extend_from_slice(as_bytes(&IQ2XXS_GRID));
+    v.extend_from_slice(as_bytes(&IQ2XS_GRID));
+    v.extend_from_slice(as_bytes(&IQ2S_GRID));
+    v.extend_from_slice(as_bytes(&IQ3XXS_GRID));
+    v.extend_from_slice(as_bytes(&IQ3S_GRID));
+    v.extend_from_slice(as_bytes(&IQ1S_GRID));
+    v.extend_from_slice(as_bytes(&KVALUES_IQ4NL));
+    assert_eq!(v.len(), 33_936);
+    v
+}
+
+/// 任意の型の配列をバイト列として読む
+fn as_bytes<T>(v: &[T]) -> &[u8] {
+    // SAFETY: 数値の配列をバイト列として読むだけ
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
 struct Reader<'a> {
@@ -4777,5 +4814,198 @@ mod tests {
         let g = gguf(build(&[], &[("q", 20, &[32], b)], 32));
         let r = std::panic::catch_unwind(|| g.tensor("q", "F32", &[16]));
         assert!(r.is_err());
+    }
+
+    const GG_KSIGNS: usize = 0;
+    const GG_IQ2XXS: usize = 128;
+    const GG_IQ2XS: usize = 2176;
+    const GG_IQ2S: usize = 6272;
+    const GG_IQ3XXS: usize = 14464;
+    const GG_IQ3S: usize = 15488;
+    const GG_IQ1S: usize = 17536;
+    const GG_IQ4NL: usize = 33920;
+
+    fn tab_u64(tab: &[u8], off: usize, idx: usize) -> u64 {
+        u64::from_le_bytes(tab[off + idx * 8..][..8].try_into().unwrap())
+    }
+
+    fn tab_u32(tab: &[u8], off: usize, idx: usize) -> u32 {
+        u32::from_le_bytes(tab[off + idx * 4..][..4].try_into().unwrap())
+    }
+
+    /// CUDA の lane_dequant8 と同じ並び。レーン i (0..31) が 256 要素中 [8i, 8i+8) を返す。
+    fn lane8(ty: u32, p: &[u8], tab: &[u8], i: usize) -> [f32; 8] {
+        let u16at = |o: usize| u16::from_le_bytes([p[o], p[o + 1]]);
+        let u32at = |o: usize| u32::from_le_bytes(p[o..][..4].try_into().unwrap());
+        let sign = |s: u8, j: usize| if s & (1 << j) != 0 { -1.0 } else { 1.0 };
+        match ty {
+            19 => {
+                let d = f16(u16at(0));
+                let qh = u16at(34 + 2 * (i / 4));
+                let dl = d * (2.0 * ((qh >> 12) & 7) as f32 + 1.0);
+                let delta = if qh & 0x8000 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+                let idx = p[2 + 4 * (i / 4) + i % 4] as usize | ((((qh >> (3 * (i % 4))) & 7) as usize) << 8);
+                let g = tab_u64(tab, GG_IQ1S, idx).to_le_bytes();
+                std::array::from_fn(|j| dl * (g[j] as i8 as f32 + delta))
+            }
+            29 => {
+                let s = |k: usize| u16::from_le_bytes([p[48 + 2 * k], p[49 + 2 * k]]);
+                let bits = (s(0) >> 12) | ((s(1) >> 8) & 0x00f0) | ((s(2) >> 4) & 0x0f00) | (s(3) & 0xf000);
+                let d = f16(bits);
+                let (ib, l) = (i / 4, i % 4);
+                let v = s(ib / 2);
+                let dl = d * (2.0 * ((v >> (6 * (ib % 2) + 3 * (l / 2))) & 7) as f32 + 1.0);
+                let (q0, q1) = (p[32 + 2 * ib], p[33 + 2 * ib]);
+                let idx = match l {
+                    0 => p[4 * ib] as usize | ((q0 as usize) << 8 & 0x700),
+                    1 => p[4 * ib + 1] as usize | ((q0 as usize) << 4 & 0x700),
+                    2 => p[4 * ib + 2] as usize | ((q1 as usize) << 8 & 0x700),
+                    _ => p[4 * ib + 3] as usize | ((q1 as usize) << 4 & 0x700),
+                };
+                let delta = match l {
+                    0 => {
+                        if q0 & 0x08 != 0 {
+                            -IQ1S_DELTA
+                        } else {
+                            IQ1S_DELTA
+                        }
+                    }
+                    1 => {
+                        if q0 & 0x80 != 0 {
+                            -IQ1S_DELTA
+                        } else {
+                            IQ1S_DELTA
+                        }
+                    }
+                    2 => {
+                        if q1 & 0x08 != 0 {
+                            -IQ1S_DELTA
+                        } else {
+                            IQ1S_DELTA
+                        }
+                    }
+                    _ => {
+                        if q1 & 0x80 != 0 {
+                            -IQ1S_DELTA
+                        } else {
+                            IQ1S_DELTA
+                        }
+                    }
+                };
+                let g = tab_u64(tab, GG_IQ1S, idx).to_le_bytes();
+                std::array::from_fn(|j| dl * (g[j] as i8 as f32 + delta))
+            }
+            16 => {
+                let d = f16(u16at(0));
+                let (ib, l) = (i / 4, i % 4);
+                let (a0, a1) = (u32at(2 + 8 * ib), u32at(6 + 8 * ib));
+                let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
+                let aux: Vec<u8> = a0.to_le_bytes().into_iter().chain(a1.to_le_bytes()).collect();
+                let g = tab_u64(tab, GG_IQ2XXS, aux[l] as usize).to_le_bytes();
+                let s = tab[GG_KSIGNS + ((a1 >> (7 * l)) & 127) as usize];
+                std::array::from_fn(|j| db * g[j] as f32 * sign(s, j))
+            }
+            17 => {
+                let d = f16(u16at(0));
+                let (ib, l) = (i / 4, i % 4);
+                let sc = p[66 + ib];
+                let db = d * (0.5 + (if l < 2 { sc & 0xf } else { sc >> 4 }) as f32) * 0.25;
+                let v = u16at(2 + 2 * (4 * ib + l));
+                let g = tab_u64(tab, GG_IQ2XS, (v & 511) as usize).to_le_bytes();
+                let s = tab[GG_KSIGNS + (v >> 9) as usize];
+                std::array::from_fn(|j| db * g[j] as f32 * sign(s, j))
+            }
+            22 => {
+                let d = f16(u16at(0));
+                let (ib, l) = (i / 4, i % 4);
+                let sc = p[74 + ib];
+                let db = d * (0.5 + (if l < 2 { sc & 0xf } else { sc >> 4 }) as f32) * 0.25;
+                let idx = p[2 + 4 * ib + l] as usize | ((p[66 + ib] as usize) << (8 - 2 * l) & 0x300);
+                let g = tab_u64(tab, GG_IQ2S, idx).to_le_bytes();
+                let s = p[2 + 32 + 4 * ib + l];
+                std::array::from_fn(|j| db * g[j] as f32 * sign(s, j))
+            }
+            18 => {
+                let d = f16(u16at(0));
+                let (sub, l) = (i / 4, i % 4);
+                let a = u32at(66 + 4 * sub);
+                let db = d * (0.5 + (a >> 28) as f32) * 0.5;
+                let g1 = tab_u32(tab, GG_IQ3XXS, p[2 + 8 * sub + 2 * l] as usize).to_le_bytes();
+                let g2 = tab_u32(tab, GG_IQ3XXS, p[2 + 8 * sub + 2 * l + 1] as usize).to_le_bytes();
+                let s = tab[GG_KSIGNS + ((a >> (7 * l)) & 127) as usize];
+                std::array::from_fn(|j| {
+                    let (g, k) = if j < 4 { (g1[j], j) } else { (g2[j - 4], j) };
+                    db * g as f32 * sign(s, k)
+                })
+            }
+            21 => {
+                let d = f16(u16at(0));
+                let (sub, l) = (i / 4, i % 4);
+                let h = p[66 + sub] as usize;
+                let at = 8 * sub + 2 * l;
+                let i1 = p[2 + at] as usize | ((h << (8 - 2 * l)) & 256);
+                let i2 = p[2 + at + 1] as usize | ((h << (7 - 2 * l)) & 256);
+                let g1 = tab_u32(tab, GG_IQ3S, i1).to_le_bytes();
+                let g2 = tab_u32(tab, GG_IQ3S, i2).to_le_bytes();
+                let s = p[74 + 4 * sub + l];
+                let db = d * (1.0 + 2.0 * ((p[106 + sub / 2] >> (4 * (sub % 2))) & 0xf) as f32);
+                std::array::from_fn(|j| {
+                    let (g, k) = if j < 4 { (g1[j], j) } else { (g2[j - 4], j) };
+                    db * g as f32 * sign(s, k)
+                })
+            }
+            42 => {
+                let (blk, j) = (i / 8, (i % 8) * 8);
+                let d = f16(u16at(blk * 18));
+                std::array::from_fn(|k| {
+                    let b = p[blk * 18 + 2 + (j + k) / 4];
+                    ((b >> (2 * ((j + k) % 4))) & 3) as f32 - 1.0
+                })
+                .map(|v| v * d)
+            }
+            20 => {
+                let (blk, q) = (i / 4, i % 4);
+                let d = f16(u16at(blk * 18));
+                let kv = &tab[GG_IQ4NL..];
+                std::array::from_fn(|k| {
+                    let b = p[blk * 18 + 2 + (q % 2) * 8 + k];
+                    let v = if q < 2 { b & 0xf } else { b >> 4 };
+                    d * (kv[v as usize] as i8) as f32
+                })
+            }
+            _ => panic!("未対応 {ty}"),
+        }
+    }
+
+    /// CUDA と同じ 256 要素グループ分割で、各行の全要素が decode_row と一致することを確かめる
+    #[test]
+    fn gpu_lane_dequant_matches_cpu() {
+        let tab = gpu_tables();
+        let mut seed = 0x1234_5678u64;
+        let mut rand = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        for ty in [19u32, 29, 16, 17, 22, 18, 21, 42, 20] {
+            let (_, gb) = layout(ty).unwrap();
+            for n in [256usize, 1152] {
+                let row_bytes = n / layout(ty).unwrap().0 * gb;
+                let raw: Vec<u8> = (0..row_bytes).map(|_| rand()).collect();
+                let mut want = vec![0f32; n];
+                decode_row(ty, &raw, &mut want, "test");
+                for (g, chunk) in raw.chunks(gb * (256 / layout(ty).unwrap().0)).enumerate() {
+                    let lim = (n - g * 256).min(256);
+                    for i in 0..32 {
+                        if i * 8 >= lim {
+                            continue;
+                        }
+                        let got = lane8(ty, chunk, &tab, i);
+                        for (j, v) in got.into_iter().enumerate() {
+                            assert_eq!(v, want[g * 256 + i * 8 + j], "ty {ty} n {n} g {g} i {i} j {j}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
