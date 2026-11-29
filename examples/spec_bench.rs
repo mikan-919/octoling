@@ -28,7 +28,7 @@ fn main() {
     let mut g = Gpu::new(m, ctx);
     let suffix_mode = std::env::var("OCTO_SUFFIX").is_ok();
     let mut d = if suffix_mode { None } else { Some(Drafter::load(&g, &Drafter::file(dir).expect("下書きモデルが無い"))) };
-    let mut sfx = suffix_mode.then(|| SuffixDrafter::default());
+    let mut sfx = suffix_mode.then(SuffixDrafter::default);
     let repeat = std::env::var("OCTO_REPEAT").map_or(1, |s| s.parse().unwrap());
     let force: Option<Vec<u32>> =
         std::env::var("OCTO_FORCE").ok().map(|f| std::fs::read_to_string(f).unwrap().trim().split(',').map(|t| t.parse().unwrap()).collect());
