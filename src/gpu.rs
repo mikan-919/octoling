@@ -12,10 +12,10 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// global 層の KV キャッシュを VRAM に置ける文脈の長さ。KV は f16 で、8192 トークンで global 層 268 MB、SWA 層のリング 250 MB。
+/// global 層の KV キャッシュを VRAM に置ける文脈の長さ。KV は bf16 で、8192 トークンで global 層 268 MB、SWA 層のリング 250 MB。
 /// 文脈長 (Gpu::new の ctx) がこれより長いと、global 層の KV を GPU から直接読める主記憶 (ページ固定) に置く。
 /// 1 位置あたり 8 スロット x (K + V) x 2 KB = 32 KB で、256K トークンなら 8.6 GB。
-/// ponytail: 主記憶の KV は f16 のまま。8 ビットにすれば量も生成時の読み出しも半分になる
+/// ponytail: 主記憶の KV は bf16 のまま。8 ビットにすれば量も生成時の読み出しも半分になる
 pub const VRAM_CTX: usize = 8192;
 
 /// prefill で一度に処理するトークン数の上限
@@ -296,7 +296,7 @@ pub struct Gpu {
     big: Bufs, // expert の枠と同じ場所
     pos: usize,
     kv_pin: usize,   // KV を主記憶へ写すときに経由するページ固定メモリ (PIN バイト)
-    kv_bytes: usize, // global 層の KV の 1 位置のバイト数 (K か V の片方)。f16 なら 2048、FP8 なら 1024
+    kv_bytes: usize, // global 層の KV の 1 位置のバイト数 (K か V の片方)。bf16 なら 2048、FP8 なら 1024
     ctx: usize,
     // T トークン分の GPU の処理を、CPU で MoE を計算する所で区切って記録した CUDA Graph。(T, 検証か) ごと
     graphs: RefCell<HashMap<(usize, bool), Vec<CudaGraph>>>,
@@ -2097,15 +2097,15 @@ impl Drafter {
     }
 }
 
-/// global 層の KV の形式 (gpu.cu の KVQ)。0 は f16、1 は FP8。OCTO_KV (f16 か fp8) で決め、無ければ文脈長の上限が VRAM_CTX を超えるとき FP8。
-/// KV が主記憶にあるときは CPU が f16 で読むので f16
+/// global 層の KV の形式 (gpu.cu の KVQ)。0 は bf16、1 は FP8。OCTO_KV (bf16 か fp8) で決め、無ければ文脈長の上限が VRAM_CTX を超えるとき FP8。
+/// KV が主記憶にあるときは CPU が bf16 で読むので bf16。OCTO_KV=f16 は旧名として受け付ける。
 fn kv_format(n_ctx: usize, host_kv: bool) -> u32 {
     match std::env::var("OCTO_KV").as_deref() {
         _ if host_kv => 0,
         Ok("fp8") => 1,
-        Ok("f16") => 0,
+        Ok("bf16") | Ok("f16") => 0,
         Err(_) => (n_ctx > VRAM_CTX) as u32,
-        Ok(v) => panic!("OCTO_KV は f16 か fp8 ({v})"),
+        Ok(v) => panic!("OCTO_KV は bf16 か fp8 ({v})"),
     }
 }
 

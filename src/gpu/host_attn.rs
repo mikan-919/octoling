@@ -15,7 +15,7 @@ const PRUNE: f32 = 30.0;
 /// out [24][128] は softmax の重み付き和 (sink の値はゼロベクトル)。出力ゲートはかけない
 ///
 /// # Safety
-/// kc, vc は n * 1024 個の f16 を読める
+/// kc, vc は n * 1024 個の bf16 を読める
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn attend(q: &[f32], r: &[f32], sinks: &[f32], kc: *const u16, vc: *const u16, n: usize, rel_proj: &[f32], out: &mut [f32]) {
     assert!(q.len() == N_HEAD * HD && r.len() == N_HEAD * N_REL && sinks.len() == N_HEAD && rel_proj.len() == N_REL * EXTENT);
@@ -69,7 +69,7 @@ unsafe fn part(q: &[f32], bias: &[f32], dn: usize, kc: *const u16, vc: *const u1
                     let qh = q.as_ptr().add(kvh * 3 * HD);
                     let (mut a0, mut a1, mut a2) = (_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps());
                     for e in (0..HD).step_by(16) {
-                        let k = _mm512_cvtph_ps(_mm256_loadu_si256(row.add(kvh * HD + e).cast()));
+                        let k = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(row.add(kvh * HD + e).cast())), 16));
                         a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qh.add(e)), k, a0);
                         a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qh.add(HD + e)), k, a1);
                         a2 = _mm512_fmadd_ps(_mm512_loadu_ps(qh.add(2 * HD + e)), k, a2);
@@ -106,7 +106,7 @@ unsafe fn part(q: &[f32], bias: &[f32], dn: usize, kc: *const u16, vc: *const u1
                     let vr = vc.add((s0 + r) * ROW + kvh * HD);
                     let w = p.map(|x| _mm512_set1_ps(x));
                     for e in (0..HD).step_by(16) {
-                        let v = _mm512_cvtph_ps(_mm256_loadu_si256(vr.add(e).cast()));
+                        let v = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(vr.add(e).cast())), 16));
                         for (j, w) in w.iter().enumerate() {
                             let d = oh.add(j * PART + e);
                             _mm512_storeu_ps(d, _mm512_fmadd_ps(*w, v, _mm512_loadu_ps(d)));
@@ -162,20 +162,20 @@ mod tests {
         *seed >> 33
     }
 
-    /// 符号、指数 (0.25 〜 2 の範囲)、仮数が乱数の f16 と、その値
-    fn half(seed: &mut u64) -> (u16, f32) {
-        let (s, e, m) = (rng(seed) & 1, 13 + rng(seed) % 3, rng(seed) & 1023);
-        let v = (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15) * if s == 1 { -1.0 } else { 1.0 };
-        (((s << 15) | (e << 10) | m) as u16, v)
+    /// 符号、指数 (0.5 〜 2 の範囲)、仮数が乱数の bf16 と、その値
+    fn bf(seed: &mut u64) -> (u16, f32) {
+        let (s, e, m) = (rng(seed) & 1, 126 + rng(seed) % 3, rng(seed) & 127);
+        let v = (1.0 + m as f32 / 128.0) * 2f32.powi(e as i32 - 127) * if s == 1 { -1.0 } else { 1.0 };
+        (((s << 15) | (e << 7) | m) as u16, v)
     }
 
     #[test]
     fn matches_scalar_softmax() {
         let mut seed = 7;
         let n = 2500;
-        let (kh, kf): (Vec<u16>, Vec<f32>) = (0..n * ROW).map(|_| half(&mut seed)).unzip();
-        let (vh, vf): (Vec<u16>, Vec<f32>) = (0..n * ROW).map(|_| half(&mut seed)).unzip();
-        let mut f = |len: usize, scale: f32| -> Vec<f32> { (0..len).map(|_| half(&mut seed).1 * scale).collect() };
+        let (kh, kf): (Vec<u16>, Vec<f32>) = (0..n * ROW).map(|_| bf(&mut seed)).unzip();
+        let (vh, vf): (Vec<u16>, Vec<f32>) = (0..n * ROW).map(|_| bf(&mut seed)).unzip();
+        let mut f = |len: usize, scale: f32| -> Vec<f32> { (0..len).map(|_| bf(&mut seed).1 * scale).collect() };
         let (q, r, sinks, rel) = (f(N_HEAD * HD, 0.5), f(N_HEAD * N_REL, 0.3), f(N_HEAD, 2.0), f(N_REL * EXTENT, 0.2));
         let mut out = vec![0.0; N_HEAD * HD];
         // SAFETY: kh, vh は n * ROW 個ある
