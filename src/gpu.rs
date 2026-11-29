@@ -324,8 +324,8 @@ pub struct Gpu {
 /// 生成のグラフが CPU に頼む処理
 #[derive(Clone, Copy)]
 enum HostEv {
-    Attn(usize), // スロット番号
-    Moe(usize),  // 20 層からの番号
+    Attn(usize),      // スロット番号
+    Moe(usize, bool), // (層番号, GGUF なら true。false なら 20 層からの番号)
 }
 
 /// prefill で1回に PCIe で送る MXFP8 expert の数。置き場は2つあり、片方を送るあいだにもう片方で計算する
@@ -653,7 +653,7 @@ impl Gpu {
                 issued: vec![],
             }),
             fill_done: ev(),
-            hx: mapped(4 * HX),
+            hx: mapped(N_LAYER * HX),
             hio: mapped(HIO_LOGITS + VOCAB * 4),
             ha: if host_kv { mapped(N_SLOT * HA) } else { (0, 0) },
             host_seq: RefCell::new(vec![]),
@@ -1331,17 +1331,17 @@ impl Gpu {
         let mut ms = vec![];
         let seq = self.host_seq.borrow().clone();
         for ev in seq {
-            let li = match ev {
+            let (li, gg) = match ev {
                 HostEv::Attn(slot) => {
                     self.host_attn(slot);
                     continue;
                 }
-                HostEv::Moe(li) => li,
+                HostEv::Moe(li, gg) => (li, gg),
             };
             let t0 = Instant::now();
             let h = self.host_h(li);
             let t1 = Instant::now();
-            self.host_layer(li, &h);
+            self.host_layer(li, &h, gg);
             if prof {
                 ms.extend([(t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3]);
             }
@@ -1401,7 +1401,17 @@ impl Gpu {
     /// 層 li (20 + li 層) の MoE。選ばれた expert のうち枠にあって中身が届いているものを GPU に頼み (route)、残りを同時に CPU で計算して y に書く。
     /// そのあと、CPU で計算した expert のうち選ばれた回数の多いものを、空いた枠か回数の最も少ない枠へ送ると決める。
     /// 転送は、CPU の計算と主記憶の帯域を取り合わず、GPU がまだ枠を読んでいるかもしれないので、このトークンのグラフが終わってから出す
-    fn host_layer(&self, li: usize, h: &[f32]) {
+    fn host_layer(&self, li: usize, h: &[f32], gg: bool) {
+        if gg {
+            // GGUF expert は枠に積めないので、CPU で MoE 全体を計算して y だけを渡す
+            let y = self.cpu.moe(&self.cpu.layers[li], h);
+            unsafe {
+                std::ptr::copy_nonoverlapping(y.as_ptr(), self.hx_at::<f32>(li, HX_Y), D);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                std::ptr::write_volatile(self.hx_at::<u32>(li, HX_FY), 1);
+            }
+            return;
+        }
         let l = &self.cpu.layers[MXFP8_FROM + li];
         let (sel, wts) = self.cpu.route(l, h);
         let mut xc = self.xc.borrow_mut();
@@ -1788,18 +1798,26 @@ impl Gpu {
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
                 }
             }
-            // GGUF expert は GPU の枠に積まれないので、グラフ recording 中も CPU で計算する
-            GExperts::Host if t == 1 && self.capturing.get() && self.cpu.layers[il].experts.gg.is_none() => {
-                // CPU との受け渡しをグラフの中で待つ (serve_host)。枠にある expert は GPU で計算し、CPU の分と足す
-                let at = |off: usize| self.hx.0 + ((il - MXFP8_FROM) * HX + off) as u64;
-                let base = self.xc.borrow().base;
-                self.host_seq.borrow_mut().push(HostEv::Moe(il - MXFP8_FROM));
+            // CPU との受け渡しをグラフの中で待つ (serve_host)。グラフを切らずに 1 トークンを回す
+            GExperts::Host if t == 1 && self.capturing.get() => {
+                let gg = self.cpu.layers[il].experts.gg.is_some();
+                let li = if gg { il } else { il - MXFP8_FROM };
+                let at = |off: usize| self.hx.0 + (li * HX + off) as u64;
+                self.host_seq.borrow_mut().push(HostEv::Moe(li, gg));
                 k!(self, "to_host", 1, 256, 0; b.h, at(HX_H), at(HX_FH));
-                k!(self, "wait_host", 1, 32, 0; at(HX_FR), at(HX_ROUTE), b.route, 12i32);
-                k!(self, "moe_up_mx", (TOP_K * FF * 32).div_ceil(256), 256, 0; base, b.route, b.h, b.act);
-                k!(self, "moe_down_mx", (D * 32).div_ceil(256), 256, 0; base, b.route, b.act, b.yd);
-                k!(self, "wait_host", 1, 32, 0; at(HX_FY), 0u64, 0u64, 0i32);
-                k!(self, "add_host", D.div_ceil(256), 256, 0; b.yd, at(HX_Y), b.y);
+                if gg {
+                    // GGUF は枠が無いので CPU の MoE 結果をそのまま b.y に置く
+                    unsafe { result::memset_d8_async(b.y, 0, D * 4, self.stream.cu_stream()) }.unwrap();
+                    k!(self, "wait_host", 1, 32, 0; at(HX_FY), 0u64, 0u64, 0i32);
+                    k!(self, "add_host", D.div_ceil(256), 256, 0; b.y, at(HX_Y), b.y);
+                } else {
+                    let base = self.xc.borrow().base;
+                    k!(self, "wait_host", 1, 32, 0; at(HX_FR), at(HX_ROUTE), b.route, 12i32);
+                    k!(self, "moe_up_mx", (TOP_K * FF * 32).div_ceil(256), 256, 0; base, b.route, b.h, b.act);
+                    k!(self, "moe_down_mx", (D * 32).div_ceil(256), 256, 0; base, b.route, b.act, b.yd);
+                    k!(self, "wait_host", 1, 32, 0; at(HX_FY), 0u64, 0u64, 0i32);
+                    k!(self, "add_host", D.div_ceil(256), 256, 0; b.yd, at(HX_Y), b.y);
+                }
             }
             GExperts::Host if t <= SPEC_T => {
                 if self.capturing.get() {
