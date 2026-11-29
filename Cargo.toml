@@ -12,7 +12,9 @@ categories = ["artificial-intelligence"]
 readme = "README.md"
 authors = ["mikan-919"]
 # 開発のみに使うファイル。重み (models/) も .gitignore にあるため自動で除外される
-exclude = [".github/**", ".cargo/config.toml", "rustfmt.toml", "flake.nix", "flake.lock", "prompt.txt", "prompt_eng.txt"]
+# .cargo/config.toml は配布する (target-cpu=native): パッケージから組み立てる場合に
+# AVX-512 が有効になるよう、パッケージの根が cargo の設定として読む
+exclude = [".github/**", "rustfmt.toml", "flake.nix", "flake.lock", "prompt.txt", "prompt_eng.txt"]
 
 [dependencies]
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13030", "dynamic-loading"] }
