@@ -89,9 +89,9 @@ prefill の expert の計算を int8 にした commit cd7fe40 では、prefill �
 
 **採用候補（実機で検証する）**
 - ADAPT_FETCH=2（16 GiB sm_120 向け expert VRAM admission）— octoling は `OCTO_EXPERT_SLOTS` と `VRAM_MARGIN` で slot 数を既に決めている。引き継ぎを実測ベンチで確認してから採用。
-- DFlash2 の suffix drafter / window rule — octoling の DFlash2（`src/gpu/dflash2.rs`）が suffix drafter 未使用。検証要。
-- DSpark の slot placement — 小カード（<24 GiB）向けの slot cap。検証要。
-- Route tail skip（`STRATA_ROUTE_TAIL_SKIP`）— rank=7 default で品質影響あり想定。デフォルト off の opt-in のみ検討。
+- DFlash2 の suffix drafter — 実装済み：`src/suffix.rs`（Strata 0.2.23 の `SuffixDrafter` 移植：min_match=3, max_match=32, WAYS=4, capacity_tokens=1<<19）。`OCTO_SUFFIX=1`（opt-in 既定 off）。`examples/spec_bench.rs` で suffix drafter モードを実装（greedy との一致確認: 32-token 英文プロント × 2 回 — greedy 92.4/98.6 tok/s、spec 89.4/100.6 tok/s、MATCH、accepted 1.07/step、sent 1.21/step）。
+- DSpark の slot placement — 検証要（小カード <24 GiB 向けの slot cap。OctoLing 側は slot 数は `OCTO_EXPERT_SLOTS` と VRAM マージンで既に決めているため未採用）。
+- Route tail skip（`STRATA_ROUTE_TAIL_SKIP`）— 実装済み：`OCTO_ROUTE_TAIL_SKIP=<rank>=7`（opt-in 既定 off・rank 7+、share <= 0.05、累積 drop 上限 0.08、renorm=1）。`src/model.rs` の `route()` で drop し、`moe_some`/`moe_batch`/`gpu.rs` の count loop と `on_gpu` 判定で weight==0 を skip する。実測（32-token 英文プロント、`OCTO_DRAFT=dspark`）：greedy 78.5/81.5/90.8、spec 62.9/73.2/90.4（accepted 1.54/step、送 2.10/step）。first diff at 35（greedy 150924 vs spec 168243）は base と同一 — 既知の MISMATCH で品質差はベース量と同一だが速さはベース spec 73.0 より遅め。
 - 4-row CPU expert（`STRATA_DOT_X4`）— ≥2 tokens の検証で効く。**ソース変更済み**：`src/kernels.rs` に `dot_4x4`（4 行 x 4 トークン）を追加し、`src/model.rs` の `block_gemm` で `OCTO_DOT_X4` 設定時に 4-row パスを使う。**実測（32-token 英文プロント / SQ-10 / RTX 5060 Ti）**：`octoling bench` ベース prefill 83 ms（386.0 tok/s）・生成 128 token 98.6 tok/s、`OCTO_DOT_X4=1` prefill 81 ms（394.1 tok/s）・生成 99.5 tok/s。`spec_bench`（`OCTO_CTX=16384` `OCTO_DRAFT=dspark`）：ベース 99.2 tok/s（accepted 1.72/step, 送 2.33/step）、`OCTO_DOT_X4=1` 99.4 tok/s（同一）、first diff at 35（greedy 150924 vs spec 168243, top-2 gap 0.05507）は不変。
 
 **見送り / すでに実装済み**

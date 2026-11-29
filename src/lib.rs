@@ -1,4 +1,5 @@
 pub mod gpu;
+pub mod suffix;
 pub mod kernels;
 pub mod model;
 pub mod nvfp4;

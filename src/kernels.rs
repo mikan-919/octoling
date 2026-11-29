@@ -210,9 +210,9 @@ mod tests {
 
     #[test]
     fn dot_4x4_matches_scalar() {
-        let x4: Vec<Vec<f32>> = (0..4).map(|i| rand_x(2048)).collect();
-        let w4: Vec<Vec<f32>> = (0..4).map(|i| rand_x(2048)).collect();
-        let want: [[f32; 4]; 4] = [
+        let x4: Vec<Vec<f32>> = (0..4).map(|_i| rand_x(2048)).collect();
+        let w4: Vec<Vec<f32>> = (0..4).map(|_i| rand_x(2048)).collect();
+        let mut want: [[f32; 4]; 4] = [
             [0.0; 4],
             [0.0; 4],
             [0.0; 4],
