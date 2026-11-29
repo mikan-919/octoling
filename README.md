@@ -83,6 +83,30 @@ prompt 34 tokens (0 reused, prefill 738 ms), generated 348 tokens (111.9 tok/s, 
 
 prefill の expert の計算を int8 にした commit cd7fe40 では、prefill の丸めが変わったので、生成される文も変わりました。生成の計算は同じです。`spec_bench` で1回ずつ測ると、コードの依頼 119.4、日本語の依頼 107.7、文書の要約 99.7、文書 C 127.9 tokens/s でした（commit 2354069 では同じ測り方で 124.4、111.0、121.7、116.7）。文書の要約は、1 ステップで確定するトークン数が 2.67 から 1.90 に下がりました。
 
+### Strata 0.2.23 との比較（採用・見送りの方針）
+
+2026-11-29 時点（issue 14）で Strata の release notes（0.2.23）と `engine/src`・`engine/include/strata` を読んだ。
+
+**採用候補（実機で検証し、ソース変更は未着）**
+- ADAPT_FETCH=2（16 GiB sm_120 向け expert VRAM admission）— octoling は `OCTO_EXPERT_SLOTS` と `VRAM_MARGIN` で slot 数を既に決めている。引き継ぎを実測ベンチで確認してから採用。
+- DFlash2 の suffix drafter / window rule — octoling の DFlash2（`src/gpu/dflash2.rs`）が suffix drafter 未使用。検証要。
+- DSpark の slot placement — 小カード（<24 GiB）向けの slot cap。検証要。
+- Route tail skip（`STRATA_ROUTE_TAIL_SKIP`）— rank=7 default で品質影響あり想定。デフォルト off の opt-in のみ検討。
+- 4-row CPU expert（`STRATA_DOT_X4`）— ≥2 tokens の検証で効く。octoling の CPU expert は 1 行ずつで比較要。
+
+**見送り / すでに実装済み**
+- Tool result に tool name を付ける（0.2.22）— octoling の `serve.rs` で tool name はすでに `name` フィールドで返却済み。
+- reasoning_effort の扱い（0.2.22）— octoling の `serve.rs` で reasoning_effort を扱う。
+- 温度 1.0 既定（0.2.22）— octoling で `temperature` は既定 1.0。
+- Deterministic prefill（0.2.23）— 未検証（0.2.23 ソース未確認）。現実の環境で検証して採用するか否か。
+- IQ3_S prefill 2x、L2 prefetch、Q8_0 one-row、expert mode 8 — 0.2.23 ソース非検証。現実の環境で検証して採用するか否か。
+- CPU prompt share、hyper-connection up-mix、L2 prefetch / Q8_0 / expert 8 — 単リクエスト SQ-10 には相乗効果なし。
+- Turbo / turbo-max、short-read（staged fo） — 単リクエスト用途では不合。
+- Fused MoE INT8 tensor core — SQ-10 自前 (SQ-10 カーネル/int8 ステージ) で相当機能有。
+- keep-alive / URL 参照は実機環境で検証。
+
+**検証時間** — Strata の 0.2.23 リリースは 2026-11-27 と発表されたため、0.2.17〜0.2.23 の部分のデータは現時点で未保持。実効の before/after は実機で測るが薬。
+
 ### prefill の速さ
 
 同じ GPU で、`octoling bench`（commit cd7fe40）と Strata の `--bench --draft off` を交互に2回ずつ測りました（ミリ秒、短いほど速い）。Strata の時間は、出力の prefill の速さ（トークン/秒）から計算しました。
