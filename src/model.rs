@@ -184,6 +184,7 @@ fn gguf_tensor(g: &'static crate::gguf::Gguf, name: &str, dtype: &str, shape: &[
                     let c = tail.strip_prefix("controllers.").unwrap().split('.').next().unwrap();
                     let c = match c {
                         "attn" => "q",
+                        "mlp" => "ffn",
                         x => x,
                     };
                     if tail.ends_with("down_weight") {
