@@ -3671,7 +3671,7 @@ __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab
 }
 
 // 256 要素あたりの量子化ブロックのバイト数 (gguf.rs の tests::cuda_group_bytes と同期させる)
-__device__ __forceinline__ int gg_group_bytes(unsigned ty) {
+__device__ constexpr int gg_group_bytes(unsigned ty) {
     if (ty == 19) return 50;
     if (ty == 29) return 56; // IQ1_M は qs[32] + qh[16] + scales[8] = 56 バイト (IQ1_S の 50 ではない)
     if (ty == 16) return 66;
@@ -3714,7 +3714,7 @@ __device__ __forceinline__ float gg_row(unsigned ty, const u8* w, const u8* tab,
 // 1 行 w (N 要素) と入力 x の内積の、このレーンの部分和。形式 TY と N をコンパイル時に決めて、
 // 形式の分岐を消し、グループのループを展開して全グループの読み込みを同時に出す
 template <unsigned TY, int N> __device__ __forceinline__ float gg_row_t(const u8* __restrict__ w, const u8* __restrict__ tab, const float* __restrict__ x, int lane) {
-    constexpr int GB = TY == 19 ? 50 : TY == 29 ? 56 : TY == 16 ? 66 : TY == 17 ? 74 : TY == 22 ? 82 : TY == 18 ? 98 : TY == 21 ? 110 : TY == 42 ? 72 : 144;
+    constexpr int GB = gg_group_bytes(TY);
     constexpr int GROUPS = N / 256, TAIL = N - GROUPS * 256;
     float acc = 0.f;
     #pragma unroll
@@ -3734,6 +3734,88 @@ template <unsigned TY, int N> __device__ __forceinline__ float gg_row_t(const u8
     return acc;
 }
 
+__device__ __forceinline__ int dp4a(unsigned a, unsigned b, int c) {
+    int r;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+// 格子の 4 要素 g (各バイトは 1..127) のうち、符号のビット s (下位 4 ビット) が立つバイトを負にする。
+// 立つバイトを 0xff の m にして (g ^ m) + 1 = -g。g が 0 でないので桁上がりは起きない
+__device__ __forceinline__ unsigned gg_neg4(unsigned g, unsigned s) {
+    unsigned b = (((s & 15) * 0x01010101u) & 0x08040201u) + 0x7f7f7f7fu; // ビットが立つバイトだけ 0x80 以上
+    unsigned one = (b >> 7) & 0x01010101u;
+    return (g ^ (one * 0xffu)) + one;
+}
+
+// int8 の内積で計算できる形式 (格子の値が整数)
+__device__ constexpr bool gg_i8(unsigned ty) { return ty == 19 || ty == 29 || ty == 16 || ty == 17 || ty == 22; }
+
+// gg_lane8 の int8 版。レーン i の 8 要素を int8 の 2 語 q と係数 dl にする。値は dl * (q + delta) で、delta は IQ1 だけ
+template <unsigned TY> __device__ __forceinline__ void gg_lane8_i8(const u8* p, const u8* tab, int i, unsigned q[2], float& dl, float& delta) {
+    int ib = i >> 2, l = i & 3;
+    unsigned long long g;
+    if (TY == 19) { // IQ1_S
+        unsigned qh = gg_u16(p + 34 + 2 * ib);
+        dl = h2f((half_t)gg_u16(p)) * (2.f * (float)((qh >> 12) & 7) + 1.f);
+        delta = (qh & 0x8000) ? -0.125f : 0.125f;
+        g = gg_grid(tab, GG_IQ1S, (unsigned)p[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7) << 8));
+    } else if (TY == 29) { // IQ1_M。l の偶奇で qh のニブルを選ぶ (分岐させない)
+        unsigned sh0 = gg_u16(p + 48), sh1 = gg_u16(p + 50), sh2 = gg_u16(p + 52), sh3 = gg_u16(p + 54);
+        unsigned bits = (sh0 >> 12) | ((sh1 >> 8) & 0x00f0) | ((sh2 >> 4) & 0x0f00) | (sh3 & 0xf000);
+        unsigned sv = gg_u16(p + 48 + 2 * (ib >> 1));
+        dl = h2f((half_t)bits) * (2.f * (float)((sv >> (6 * (ib & 1) + 3 * (l >> 1))) & 7) + 1.f);
+        unsigned qn = p[32 + 2 * ib + (l >> 1)] >> (4 * (l & 1));
+        delta = (qn & 0x08) ? -0.125f : 0.125f;
+        g = gg_grid(tab, GG_IQ1S, (unsigned)p[4 * ib + l] | ((qn << 8) & 0x700));
+    } else {
+        unsigned sg, idx;
+        float d = h2f((half_t)gg_u16(p));
+        if (TY == 16) { // IQ2_XXS
+            unsigned a0 = gg_u32(p + 2 + 8 * ib), a1 = gg_u32(p + 6 + 8 * ib);
+            dl = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+            idx = (a0 >> (8 * l)) & 255;
+            sg = tab[GG_KSIGNS + ((a1 >> (7 * l)) & 127)];
+            g = gg_grid(tab, GG_IQ2XXS, idx);
+        } else if (TY == 17) { // IQ2_XS
+            unsigned sc = p[66 + ib];
+            dl = d * (0.5f + (float)((sc >> (4 * (l >> 1))) & 15)) * 0.25f;
+            unsigned sv = gg_u16(p + 2 + 2 * (4 * ib + l));
+            sg = tab[GG_KSIGNS + (sv >> 9)];
+            g = gg_grid(tab, GG_IQ2XS, sv & 511);
+        } else { // IQ2_S
+            unsigned sc = p[74 + ib];
+            dl = d * (0.5f + (float)((sc >> (4 * (l >> 1))) & 15)) * 0.25f;
+            idx = (unsigned)p[2 + 4 * ib + l] | (((unsigned)p[66 + ib] << (8 - 2 * l)) & 0x300);
+            sg = p[34 + 4 * ib + l];
+            g = gg_grid(tab, GG_IQ2S, idx);
+        }
+        delta = 0.f;
+        q[0] = gg_neg4((unsigned)g, sg);
+        q[1] = gg_neg4((unsigned)(g >> 32), sg >> 4);
+        return;
+    }
+    q[0] = (unsigned)g;
+    q[1] = (unsigned)(g >> 32);
+}
+
+// gg_row_t の int8 版。xq は 64 要素ごとにスケール xs を持つ int8 の活性 (quant_q8)
+template <unsigned TY, int N> __device__ __forceinline__ float gg_row_i8(const u8* __restrict__ w, const u8* __restrict__ tab, const signed char* __restrict__ xq, const float* __restrict__ xs, int lane) {
+    constexpr int GB = gg_group_bytes(TY), GROUPS = N / 256;
+    float acc = 0.f;
+    #pragma unroll
+    for (int g = 0; g < GROUPS; g++) {
+        unsigned q[2];
+        float dl, delta;
+        gg_lane8_i8<TY>(w + g * GB, tab, lane, q, dl, delta);
+        uint2 xv = *(const uint2*)(xq + g * 256 + lane * 8);
+        float s = (float)dp4a(q[1], xv.y, dp4a(q[0], xv.x, 0));
+        if (TY == 19 || TY == 29) s += delta * (float)dp4a(0x01010101u, xv.y, dp4a(0x01010101u, xv.x, 0));
+        acc += dl * xs[g * 4 + (lane >> 3)] * s;
+    }
+    return acc;
+}
+
 // 格子表のうち形式 ty が引く範囲 [gg_lo, gg_hi)。shared memory に写す範囲で、空なら写さない。
 // IQ3_XXS / IQ3_S は符号の表と格子表が離れているので写さない
 __device__ constexpr int gg_lo(unsigned ty) { return (ty == 19 || ty == 29) ? GG_IQ1S : ty == 22 ? GG_IQ2S : 0; }
@@ -3743,7 +3825,8 @@ __device__ constexpr int gg_hi(unsigned ty) { return (ty == 19 || ty == 29) ? GG
 
 // 格子表をレーンごとにばらばらの位置で引くので、グローバルのままだと L1 の読み込みが 1 ワープで最大 32 回に分かれる。
 // ブロックの始めに shared memory に写し、そこから引く
-template <unsigned TY> __device__ __forceinline__ void moe_up_gg_t(u8* st, const u8* w13, const u8* tab, int row13, const int* ids, const float* x, float* act, int T) {
+template <unsigned TY> __device__ __forceinline__ void moe_up_gg_t(u8* st, const u8* w13, const u8* tab, int row13, const int* ids, const float* x,
+                                                       const signed char* xq, const float* xs, float* act, int T) {
     constexpr int LO = gg_lo(TY), HI = gg_hi(TY);
     const u8* tb = tab;
     if (HI > LO) {
@@ -3758,8 +3841,16 @@ template <unsigned TY> __device__ __forceinline__ void moe_up_gg_t(u8* st, const
         const float* xt = x + (size_t)(a / TOPK) * D;
         // GGUF の ffn_gate_up_exps.weight は [D, 2*FF, N_EXP]: 前半 FF 行が gate、後半 FF 行が up
         size_t row = (size_t)ex * 2 * FF + i;
-        float g = gg_row_t<TY, D>(w13 + row * row13, tb, xt, lane);
-        float u = gg_row_t<TY, D>(w13 + (row + FF) * row13, tb, xt, lane);
+        float g, u;
+        if constexpr (gg_i8(TY)) {
+            const signed char* xqt = xq + (size_t)(a / TOPK) * D;
+            const float* xst = xs + (size_t)(a / TOPK) * (D / 64);
+            g = gg_row_i8<TY, D>(w13 + row * row13, tb, xqt, xst, lane);
+            u = gg_row_i8<TY, D>(w13 + (row + FF) * row13, tb, xqt, xst, lane);
+        } else {
+            g = gg_row_t<TY, D>(w13 + row * row13, tb, xt, lane);
+            u = gg_row_t<TY, D>(w13 + (row + FF) * row13, tb, xt, lane);
+        }
         g = warp_sum(g), u = warp_sum(u);
         if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
     }
@@ -3788,9 +3879,11 @@ template <unsigned TY> __device__ __forceinline__ void moe_down_gg_t(const u8* w
     case 20: CALL(20); break; }
 
 // (GGUF) 選ばれた8 expert の gate/up を計算して SITU をかける。1ワープが UP_ROWS 行を受け持つ
-extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* ids, const float* x, float* act, int T) {
+// x を quant_q8 で int8 にしたもの (xq, xs) も受け取り、格子の値が整数の形式は int8 の内積 (dp4a) で掛ける
+extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* ids, const float* x,
+                                     const signed char* xq, const float* xs, float* act, int T) {
     __shared__ __align__(16) u8 st[GG_SMEM];
-#define UP(TY) moe_up_gg_t<TY>(st, w13, tab, row13, ids, x, act, T)
+#define UP(TY) moe_up_gg_t<TY>(st, w13, tab, row13, ids, x, xq, xs, act, T)
     GG_DISPATCH(ty13, UP)
 #undef UP
 }

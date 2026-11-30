@@ -217,7 +217,7 @@ struct Bufs {
     route: P,      // 生成の 20〜23層で、GPU で計算する枠 (CPU との受け渡しの route を写したもの、u32 x 12)
     rms: P,        // (T = 1) RMS の逆数: [0..3] 注意の入力、[3] FFN の入力、[4..52] ループ 12 層のメッセージ
     relb: P,       // (prefill) [T][24][EXTENT]。相対位置のバイアス
-    q8: P,         // (prefill の Q8 の行列積) int8 に量子化した活性 [T][cols] と、64 要素ごとのスケール (f32)
+    q8: P,         // (prefill の Q8 の行列積と GGUF の生成の expert) int8 に量子化した活性 [T][cols] と、64 要素ごとのスケール (f32)
     aq: P,         // (SQ 形式の prefill) int8 にした down の入力 [T*8][FF] と、32 要素ごとのスケール (f32)
 }
 
@@ -271,7 +271,7 @@ impl Bufs {
             route: fz(16),
             rms: fz(64),
             relb: if t > SPEC_T { fz(t * 24 * EXTENT) } else { 0 },
-            q8: if t > SPEC_T { fz(t * 3072 / 4 + t * 3072 / 64) } else { 0 },
+            q8: fz(t * 3072 / 4 + t * 3072 / 64),
             aq: if sqp { fz(t * TOP_K * FF / 4 + t * TOP_K * FF / 32) } else { 0 },
         }
     }
@@ -1978,8 +1978,10 @@ impl Gpu {
                         w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
                 } else {
+                    let (xq, xs) = (b.q8, b.q8 + (t * D) as u64);
+                    k!(self, "quant_q8", (t, (D / 64).div_ceil(8)), 256, 0; b.h, D as i32, xq, xs, 0i32);
                     k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256 * 8), 256, 0;
-                        w13, tab, ty13 as i32, row13, b.ids, b.h, b.act, t as i32);
+                        w13, tab, ty13 as i32, row13, b.ids, b.h, xq, xs, b.act, t as i32);
                     k!(self, "moe_down_gg", (t * D * 32).div_ceil(256), 256, 0;
                         w2, tab, ty2 as i32, row2, b.ids, b.wts, b.act, b.y, t as i32);
                 }

@@ -5102,6 +5102,25 @@ mod tests {
         }
     }
 
+    /// gpu.cu の gg_neg4 を写したもの: 符号のビット s が立つバイトを負にする
+    fn neg4(g: u32, s: u32) -> u32 {
+        let b = ((s & 15).wrapping_mul(0x0101_0101) & 0x0804_0201).wrapping_add(0x7f7f_7f7f);
+        let one = (b >> 7) & 0x0101_0101;
+        (g ^ one.wrapping_mul(0xff)).wrapping_add(one)
+    }
+
+    #[test]
+    fn neg4_negates_flagged_bytes() {
+        let g = [8u8, 25, 43, 127];
+        for s in 0..16u32 {
+            let got = neg4(u32::from_le_bytes(g), s).to_le_bytes();
+            for j in 0..4 {
+                let want = if s >> j & 1 == 1 { -(g[j] as i8) } else { g[j] as i8 };
+                assert_eq!(got[j] as i8, want, "s {s:04b} j {j}");
+            }
+        }
+    }
+
     /// down のテンソルコア経路が読む IQ4_NL の f16 表 (GG_KV4NL_F16 = 33936) の照合
     #[test]
     fn iq4nl_f16_table_matches_kvalues() {
