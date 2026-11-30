@@ -3711,34 +3711,95 @@ __device__ __forceinline__ float gg_row(unsigned ty, const u8* w, const u8* tab,
     return acc;
 }
 
-// (GGUF) 選ばれた8 expert の gate/up を計算して SITU をかける。1ワープが割り当て a の1行を受け持つ
-extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* ids, const float* x, float* act, int T) {
-    int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
-    if (gw >= T * TOPK * FF) return;
-    PDL();
-    int a = gw / FF, i = gw % FF, ex = ids[a];
-    const float* xt = x + (size_t)(a / TOPK) * D;
-    // GGUF の ffn_gate_up_exps.weight は [D, 2*FF, N_EXP]: 前半 FF 行が gate、後半 FF 行が up
-    size_t row = (size_t)ex * 2 * FF + i;
-    float g = warp_sum(gg_row(ty13, w13 + row * row13, tab, row13, xt, D, lane));
-    float u = warp_sum(gg_row(ty13, w13 + (row + FF) * row13, tab, row13, xt, D, lane));
-    if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
+// 1 行 w (N 要素) と入力 x の内積の、このレーンの部分和。形式 TY と N をコンパイル時に決めて、
+// 形式の分岐を消し、グループのループを展開して全グループの読み込みを同時に出す
+template <unsigned TY, int N> __device__ __forceinline__ float gg_row_t(const u8* __restrict__ w, const u8* __restrict__ tab, const float* __restrict__ x, int lane) {
+    constexpr int GB = TY == 19 ? 50 : TY == 29 ? 56 : TY == 16 ? 66 : TY == 17 ? 74 : TY == 22 ? 82 : TY == 18 ? 98 : TY == 21 ? 110 : TY == 42 ? 72 : 144;
+    constexpr int GROUPS = N / 256, TAIL = N - GROUPS * 256;
+    float acc = 0.f;
+    #pragma unroll
+    for (int g = 0; g < GROUPS; g++) {
+        float v[8];
+        gg_lane8(TY, w + g * GB, tab, lane, v);
+        float4 x0 = *(const float4*)(x + g * 256 + lane * 8), x1 = *(const float4*)(x + g * 256 + lane * 8 + 4);
+        acc += v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y + v[6] * x1.z + v[7] * x1.w;
+    }
+    // 最後の 256 に満たない部分は Q2_0 / IQ4_NL (ブロックが 64 / 32) だけが持つ。TAIL は 8 の倍数
+    if (TAIL > 0 && (TY == 42 || TY == 20) && lane * 8 < TAIL) {
+        float v[8];
+        gg_lane8(TY, w + GROUPS * GB, tab, lane, v);
+        float4 x0 = *(const float4*)(x + GROUPS * 256 + lane * 8), x1 = *(const float4*)(x + GROUPS * 256 + lane * 8 + 4);
+        acc += v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y + v[6] * x1.z + v[7] * x1.w;
+    }
+    return acc;
 }
 
-// (GGUF) down 射影と8 expert の重み付き和。1ワープがトークン t の1行を受け持つ
-extern "C" __global__ void moe_down_gg(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* ids, const float* wts, const float* act, float* y, int T) {
+// 格子表のうち形式 ty が引く範囲 [gg_lo, gg_hi)。shared memory に写す範囲で、空なら写さない。
+// IQ3_XXS / IQ3_S は符号の表と格子表が離れているので写さない
+__device__ constexpr int gg_lo(unsigned ty) { return (ty == 19 || ty == 29) ? GG_IQ1S : ty == 22 ? GG_IQ2S : 0; }
+__device__ constexpr int gg_hi(unsigned ty) { return (ty == 19 || ty == 29) ? GG_IQ4NL : ty == 22 ? GG_IQ3XXS : ty == 16 ? GG_IQ2XS : ty == 17 ? GG_IQ2S : 0; }
+#define GG_SMEM 16384 // gg_hi - gg_lo の最大 (IQ1_S の格子表)
+#define UP_ROWS 8     // moe_up_gg の 1 ワープが受け持つ行数。表を写す手間をこの行数で割る
+
+// 格子表をレーンごとにばらばらの位置で引くので、グローバルのままだと L1 の読み込みが 1 ワープで最大 32 回に分かれる。
+// ブロックの始めに shared memory に写し、そこから引く
+template <unsigned TY> __device__ __forceinline__ void moe_up_gg_t(u8* st, const u8* w13, const u8* tab, int row13, const int* ids, const float* x, float* act, int T) {
+    constexpr int LO = gg_lo(TY), HI = gg_hi(TY);
+    const u8* tb = tab;
+    if (HI > LO) {
+        for (int k = threadIdx.x; k < (HI - LO) / 16; k += blockDim.x) ((uint4*)st)[k] = ((const uint4*)(tab + LO))[k];
+        __syncthreads();
+        tb = st - LO;
+    }
+    PDL();
+    int lane = threadIdx.x & 31, w0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * UP_ROWS;
+    for (int gw = w0; gw < min(w0 + UP_ROWS, T * TOPK * FF); gw++) {
+        int a = gw / FF, i = gw % FF, ex = ids[a];
+        const float* xt = x + (size_t)(a / TOPK) * D;
+        // GGUF の ffn_gate_up_exps.weight は [D, 2*FF, N_EXP]: 前半 FF 行が gate、後半 FF 行が up
+        size_t row = (size_t)ex * 2 * FF + i;
+        float g = gg_row_t<TY, D>(w13 + row * row13, tb, xt, lane);
+        float u = gg_row_t<TY, D>(w13 + (row + FF) * row13, tb, xt, lane);
+        g = warp_sum(g), u = warp_sum(u);
+        if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
+    }
+}
+
+template <unsigned TY> __device__ __forceinline__ void moe_down_gg_t(const u8* w2, const u8* tab, int row2, const int* ids, const float* wts, const float* act, float* y, int T) {
     int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (gw >= T * D) return;
     int t = gw / D, r = gw % D;
     PDL();
     float acc = 0.f;
+    #pragma unroll
     for (int k = 0; k < TOPK; k++) {
         int a = t * TOPK + k, ex = ids[a];
-        const u8* w = w2 + ((size_t)ex * D + r) * row2;
-        acc += gg_row(ty2, w, tab, row2, act + (size_t)a * FF, FF, lane) * wts[a];
+        acc += gg_row_t<TY, FF>(w2 + ((size_t)ex * D + r) * row2, tab, act + (size_t)a * FF, lane) * wts[a];
     }
     acc = warp_sum(acc);
     if (lane == 0) y[(size_t)t * D + r] = acc;
+}
+
+// 形式ごとに実体化したものを選ぶ。CALL は形式を定数で受け取るマクロ
+#define GG_DISPATCH(ty, CALL) \
+    switch (ty) { \
+    case 19: CALL(19); break; case 29: CALL(29); break; case 16: CALL(16); break; case 17: CALL(17); break; \
+    case 22: CALL(22); break; case 18: CALL(18); break; case 21: CALL(21); break; case 42: CALL(42); break; \
+    case 20: CALL(20); break; }
+
+// (GGUF) 選ばれた8 expert の gate/up を計算して SITU をかける。1ワープが UP_ROWS 行を受け持つ
+extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* ids, const float* x, float* act, int T) {
+    __shared__ __align__(16) u8 st[GG_SMEM];
+#define UP(TY) moe_up_gg_t<TY>(st, w13, tab, row13, ids, x, act, T)
+    GG_DISPATCH(ty13, UP)
+#undef UP
+}
+
+// (GGUF) down 射影と8 expert の重み付き和。1ワープがトークン t の1行を受け持つ
+extern "C" __global__ void moe_down_gg(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* ids, const float* wts, const float* act, float* y, int T) {
+#define DOWN(TY) moe_down_gg_t<TY>(w2, tab, row2, ids, wts, act, y, T)
+    GG_DISPATCH(ty2, DOWN)
+#undef DOWN
 }
 
 // (GGUF, 検証用) 同じ expert を選んだトークンで dequant を再利用する。1 ワープが expert e の行 i を受け持ち、

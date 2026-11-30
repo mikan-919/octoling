@@ -1978,7 +1978,7 @@ impl Gpu {
                         w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
                 } else {
-                    k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256), 256, 0;
+                    k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256 * 8), 256, 0;
                         w13, tab, ty13 as i32, row13, b.ids, b.h, b.act, t as i32);
                     k!(self, "moe_down_gg", (t * D * 32).div_ceil(256), 256, 0;
                         w2, tab, ty2 as i32, row2, b.ids, b.wts, b.act, b.y, t as i32);
