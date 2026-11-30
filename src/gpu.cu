@@ -3895,84 +3895,125 @@ extern "C" __global__ void moe_down_gg(const u8* w2, const u8* tab, unsigned ty2
 #undef DOWN
 }
 
-// (GGUF, 検証用) 同じ expert を選んだトークンで dequant を再利用する。1 ワープが expert e の行 i を受け持ち、
-// order[off[e]..off[e+1]] の割り当てに同じ重みを掛ける。CAP 個ずつ dequant するので、同じ行を最大 CAP 回再利用できる。
-extern "C" __global__ void moe_up_gg_sorted(const u8* w13, const u8* tab, unsigned ty13, int row13,
-                                            const int* order, const int* off, const float* x, float* act) {
-    int e = blockIdx.y, i = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    int beg = off[e], end = off[e + 1];
-    if (beg == end) return;
+// 8 要素の重み v と x[0..8] の内積
+__device__ __forceinline__ float gg_dot8(const float* v, const float* x) {
+    float4 x0 = *(const float4*)x, x1 = *(const float4*)(x + 4);
+    return v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y + v[6] * x1.z + v[7] * x1.w;
+}
+
+// (GGUF, 検証と prefill) 同じ expert を選んだトークンで dequant を再利用する。1 ワープが expert e の UP_ROWS 行を受け持ち、
+// order[off[e]..off[e+1]] の割り当てに CAP 個ずつ同じ重みを掛ける。格子表と int8 の扱いは moe_up_gg と同じ
+template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st, const u8* w13, const u8* tab, int row13, const int* order, const int* off,
+                                                              const float* x, const signed char* xq, const float* xs, float* act) {
+    constexpr int LO = gg_lo(TY), HI = gg_hi(TY), GB = gg_group_bytes(TY), CAP = 8;
     PDL();
-    size_t row = (size_t)e * 2 * FF + i;
-    const u8* wg = w13 + row * row13;
-    const u8* wu = w13 + (row + FF) * row13;
-    int gb = gg_group_bytes(ty13), groups = D / 256;
-    const int CAP = 8;
-    for (int c0 = beg; c0 < end; c0 += CAP) {
-        int cnt = min(CAP, end - c0);
-        float ag[CAP], au[CAP];
-        for (int j = 0; j < CAP; j++) ag[j] = au[j] = 0.f;
-        for (int g = 0; g < groups; g++) {
-            float vg[8], vu[8];
-            gg_lane8(ty13, wg + (size_t)g * gb, tab, lane, vg);
-            gg_lane8(ty13, wu + (size_t)g * gb, tab, lane, vu);
-            for (int j = 0; j < cnt; j++) {
-                int a = order[c0 + j];
-                const float* xt = x + (size_t)(a / TOPK) * D + g * 256 + lane * 8;
-                for (int q = 0; q < 8; q++) {
-                    ag[j] += vg[q] * xt[q];
-                    au[j] += vu[q] * xt[q];
+    int e = blockIdx.y, beg = off[e], end = off[e + 1];
+    if (beg == end) return; // ブロック全体で同じなので __syncthreads の前に抜けてよい
+    const u8* tb = tab;
+    if (HI > LO) {
+        for (int k = threadIdx.x; k < (HI - LO) / 16; k += blockDim.x) ((uint4*)st)[k] = ((const uint4*)(tab + LO))[k];
+        __syncthreads();
+        tb = st - LO;
+    }
+    int lane = threadIdx.x & 31, i0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * UP_ROWS;
+    for (int i = i0; i < i0 + UP_ROWS; i++) {
+        const u8* wg = w13 + ((size_t)e * 2 * FF + i) * row13;
+        const u8* wu = wg + (size_t)FF * row13;
+        for (int c0 = beg; c0 < end; c0 += CAP) {
+            int cnt = min(CAP, end - c0), tk[CAP];
+            float ag[CAP], au[CAP];
+            #pragma unroll
+            for (int j = 0; j < CAP; j++) tk[j] = j < cnt ? order[c0 + j] / TOPK : 0, ag[j] = au[j] = 0.f;
+            #pragma unroll
+            for (int g = 0; g < D / 256; g++) {
+                if constexpr (gg_i8(TY)) {
+                    unsigned qg[2], qu[2];
+                    float dg, du, eg, eu;
+                    gg_lane8_i8<TY>(wg + g * GB, tb, lane, qg, dg, eg);
+                    gg_lane8_i8<TY>(wu + g * GB, tb, lane, qu, du, eu);
+                    #pragma unroll
+                    for (int j = 0; j < CAP; j++) {
+                        if (j >= cnt) break;
+                        uint2 xv = *(const uint2*)(xq + (size_t)tk[j] * D + g * 256 + lane * 8);
+                        float sx = xs[(size_t)tk[j] * (D / 64) + g * 4 + (lane >> 3)];
+                        float sg = (float)dp4a(qg[1], xv.y, dp4a(qg[0], xv.x, 0)), su = (float)dp4a(qu[1], xv.y, dp4a(qu[0], xv.x, 0));
+                        if (TY == 19 || TY == 29) {
+                            float sum = (float)dp4a(0x01010101u, xv.y, dp4a(0x01010101u, xv.x, 0));
+                            sg += eg * sum, su += eu * sum;
+                        }
+                        ag[j] += dg * sx * sg, au[j] += du * sx * su;
+                    }
+                } else {
+                    float vg[8], vu[8];
+                    gg_lane8(TY, wg + g * GB, tb, lane, vg);
+                    gg_lane8(TY, wu + g * GB, tb, lane, vu);
+                    #pragma unroll
+                    for (int j = 0; j < CAP; j++) {
+                        if (j >= cnt) break;
+                        const float* xt = x + (size_t)tk[j] * D + g * 256 + lane * 8;
+                        ag[j] += gg_dot8(vg, xt), au[j] += gg_dot8(vu, xt);
+                    }
                 }
             }
-        }
-        for (int j = 0; j < cnt; j++) {
-            int a = order[c0 + j];
-            float g = warp_sum(ag[j]), u = warp_sum(au[j]);
-            if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
+            #pragma unroll
+            for (int j = 0; j < CAP; j++) {
+                if (j >= cnt) break;
+                float g = warp_sum(ag[j]), u = warp_sum(au[j]);
+                if (lane == 0) act[(size_t)order[c0 + j] * FF + i] = situ(g, u);
+            }
         }
     }
 }
 
+// グリッドは (FF / (8 * UP_ROWS), N_EXP)、256 スレッド
+extern "C" __global__ void moe_up_gg_sorted(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* order, const int* off,
+                                            const float* x, const signed char* xq, const float* xs, float* act) {
+    __shared__ __align__(16) u8 st[GG_SMEM];
+#define UPS(TY) moe_up_gg_sorted_t<TY>(st, w13, tab, row13, order, off, x, xq, xs, act)
+    GG_DISPATCH(ty13, UPS)
+#undef UPS
+}
+
 // (GGUF, 検証用) down も expert 単位にまとめる。yd[a][r] に expert ごとの寄与を書き、moe_sum で重み付き和を取る
-extern "C" __global__ void moe_down_gg_sorted(const u8* w2, const u8* tab, unsigned ty2, int row2,
-                                              const int* order, const int* off, const float* act, float* yd) {
-    int e = blockIdx.y, r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    int beg = off[e], end = off[e + 1];
-    if (beg == end) return;
+template <unsigned TY> __device__ __forceinline__ void moe_down_gg_sorted_t(const u8* w2, const u8* tab, int row2, const int* order, const int* off, const float* act, float* yd) {
+    constexpr int GB = gg_group_bytes(TY), GROUPS = FF / 256, TAIL = FF - GROUPS * 256, CAP = 8;
     PDL();
+    int e = blockIdx.y, beg = off[e], end = off[e + 1];
+    if (beg == end) return;
+    int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const u8* w = w2 + ((size_t)e * D + r) * row2;
-    int gb = gg_group_bytes(ty2), groups = FF / 256, tail = FF - groups * 256;
-    const int CAP = 8;
+    // 最後の 256 に満たない部分は Q2_0 / IQ4_NL (ブロックが 64 / 32) だけが持つ
+    constexpr bool HAS_TAIL = TAIL > 0 && (TY == 42 || TY == 20);
     for (int c0 = beg; c0 < end; c0 += CAP) {
-        int cnt = min(CAP, end - c0);
+        int cnt = min(CAP, end - c0), as[CAP];
         float acc[CAP];
-        for (int j = 0; j < CAP; j++) acc[j] = 0.f;
-        for (int g = 0; g < groups; g++) {
+        #pragma unroll
+        for (int j = 0; j < CAP; j++) as[j] = j < cnt ? order[c0 + j] : 0, acc[j] = 0.f;
+        #pragma unroll
+        for (int g = 0; g < GROUPS + HAS_TAIL; g++) {
+            if (g == GROUPS && lane * 8 >= TAIL) break;
             float v[8];
-            gg_lane8(ty2, w + (size_t)g * gb, tab, lane, v);
-            for (int j = 0; j < cnt; j++) {
-                int a = order[c0 + j];
-                const float* xa = act + (size_t)a * FF + g * 256 + lane * 8;
-                for (int q = 0; q < 8; q++) acc[j] += v[q] * xa[q];
+            gg_lane8(TY, w + g * GB, tab, lane, v);
+            #pragma unroll
+            for (int j = 0; j < CAP; j++) {
+                if (j >= cnt) break;
+                acc[j] += gg_dot8(v, act + (size_t)as[j] * FF + g * 256 + lane * 8);
             }
         }
-        if (tail > 0 && (ty2 == 42 || ty2 == 20)) {
-            float v[8];
-            for (int q = 0; q < 8; q++) v[q] = 0.f;
-            if (lane * 8 < tail) gg_lane8(ty2, w + (size_t)groups * gb, tab, lane, v);
-            for (int j = 0; j < cnt; j++) {
-                int a = order[c0 + j];
-                const float* xa = act + (size_t)a * FF + groups * 256 + lane * 8;
-                for (int q = 0; q < 8; q++)
-                    if (lane * 8 + q < tail) acc[j] += v[q] * xa[q];
-            }
-        }
-        for (int j = 0; j < cnt; j++) {
-            int a = order[c0 + j];
+        #pragma unroll
+        for (int j = 0; j < CAP; j++) {
+            if (j >= cnt) break;
             float s = warp_sum(acc[j]);
-            if (lane == 0) yd[(size_t)a * D + r] = s;
+            if (lane == 0) yd[(size_t)as[j] * D + r] = s;
         }
     }
+}
+
+// グリッドは (D / 4, N_EXP)、128 スレッド
+extern "C" __global__ void moe_down_gg_sorted(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* order, const int* off, const float* act, float* yd) {
+#define DOWNS(TY) moe_down_gg_sorted_t<TY>(w2, tab, row2, order, off, act, yd)
+    GG_DISPATCH(ty2, DOWNS)
+#undef DOWNS
 }
 
 // ---- テンソルコア経路 (SQ-10 の moe_skb と同じ作り) ----
@@ -4037,9 +4078,9 @@ extern "C" __global__ void moe_down_gg_mma(const u8* w2, const u8* tab, unsigned
     int e = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int g = lane >> 2, t = lane & 3;
     int r0 = blockIdx.x * 64 + warp * 16;
+    PDL(); // off は直前の moe_sort が書くので、待ってから読む
     int beg = off[e], end = off[e + 1];
     if (beg == end || (ty2 != 42 && ty2 != 20)) return;
-    PDL();
     const u8* w = w2 + ((size_t)e * D + r0) * row2;
     for (int c0 = beg; c0 < end; c0 += 8) {
         int cnt = min(8, end - c0);

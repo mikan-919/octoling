@@ -1972,29 +1972,25 @@ impl Gpu {
                 // GGUF の量子化重みは VRAM に常駐しているので、CPU を挟まず dequant しながら計算する
                 let tab = self.gg_tab;
                 let n = (t * TOP_K) as i32;
-                if t > 1 && !gg_scalar() && (ty2 == 42 || ty2 == 20) {
-                    // 検証と prefill では複数トークンが同じ expert を選ぶ。expert 順にまとめて
-                    // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す。
-                    // down だけテンソルコア (f16 の A 断片 + mma_f16) にする。up は IQ1_S の
-                    // A 断片構築が L1 律速になりスカラーの方が速いので、そのまま
-                    k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
-                    k!(self, "moe_up_gg_sorted", (FF / 4, N_EXP), 128, 0;
-                        w13, tab, ty13 as i32, row13, b.order, b.off, b.h, b.act);
-                    k!(self, "moe_down_gg_mma", (D / 64, N_EXP), 128, 0;
-                        w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
-                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
-                } else if t > 1 {
+                // 活性を 64 要素ごとに int8 にして、up の格子の値が整数の形式は dp4a で掛ける
+                let (xq, xs) = (b.q8, b.q8 + (t * D) as u64);
+                k!(self, "quant_q8", (t, (D / 64).div_ceil(8)), 256, 0; b.h, D as i32, xq, xs, 0i32);
+                if t > 1 {
                     // 検証と prefill では複数トークンが同じ expert を選ぶ。expert 順にまとめて
                     // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す
                     k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
-                    k!(self, "moe_up_gg_sorted", (FF / 4, N_EXP), 128, 0;
-                        w13, tab, ty13 as i32, row13, b.order, b.off, b.h, b.act);
-                    k!(self, "moe_down_gg_sorted", (D / 4, N_EXP), 128, 0;
-                        w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                    k!(self, "moe_up_gg_sorted", (FF / 64, N_EXP), 256, 0;
+                        w13, tab, ty13 as i32, row13, b.order, b.off, b.h, xq, xs, b.act);
+                    if t > SPEC_T && !gg_scalar() && (ty2 == 42 || ty2 == 20) {
+                        // prefill の down はテンソルコア (f16 の A 断片 + mma_f16) で掛ける
+                        k!(self, "moe_down_gg_mma", (D / 64, N_EXP), 128, 0;
+                            w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                    } else {
+                        k!(self, "moe_down_gg_sorted", (D / 4, N_EXP), 128, 0;
+                            w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                    }
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
                 } else {
-                    let (xq, xs) = (b.q8, b.q8 + (t * D) as u64);
-                    k!(self, "quant_q8", (t, (D / 64).div_ceil(8)), 256, 0; b.h, D as i32, xq, xs, 0i32);
                     k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256 * 8), 256, 0;
                         w13, tab, ty13 as i32, row13, b.ids, b.h, xq, xs, b.act, t as i32);
                     k!(self, "moe_down_gg", (t * D * 32).div_ceil(256), 256, 0;
@@ -2048,7 +2044,7 @@ fn stamping() -> bool {
     *ON
 }
 
-/// OCTO_GG_SCALAR を付けると、GGUF の expert を f32 のスカラー積で計算する (テンソルコア経路と比べるため)
+/// OCTO_GG_SCALAR を付けると、prefill の GGUF の down をテンソルコアではなく f32 のスカラー積で計算する (比べるため)
 fn gg_scalar() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_GG_SCALAR").is_some());
     *ON
