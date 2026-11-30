@@ -137,7 +137,7 @@ fn report(t: u32, logits: &[f32], ms: f64) {
     println!("tok {t:>6} -> {} ({ms:.0} ms, first [{:.4} {:.4} {:.4}] sum {:.4})", top.join(" "), logits[0], logits[1], logits[2], logits.iter().sum::<f32>());
 }
 
-/// 文脈長の上限。OCTO_CTX で変えられる。VRAM_CTX (8192) より長いと、global 層の KV を主記憶に置く
+/// 文脈長の上限。OCTO_CTX で変えられる。VRAM_CTX (8192) より長くても、VRAM に余裕があれば global 層の KV は GPU に置く
 fn n_ctx() -> usize {
     std::env::var("OCTO_CTX").ok().map_or(octoling::gpu::VRAM_CTX, |s| s.parse().expect("OCTO_CTX は数"))
 }

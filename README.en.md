@@ -92,7 +92,7 @@ On the same GPU, `octoling bench` (commit cd7fe40) and Strata's `--bench --draft
 
 ### Long context (FP8 KV)
 
-The KV cache of the global layers is kept in BF16 (the same rounding as the weights); when the context limit (`OCTO_CTX`) is above 8,192 it is kept in FP8 (E4M3) instead. `OCTO_KV=bf16` or `OCTO_KV=fp8` overrides this (`f16` is still accepted as an alias for `bf16`). With the official weights, KV kept in RAM is always BF16. The KV per token goes from 32 KB to 16 KB with FP8, and a 131,072-token context fits on a 16 GB GPU together with the draft model.
+The KV cache of the global layers is kept in BF16 (the same rounding as the weights); when the context limit (`OCTO_CTX`) is above 8,192 it is kept in FP8 (E4M3) instead. `OCTO_KV=bf16` or `OCTO_KV=fp8` overrides this (`f16` is still accepted as an alias for `bf16`). KV stays on the GPU as long as VRAM allows; only when it does not fit is it moved to RAM, where attention is computed on the CPU in BF16. The KV per token goes from 32 KB to 16 KB with FP8, and a 131,072-token context fits on a 16 GB GPU together with the draft model.
 
 Setup: RTX 5060 Ti 16 GB, WSL2, SQ-10, DFlash2, greedy decoding, 256 tokens generated after each input. The input is English text joined from the WikiText-103 validation set. Unit: tokens/s.
 
