@@ -5038,6 +5038,30 @@ mod tests {
         }
     }
 
+    /// CUDA の gg_group_bytes (gpu.cu) を写したもの。ここが layout とズレると GPU dequant が
+    /// ブロック境界を読み違えて NaN になる (IQ1_M を 50 バイトとしたときに実際に発生)。
+    fn cuda_group_bytes(ty: u32) -> usize {
+        match ty {
+            19 => 50,
+            29 => 56, // IQ1_M: qs[32] + qh[16] + scales[8]
+            16 => 66,
+            17 => 74,
+            22 => 82,
+            18 => 98,
+            21 => 110,
+            42 => 72,
+            _ => 144, // IQ4_NL
+        }
+    }
+
+    #[test]
+    fn cuda_group_bytes_match_layout() {
+        for ty in [19u32, 29, 16, 17, 22, 18, 21, 42, 20] {
+            let (blk, bytes) = layout(ty).unwrap();
+            assert_eq!(cuda_group_bytes(ty), bytes * (QK_K / blk), "ty {ty}: CUDA と layout のブロックサイズが違う");
+        }
+    }
+
     /// down の行 (FF=1152) の端数 128 要素を含めて、GPU と同じ内積が CPU の展開と一致する
     #[test]
     fn gpu_row_dot_matches_cpu() {
@@ -5049,7 +5073,7 @@ mod tests {
         };
         let n = FF;
         let x: Vec<f32> = (0..n).map(|_| rand() as f32 / 64.0 - 2.0).collect();
-        for ty in [42u32, 20, 21] {
+        for ty in [42u32, 20, 21, 29] {
             let (blk, gb) = layout(ty).unwrap();
             let mut raw: Vec<u8> = (0..n / blk * gb).map(|_| rand()).collect();
             // f16 の d を 2.0 に固定して、無限大や NaN が出ないようにする
