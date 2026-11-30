@@ -206,7 +206,7 @@ hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --lo
 hf download thinkingmachines/Inkling-2-Mini tokenizer.json --local-dir models/gsq-rco
 ```
 
-読みられるのは GGUF v3 で、expert が IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。expert の量子化バイト列は VRAM に載せ、計算時に GPU が格子表を使って直接デ量子化します（`chat`・`bench`・`serve` で使えます）。`bench` で `OCTO_CPU=1` なら従来どおり CPU でデ量子化します。
+読みられるのは GGUF v3 で、expert が IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。expert の量子化バイト列は VRAM に載せ、計算時に GPU が格子表を使って直接デ量子化します（`chat`・`bench`・`serve` で使えます）。`bench` で `OCTO_CPU=1` なら従来どおり CPU でデ量子化します。格子の値が整数の形式（IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S）の gate/up は、活性を 64 要素ごとに int8 にして dp4a（int8 4 つの積和を 1 命令で行う命令）で掛けます。注意の行列は SQ-10 と同じ行ごとのスケールの int8 に量子化し直して読み、出力層が IQ4_XS ならそのまま読みます。そのため GGUF の値をそのまま使う計算とは logits が少し違います（1,000 位置の教師強制で、正解の負の対数尤度は 2.954 から 2.963）。IQ2_S のビルド（9.3 GB）では、32 トークンの英文の後の生成が約 90 tokens/s、1,420 トークンの prefill が 2.3 秒でした（貪欲法、RTX 5060 Ti 16 GB）。
 
 ### 公式の重み
 
