@@ -522,6 +522,11 @@ impl Gpu {
         let gg_cpu = std::env::var_os("OCTO_GG_CPU").is_some();
         if std::env::var_os("OCTO_GPU_DUMP").is_some() {
             eprintln!("[gpu_dump] OCTO_GPU_DUMP を見つけた (OCTO_GG_CPU={gg_cpu})");
+            if !gg_cpu {
+                // h のダンプは host_layer (CPU MoE) の中でしか呼ばない。GPU dequant のままだと Dumper が初期化されず、
+                // 「見つけた」だけでレコードが1件も出ないので、ここで注意する
+                eprintln!("[gpu_dump] h のダンプを出すには OCTO_GG_CPU=1 も付けてください");
+            }
         }
         let layers = cpu
             .layers
