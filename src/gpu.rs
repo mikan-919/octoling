@@ -1438,6 +1438,7 @@ impl Gpu {
             std::sync::atomic::AtomicUsize,  // 今何レコード目か
             std::sync::Mutex<(f32, usize)>,  // 今までの最大差分とそのレコード
             std::sync::atomic::AtomicBool,   // 大きい差分を1度だけ出すための旗
+            std::sync::atomic::AtomicBool,   // route の不一致を1度だけ出すための旗
         );
         static F: std::sync::LazyLock<Option<Dump>> = std::sync::LazyLock::new(|| {
             std::env::var_os("OCTO_GPU_DUMP").map(|p| {
@@ -1454,10 +1455,11 @@ impl Gpu {
                     std::sync::atomic::AtomicUsize::new(0),
                     std::sync::Mutex::new((0f32, 0)),
                     std::sync::atomic::AtomicBool::new(false),
+                    std::sync::atomic::AtomicBool::new(false),
                 )
             })
         });
-        let Some((f, cpu, count, worst, printed)) = &*F else { return };
+        let Some((f, cpu, count, worst, printed, route_printed)) = &*F else { return };
         let mut b = (li as u32).to_le_bytes().to_vec();
         h.iter().for_each(|x| b.extend(x.to_le_bytes()));
         sel.iter().for_each(|&e| b.extend((e as u32).to_le_bytes()));
@@ -1473,9 +1475,24 @@ impl Gpu {
                     let x = f32::from_le_bytes(c[4 + j * 4..][..4].try_into().unwrap());
                     d = d.max((x - h[j]).abs());
                 }
-                let mut w = worst.lock().unwrap();
-                if d > w.0 {
-                    *w = (d, i);
+                let w = {
+                    let mut x = worst.lock().unwrap();
+                    if d > x.0 {
+                        *x = (d, i);
+                    }
+                    *x
+                };
+                // h が一致していても、ルーターが違えば MoE の結果は大きく狂う。id と重みも比べる
+                let cs = 4 + D * 4;
+                let cw = cs + TOP_K * 4;
+                let cids = (0..TOP_K).map(|k| u32::from_le_bytes(c[cs + k * 4..][..4].try_into().unwrap()) as usize).collect::<Vec<_>>();
+                let cwts = (0..TOP_K).map(|k| f32::from_le_bytes(c[cw + k * 4..][..4].try_into().unwrap())).collect::<Vec<_>>();
+                if cids != sel && !route_printed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[gpu_dump] first route diff record {i} layer {li} cpu ids {cids:?} gpu ids {sel:?}");
+                }
+                let dw = cwts.iter().zip(wts).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                if dw > 1e-3 && !route_printed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[gpu_dump] first route weight diff record {i} layer {li} maxdiff {dw:.6} cpu {cwts:?} gpu {wts:?}");
                 }
                 // 1トークンは 48 回 layer() を通る。トークンごとの最大差分を出す
                 if i % 48 == 47 {
@@ -1847,7 +1864,10 @@ impl Gpu {
         // OCTO_TRACE=1 なら capturing=false になり、ここから全48層分が CPU の OCTO_DUMP と同じ形式で出る
         if t == 1 && !self.capturing.get() && std::env::var_os("OCTO_GPU_DUMP").is_some() {
             let h = self.dtoh(b.h, D);
-            let (sel, wts) = self.cpu.route(&self.cpu.layers[il], &h);
+            // ここでは GPU が実際に選んだ expert と重みを出す (CPU route で代用すると router の差が消える)
+            let ids: Vec<i32> = self.dtoh(b.ids, TOP_K);
+            let sel: Vec<usize> = ids.into_iter().map(|x| x as usize).collect();
+            let wts: Vec<f32> = self.dtoh(b.wts, TOP_K);
             Self::gpu_dump(il, &h, &sel, &wts);
         }
         match l.experts {
