@@ -34,6 +34,8 @@ pub(crate) type W = &'static [u16]; // BF16 の行優先行列 [out, in]
 
 pub(crate) struct Experts {
     pub(crate) mx: bool, // true なら MXFP8、false なら NVFP4
+    /// GGUF の量子化済み expert。w13/w2 は生のブロック列で、使う行だけ dequant する
+    pub(crate) gg: Option<&'static crate::gguf::GgufExperts>,
     pub(crate) w13: &'static [u8],
     pub(crate) s13: &'static [u8],
     pub(crate) a13: &'static [f32],
@@ -64,7 +66,7 @@ pub(crate) struct Layer {
     pub(crate) sink: W,
     pub(crate) q_clip: W,
     pub(crate) rel_clip: W,
-    pub(crate) rel_proj: W,           // [N_REL, EXTENT]
+    pub(crate) rel_proj: W,           // [EXTENT, N_REL] (距離が外側。全形式でこの並びに統一する)
     pub(crate) k_conv: Vec<[f32; 4]>, // [ch][k]、k=3 が現在のトークン
     pub(crate) v_conv: Vec<[f32; 4]>,
     pub(crate) k_dyn: Option<W>,
@@ -124,6 +126,82 @@ pub(crate) fn cast<T>(b: &'static [u8]) -> &'static [T] {
     mid
 }
 
+/// GGUF のテンソル名は safetensors と異なるので、build() が要求する名前を対応付ける。
+/// 2D テンソルは ggml の [in, out] をそのまま [out, in] として読めるが、clip/conv/router の
+/// ように座標軸が入れ替わっているものだけ transpose する。
+fn gguf_tensor(g: &'static crate::gguf::Gguf, name: &str, dtype: &str, shape: &[usize]) -> &'static [u8] {
+    let short = name.strip_prefix("model.llm.").unwrap_or(name);
+    let simple = |gn: &str| g.tensor(gn, dtype, shape);
+    match short {
+        "embed.weight" => simple("token_embd.weight"),
+        "embed_norm.weight" => simple("token_embd_norm.weight"),
+        "norm.weight" => simple("output_norm.weight"),
+        "unembed.weight" => simple("output.weight"),
+        "attn_res.output_query" => simple("output_res_query.weight"),
+        _ if short.starts_with("attn_res.attn_queries.") => {
+            let i: usize = short.rsplit('.').next().unwrap().parse().unwrap();
+            // 3面 (global) か1面 (SWA) かは次の層の種類で決まる。build() が渡す shape をそのまま使う
+            simple(&format!("blk.{}.attn_res_query.weight", i + 1))
+        }
+        _ if short.starts_with("attn_res.mlp_queries.") => {
+            let i: usize = short.rsplit('.').next().unwrap().parse().unwrap();
+            simple(&format!("blk.{i}.ffn_res_query.weight"))
+        }
+        _ if short.starts_with("layers.") => {
+            let rest = short.strip_prefix("layers.").unwrap();
+            let (li_s, tail) = rest.split_once('.').unwrap();
+            let prefix = format!("blk.{li_s}.");
+            let gn = |s: &str| format!("{prefix}{s}");
+            let li: usize = li_s.parse().unwrap();
+            let gl = GLOBAL_LAYERS.contains(&li);
+            match tail {
+                "attn_norm.weight" if !gl => simple(&gn("attn_norm.weight")),
+                "q_input_norm.weight" => simple(&gn("attn_q_inp_norm.weight")),
+                "k_input_norm.weight" => simple(&gn("attn_k_inp_norm.weight")),
+                "v_input_norm.weight" => simple(&gn("attn_v_inp_norm.weight")),
+                "attn.wq_du.weight" => simple(&gn("attn_q.weight")),
+                "attn.wr_du.weight" => simple(&gn("attn_rel.weight")),
+                "attn.gate_attn.weight" => simple(&gn("attn_gate.weight")),
+                "attn.wk_dv.weight" => simple(&gn("attn_k.weight")),
+                "attn.wv_dv.weight" => simple(&gn("attn_v.weight")),
+                "attn.wo_ud.weight" => simple(&gn("attn_output.weight")),
+                "attn.q_l2_clip.scale" => simple(&gn("attn_q_clip.weight")),
+                "attn.rel_l2_clip.scale" => simple(&gn("attn_rel_clip.weight")),
+                "attn.rel_logits_proj.proj" => simple(&gn("attn_rel_bias.weight")),
+                "attn.attn_sink_proj.weight" => simple(&gn("attn_sink_proj.weight")),
+                "attn.k_sconv.weight" => simple(&gn("attn_k_conv.weight")),
+                "attn.v_sconv.weight" => simple(&gn("attn_v_conv.weight")),
+                "attn.k_sconv.static_w" => simple(&gn("attn_k_conv.weight")),
+                "attn.v_sconv.static_w" => simple(&gn("attn_v_conv.weight")),
+                "attn.k_sconv.weight_proj" => simple(&gn("attn_k_conv_proj.weight")),
+                "attn.v_sconv.weight_proj" => simple(&gn("attn_v_conv_proj.weight")),
+                "attn_sconv.weight" => simple(&gn("attn_post_conv.weight")),
+                "mlp_sconv.weight" => simple(&gn("ffn_post_conv.weight")),
+                "mlp_norm.weight" => simple(&gn("ffn_norm.weight")),
+                "mlp.gate.weight" => simple(&gn("ffn_gate_inp.weight")),
+                "mlp.gate.bias" => simple(&gn("exp_probs_b.bias")),
+                _ if tail.starts_with("controllers.") => {
+                    let c = tail.strip_prefix("controllers.").unwrap().split('.').next().unwrap();
+                    let c = match c {
+                        "attn" => "q",
+                        "mlp" => "ffn",
+                        x => x,
+                    };
+                    if tail.ends_with("down_weight") {
+                        simple(&gn(&format!("loop_{c}_ctrl_down.weight")))
+                    } else if tail.ends_with("gain_weight") {
+                        simple(&gn(&format!("loop_{c}_ctrl_gain.weight")))
+                    } else {
+                        simple(&gn(&format!("loop_{c}_ctrl_forget.weight")))
+                    }
+                }
+                _ => panic!("GGUF に {name} の対応がない"),
+            }
+        }
+        _ => panic!("GGUF に {name} の対応がない"),
+    }
+}
+
 impl Model {
     pub fn load(st: SafeTensors) -> Self {
         let st: &'static SafeTensors = Box::leak(Box::new(st));
@@ -145,6 +223,7 @@ impl Model {
             if i >= MXFP8_FROM {
                 Experts {
                     mx: true,
+                    gg: None,
                     w13: get(&e("w13_weight"), "F8_E4M3", &[N_EXP, 2 * FF, D]),
                     s13: get(&e("w13_weight_scale"), "U8", &[N_EXP, 2 * FF, D / 32]),
                     a13: &[],
@@ -157,6 +236,7 @@ impl Model {
             } else {
                 Experts {
                     mx: false,
+                    gg: None,
                     w13: get(&e("w13_weight"), "U8", &[N_EXP, 2 * FF, D / 2]),
                     s13: get(&e("w13_weight_scale"), "F8_E4M3", &[N_EXP, 2 * FF, D / 16]),
                     a13: f32s(&e("w13_weight_amax"), &[N_EXP]),
@@ -168,20 +248,34 @@ impl Model {
                 }
             }
         };
-        Self::build(&get, &experts, &|_| None, None)
+        Self::build(&get, &experts, &|_| None, None, None)
     }
 
-    /// dir の公式の重み (safetensors) か、なければ .strata を読む
+    /// dir の公式の重み (safetensors)、GSQ-RCO GGUF、または .strata を読む
     pub fn open(dir: &std::path::Path) -> Self {
         let st = dir.join("model-00001-of-00001.safetensors");
         if st.exists() {
             return Self::load(SafeTensors::open(st).expect("重みを開けない"));
         }
+        if let Some(path) = std::fs::read_dir(dir)
+            .expect("重みのディレクトリを読めない")
+            .filter_map(|e| Some(e.ok()?.path()))
+            .find(|p| p.extension().is_some_and(|x| x == "gguf") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("dspark-")))
+        {
+            let g: &'static crate::gguf::Gguf = Box::leak(Box::new(crate::gguf::Gguf::open(&path).unwrap_or_else(|e| panic!("{e}"))));
+            return Self::build(
+                &|name, dtype, shape| gguf_tensor(g, name, dtype, shape),
+                &|i| g.experts(i),
+                &|_| None,
+                None,
+                Some(&|j| cast(g.tensor(&format!("blk.{}.loop_msg_query.weight", CORE.0 + j), "F32", &[4, D]))),
+            );
+        }
         let pack = std::fs::read_dir(dir)
             .expect("重みのディレクトリを読めない")
             .filter_map(|e| Some(e.ok()?.path()))
             .find(|p| p.extension().is_some_and(|x| x == "strata"))
-            .unwrap_or_else(|| panic!("{} に safetensors も .strata もない", dir.display()));
+            .unwrap_or_else(|| panic!("{} に safetensors も .gguf も .strata もない", dir.display()));
         let pack = crate::strata::Pack::open(&pack).unwrap_or_else(|e| panic!("{e}"));
         let pack: &'static crate::strata::Pack = Box::leak(Box::new(pack));
         let mut m = Self::build(
@@ -189,6 +283,7 @@ impl Model {
             &|i| pack.experts(i),
             &|name| pack.q8(name),
             pack.s6("model.llm.unembed.weight"),
+            None,
         );
         // 同じディレクトリに experts.tq があれば、そこにある expert はトレリスの重みで計算する
         let tq_path = dir.join("experts.tq");
@@ -210,6 +305,9 @@ impl Model {
         experts: &dyn Fn(usize) -> Experts,
         q8: &dyn Fn(&str) -> Option<&'static [u8]>,
         unembed_s6: Option<&'static [u8]>,
+        // GGUF は loop_msg_query.weight を 1 テンソル [4, D] で持つ。None なら safetensors の
+        // middle_cycle_cross_pass_queries から組み立てる
+        loop_msg: Option<&dyn Fn(usize) -> &'static [f32]>,
     ) -> Self {
         let bf = |name: &str, shape: &[usize]| -> W { cast(get(name, "BF16", shape)) };
         let f32s = |name: &str, shape: &[usize]| -> &'static [f32] { cast(get(name, "F32", shape)) };
@@ -220,8 +318,11 @@ impl Model {
             let w = bf_f32(name, &[4, ch]);
             (0..ch).map(|c| [w[3 * ch + c], w[2 * ch + c], w[ch + c], w[c]]).collect()
         };
-        let q = f32s("model.llm.middle_cycle_cross_pass_queries", &[24, D]);
-        let kvq = f32s("model.llm.middle_cycle_cross_pass_kv_queries", &[24, D]);
+        let (q, kvq): (&[f32], &[f32]) = if loop_msg.is_some() {
+            (&[], &[])
+        } else {
+            (f32s("model.llm.middle_cycle_cross_pass_queries", &[24, D]), f32s("model.llm.middle_cycle_cross_pass_kv_queries", &[24, D]))
+        };
 
         let layers = (0..N_LAYER)
             .map(|i| {
@@ -250,6 +351,9 @@ impl Model {
                 } else {
                     (conv(&n("attn.k_sconv.weight"), N_KV * HD), conv(&n("attn.v_sconv.weight"), N_KV * HD), None, None)
                 };
+                // GGUF は元から距離が外側。safetensors / strata は [N_REL][EXTENT] なので並べ直す
+                let rp = bf(&n("attn.rel_logits_proj.proj"), &[N_REL, EXTENT]);
+                let rp = if loop_msg.is_some() { rp } else { rel_distance_major(rp) };
                 Layer {
                     global,
                     attn_query: (i > 0).then(|| {
@@ -269,7 +373,7 @@ impl Model {
                         .map(|s| q8(&n(s))),
                     q_clip: bf(&n("attn.q_l2_clip.scale"), &[N_HEAD, HD]),
                     rel_clip: bf(&n("attn.rel_l2_clip.scale"), &[N_HEAD, N_REL]),
-                    rel_proj: bf(&n("attn.rel_logits_proj.proj"), &[N_REL, EXTENT]),
+                    rel_proj: rp,
                     k_conv,
                     v_conv,
                     k_dyn,
@@ -281,12 +385,15 @@ impl Model {
                     router_bias: f32s(&n("mlp.gate.bias"), &[N_EXP]),
                     experts: experts(i),
                     ctrl: in_core.then(|| [ctrl("attn"), ctrl("k"), ctrl("v"), ctrl("mlp")]),
-                    msg_query: in_core.then(|| {
-                        let j = i - CORE.0;
-                        [&q[2 * j * D..], &kvq[2 * j * D..], &kvq[(2 * j + 1) * D..], &q[(2 * j + 1) * D..]]
-                            .iter()
-                            .flat_map(|r| r[..D].iter().copied())
-                            .collect()
+                    msg_query: in_core.then(|| match loop_msg {
+                        Some(f) => f(i - CORE.0).to_vec(),
+                        None => {
+                            let j = i - CORE.0;
+                            [&q[2 * j * D..], &kvq[2 * j * D..], &kvq[(2 * j + 1) * D..], &q[(2 * j + 1) * D..]]
+                                .iter()
+                                .flat_map(|r| r[..D].iter().copied())
+                                .collect()
+                        }
                     }),
                 }
             })
@@ -389,6 +496,19 @@ impl Model {
             let tau = 1.0 + 0.1 * ((pos as f32 + 1.0) / 8192.0).max(1.0).ln();
             q.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= tau);
         }
+        // GPU の KV キャッシュと同じ丸めを CPU 参照にもかけて差を切り分ける (OCTO_CPU_KV_F16 / OCTO_CPU_KV_BF16)
+        if KV_F16.0 {
+            k.iter_mut().for_each(|x| *x = round_f16(*x));
+        }
+        if KV_F16.1 {
+            v.iter_mut().for_each(|x| *x = round_f16(*x));
+        }
+        if KV_BF16.0 {
+            k.iter_mut().for_each(|x| *x = round_bf16(*x));
+        }
+        if KV_BF16.1 {
+            v.iter_mut().for_each(|x| *x = round_bf16(*x));
+        }
         slot.k.extend_from_slice(&k);
         slot.v.extend_from_slice(&v);
 
@@ -402,7 +522,8 @@ impl Model {
             let rh = &r[h * N_REL..][..N_REL];
             let kvh = h / (N_HEAD / N_KV);
             // 距離 d の相対位置バイアス。d >= EXTENT は 0
-            let rel: Vec<f32> = (0..EXTENT).map(|d| (0..N_REL).map(|i| rh[i] * rel_proj[i * EXTENT + d]).sum()).collect();
+            // GGUF の attn_rel_bias.weight は [N_REL, EXTENT] (ne0=N_REL) なので d が外側
+            let rel: Vec<f32> = (0..EXTENT).map(|d| (0..N_REL).map(|i| rh[i] * rel_proj[d * N_REL + i]).sum()).collect();
             let s: Vec<f32> = (first..n)
                 .map(|j| {
                     let kj = &slot.k[(j * N_KV + kvh) * HD..][..HD];
@@ -518,7 +639,12 @@ impl Model {
             }
         });
         let mut act = vec![0.0; n * FF];
-        crate::pool::chunks_mut(&mut act, 256, |c, o| o.copy_from_slice(&situ_pairs(&gu[c * 512..][..2 * o.len()])));
+        if e.gg.is_some() {
+            // GGUF の gate_up は前半 FF 行が gate、後半 FF 行が up
+            crate::pool::chunks_mut(&mut act, FF, |k, o| o.copy_from_slice(&situ_split(&gu[k * 2 * FF..][..2 * FF])));
+        } else {
+            crate::pool::chunks_mut(&mut act, 256, |c, o| o.copy_from_slice(&situ_pairs(&gu[c * 512..][..2 * o.len()])));
+        }
         let ar: Vec<Option<Vec<f32>>> = (0..n).map(|k| tq(sel[k], 1).map(|_| e.tq.unwrap().0.rotate(&act[k * FF..][..FF]))).collect();
         let mut y = vec![0.0; D];
         crate::pool::chunks_mut(&mut y, 64, |c, o| {
@@ -571,7 +697,11 @@ impl Model {
             );
         });
         let mut act = vec![0.0; n_assign * FF];
-        crate::pool::chunks_mut(&mut act, FF, |a, o| o.copy_from_slice(&situ_pairs(&gu[a * 2 * FF..][..2 * FF])));
+        if e.gg.is_some() {
+            crate::pool::chunks_mut(&mut act, FF, |a, o| o.copy_from_slice(&situ_split(&gu[a * 2 * FF..][..2 * FF])));
+        } else {
+            crate::pool::chunks_mut(&mut act, FF, |a, o| o.copy_from_slice(&situ_pairs(&gu[a * 2 * FF..][..2 * FF])));
+        }
 
         let mut yd = vec![0.0; n_assign * D];
         let out = Shared(yd.as_mut_ptr());
@@ -685,13 +815,36 @@ impl Shared {
     }
 }
 
-/// gate と up が交互に並ぶ列に SITU をかける
+/// gate と up が交互に並ぶ列に SITU をかける (strata / mxfp8 / nvfp4)
 fn situ_pairs(gu: &[f32]) -> Vec<f32> {
-    gu.chunks(2).map(|c| SITU_BETA * (c[0] / SITU_BETA).tanh() * sigmoid(c[0]) * SITU_LINEAR * (c[1] / SITU_LINEAR).tanh()).collect()
+    gu.chunks(2).map(|c| situ(c[0], c[1])).collect()
+}
+
+/// gate が前半、up が後半に並ぶ列に SITU をかける (GGUF)
+fn situ_split(gu: &[f32]) -> Vec<f32> {
+    let (g, u) = gu.split_at(gu.len() / 2);
+    g.iter().zip(u).map(|(&g, &u)| situ(g, u)).collect()
+}
+
+/// situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+fn situ(g: f32, u: f32) -> f32 {
+    SITU_BETA * (g / SITU_BETA).tanh() * sigmoid(g) * SITU_LINEAR * (u / SITU_LINEAR).tanh()
 }
 
 fn bf16(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
+}
+
+/// [N_REL][EXTENT] の BF16 行列を [EXTENT][N_REL] に並べ直す
+fn rel_distance_major(w: W) -> W {
+    assert_eq!(w.len(), N_REL * EXTENT);
+    let mut out = vec![0u16; w.len()];
+    for (d, row) in out.as_chunks_mut::<N_REL>().0.iter_mut().enumerate() {
+        for (i, o) in row.iter_mut().enumerate() {
+            *o = w[i * EXTENT + d];
+        }
+    }
+    Box::leak(out.into_boxed_slice())
 }
 
 pub(crate) fn bf_vec(w: W) -> Vec<f32> {
@@ -724,15 +877,18 @@ fn mv(w: W, x: &[f32]) -> Vec<f32> {
 impl Experts {
     /// gate/up と down の大域スケール。MXFP8 は 1
     fn g13(&self, ex: usize) -> f32 {
-        if self.mx { 1.0 } else { self.a13[ex] / 2688.0 }
+        if self.mx || self.gg.is_some() { 1.0 } else { self.a13[ex] / 2688.0 }
     }
 
     fn g2(&self, ex: usize) -> f32 {
-        if self.mx { 1.0 } else { self.a2[ex] / 2688.0 }
+        if self.mx || self.gg.is_some() { 1.0 } else { self.a2[ex] / 2688.0 }
     }
 
     /// expert ex の gate/up の行 r と x の内積
     fn up(&self, ex: usize, r: usize, x: &[f32]) -> f32 {
+        if let Some(g) = self.gg {
+            return g.up(ex, r, x);
+        }
         match &self.sk {
             Some(s) => s.up(ex, r, x),
             None => self.dot(self.w13, self.s13, ex * 2 * FF + r, x) * self.g13(ex),
@@ -741,6 +897,9 @@ impl Experts {
 
     /// expert ex の down の行 r と活性の内積
     fn down(&self, ex: usize, r: usize, act: &[f32]) -> f32 {
+        if let Some(g) = self.gg {
+            return g.down(ex, r, act);
+        }
         match &self.sk {
             Some(s) => s.down(ex, r, act),
             None => self.dot(self.w2, self.s2, ex * D + r, act) * self.g2(ex),
@@ -750,6 +909,16 @@ impl Experts {
     /// 行 row を f32 に展開する。NVFP4 は amax の大域スケールを掛ける前の値
     fn dequant(&self, w: &[u8], s: &[u8], row: usize, out: &mut [f32]) {
         let n = out.len();
+        if let Some(g) = self.gg {
+            if n == D {
+                let ex = row / (2 * FF);
+                g.dequant13(ex, row % (2 * FF), out);
+            } else {
+                let ex = row / D;
+                g.dequant2(ex, row % D, out);
+            }
+            return;
+        }
         if self.mx {
             dequant_mxfp8(&w[row * n..][..n], &s[row * n / 32..][..n / 32], out)
         } else {
@@ -760,6 +929,11 @@ impl Experts {
     /// 行 row と x の内積。NVFP4 は amax の大域スケールを掛ける前の値を返す。
     fn dot(&self, w: &[u8], s: &[u8], row: usize, x: &[f32]) -> f32 {
         let n = x.len();
+        if self.gg.is_some() {
+            let mut v = vec![0.0; n];
+            self.dequant(w, s, row, &mut v);
+            return v.iter().zip(x).map(|(v, x)| v * x).sum();
+        }
         if self.mx {
             dot_mxfp8(&w[row * n..][..n], &s[row * n / 32..][..n / 32], x)
         } else {
@@ -849,15 +1023,45 @@ fn convolve(cur: &[f32], w: &[[f32; 4]], dynamic: Option<&[f32]>, hist: &mut [[f
 
 /// ループの2周目以降で、前の周からのメッセージを入力に混ぜる。
 fn control(cur: &[f32], msg: &[f32], c: &Ctrl) -> Vec<f32> {
+    // llama.cpp は cur と message を繋いだ [2D] をまとめて RMS 正規化する
     let mut a = cur.to_vec();
-    let mut b = msg.to_vec();
+    a.extend_from_slice(msg);
     rmsnorm(&mut a, None);
-    rmsnorm(&mut b, None);
-    a.extend_from_slice(&b);
     let g = mv(c.down, &a);
     let gain = mv(c.gain, &g);
     let forget = mv(c.forget, &g);
     (0..D).map(|i| cur[i] - forget[i].tanh() * cur[i] + gain[i].tanh() * msg[i]).collect()
+}
+
+/// (デバッグ) GPU の KV キャッシュ (f16) と同じ丸めを CPU にもかける。"k"/"v" で片方だけ、"1" で両方
+static KV_F16: std::sync::LazyLock<(bool, bool)> = std::sync::LazyLock::new(|| {
+    let v = std::env::var("OCTO_CPU_KV_F16").unwrap_or_default();
+    (v == "1" || v == "k", v == "1" || v == "v")
+});
+
+/// f32 の下位13ビットを最近偶数に丸める (f16 の仮数10ビットと同じ精度)。指数は f32 のままなので値は f16 と等しい
+fn round_f16(x: f32) -> f32 {
+    let u = x.to_bits();
+    if u & 0x7f80_0000 == 0x7f80_0000 {
+        return x; // NaN / Inf はそのまま
+    }
+    let u = u.wrapping_add(0x1000 + ((u >> 13) & 1));
+    f32::from_bits(u & 0xffff_e000)
+}
+
+/// GPU の KV キャッシュ (bf16) と同じ丸め。CUDA 側の f2bf と同じ最近偶数
+static KV_BF16: std::sync::LazyLock<(bool, bool)> = std::sync::LazyLock::new(|| {
+    let v = std::env::var("OCTO_CPU_KV_BF16").unwrap_or_default();
+    (v == "1" || v == "k", v == "1" || v == "v")
+});
+
+fn round_bf16(x: f32) -> f32 {
+    let u = x.to_bits();
+    if u & 0x7f80_0000 == 0x7f80_0000 {
+        return x; // NaN / Inf はそのまま
+    }
+    let u = u.wrapping_add(0x7fff + ((u >> 16) & 1));
+    f32::from_bits(u & 0xffff_0000)
 }
 
 static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_TRACE").is_some());
@@ -888,4 +1092,18 @@ fn dump(il: usize, h: &[f32], sel: &[usize], wts: &[f32]) {
 
 pub(crate) fn tracing() -> bool {
     *TRACE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_bf16;
+
+    #[test]
+    fn kv_bf16_rounding_matches_cuda_f2bf() {
+        assert_eq!(round_bf16(1.0), 1.0);
+        assert_eq!(round_bf16(1.003), 1.0);
+        assert_eq!(round_bf16(1.006), 1.0078125);
+        assert_eq!(round_bf16(-1.006), -1.0078125);
+        assert_eq!(round_bf16(f32::INFINITY), f32::INFINITY);
+    }
 }

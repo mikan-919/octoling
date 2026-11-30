@@ -1,3 +1,4 @@
+pub mod gguf;
 pub mod gpu;
 pub mod kernels;
 pub mod model;

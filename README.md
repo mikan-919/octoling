@@ -6,7 +6,7 @@
 
 Thinking Machines Lab の言語モデル [Inkling-2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) の文章の部分を、NVIDIA の GPU 1枚で動かす推論エンジンです。Rust と CUDA で書いています。OpenAI 互換の HTTP API、ターミナルでの1回の質問、速さの測定の3つの使い方があります。
 
-重みは2つの形式を読めます。1つは公式の safetensors（NVFP4 と MXFP8）、もう1つは [Strata](https://github.com/Niko1221/Strata) が配布する量子化済みの SQ-10（`.strata`、約 10.5 GB）です。16 GB の GPU では SQ-10 を使うと全体が VRAM に載ります。生成には投機的デコード（小さなモデルが数トークン先を予想し、本体がそれを1回の計算でまとめて確かめる方法。採用するのは本体が確かめたトークンだけ）を使います。下書きモデルは、Inco AI が配布する [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)（`dflash2.safetensors`）か、公式の DSpark（`mtp.safetensors`）です。
+重みは3つの形式を読めます。公式の safetensors（NVFP4 と MXFP8）、[Strata](https://github.com/Niko1221/Strata) が配布する量子化済みの SQ-10（`.strata`、約 10.5 GB）、そして ISTA-DASLab が配布する GSQ-RCO 量子化の GGUF（`.gguf`）です。16 GB の GPU では SQ-10 を使うと全体が VRAM に載ります。生成には投機的デコード（小さなモデルが数トークン先を予想し、本体がそれを1回の計算でまとめて確かめる方法。採用するのは本体が確かめたトークンだけ）を使います。下書きモデルは、Inco AI が配布する [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)（`dflash2.safetensors`）か、公式の DSpark（`mtp.safetensors`）です。GGUF では下書きは使いません。
 
 開発と測定に使ったのは、RTX 5060 Ti 16 GB 1枚、Ryzen 7 7700、Windows 11 上の WSL2（割り当てた主記憶は約 25 GB）です。ほかの環境では確かめていません。
 
@@ -178,7 +178,7 @@ cargo build --release
 
 ## 重みの用意
 
-重みのディレクトリには `tokenizer.json` と、次のどちらかを置きます。下書きモデルは、`dflash2.safetensors` があれば DFlash2 を、無ければ `mtp.safetensors`（DSpark）を読みます。以下の例は [Hugging Face の CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)（`hf`）を使います。
+重みのディレクトリには `tokenizer.json` と、次のいずれかを置きます。下書きモデルは、`dflash2.safetensors` があれば DFlash2 を、無ければ `mtp.safetensors`（DSpark）を読みます（GGUF では下書きを使いません）。以下の例は [Hugging Face の CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)（`hf`）を使います。
 
 ### SQ-10（16 GB の GPU 向け）
 
@@ -197,13 +197,24 @@ octoling が読めるのは `.strata` の v1.1 で、expert が S2_K・S3_K・SF
 
 （実験）同じディレクトリに `experts.tq` があれば、そこにある expert は SQ-10 の S2_K・S3_K の代わりにトレリス量子化（重みを短いビット列の窓から計算で作る量子化。値の表を持たない）の重みで計算します。このとき `.strata` の該当する expert の本体は省けます。expert を平均約 2.1 ビットにした `experts.tq`（6.41 GB）と、expert の本体と使わない DSpark を除いた `.strata`（1.66 GB）の合計は 8.07 GB で、公式の重みとの KL ダイバージェンスは英語・コード・日本語の文章で SQ-10 より小さくなりました。生成の速さは SQ-10 の約 9 割です。`experts.tq` を作る道具はまだリポジトリにありません。
 
+### GSQ-RCO GGUF（IQ3_S）
+
+ISTA-DASLab が配布する [Inkling-2-Mini-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) は、混合同位量子化（GSQ）と RCO で expert を圧縮した重みです。GGUF ファイルの中に独自のチャットテンプレートが入っていますが、octoling は `serve` の組み込みテンプレートを使います。テンプレートは公式の `tokenizer.json` から取るので、公式リポジトリからコピーします。
+
+```sh
+hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --local-dir models/gsq-rco
+hf download thinkingmachines/Inkling-2-Mini tokenizer.json --local-dir models/gsq-rco
+```
+
+読みられるのは GGUF v3 で、expert が IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。expert の量子化バイト列は VRAM に載せ、計算時に GPU が格子表を使って直接デ量子化します（`chat`・`bench`・`serve` で使えます）。`bench` で `OCTO_CPU=1` なら従来どおり CPU でデ量子化します。
+
 ### 公式の重み
 
 ```sh
 hf download thinkingmachines/Inkling-2-Mini --local-dir models/official
 ```
 
-ディレクトリに `model-00001-of-00001.safetensors` があれば公式の重みを、無ければ `.strata` のファイルを読みます。画像の部分の重みは使いません。
+ディレクトリに `model-00001-of-00001.safetensors` があれば公式の重みを、無ければ `.gguf` のファイル、それも無ければ `.strata` のファイルを読みます。画像の部分の重みは使いません。
 
 ## 使い方
 
@@ -311,7 +322,7 @@ generated 128 tokens: 98.3 tok/s
 | 変数 | 意味 | 既定 |
 |---|---|---|
 | `OCTO_CTX` | 文脈長の上限（トークン）。公式の重みでは 8,192 を超えると、global 層（文脈の全体を見る注意の層）の KV を主記憶に置き、注意を CPU で計算する（1 トークンに 32 KB）。この時は下書きモデルを使わない。SQ-10 では KV を VRAM に置く。8,192 を超えると global 層の KV を FP8 にし（`OCTO_KV`）、16 GB の GPU で 131,072 まで下書きモデルと一緒に入ることを確かめた | 8192 |
-| `OCTO_KV` | global 層の KV キャッシュの形式。`f16` か `fp8`（E4M3。1 トークンに 16 KB で、f16 の半分）。公式の重みで KV を主記憶に置くときは常に f16 | `OCTO_CTX` が 8,192 を超えると `fp8`、それ以外は `f16` |
+| `OCTO_KV` | global 層の KV キャッシュの形式。`bf16` か `fp8`（E4M3。1 トークンに 16 KB で、bf16 の半分）。`f16` は旧名として受け付ける（bf16 と同じ 2 バイト）。公式の重みで KV を主記憶に置くときは常に bf16 | `OCTO_CTX` が 8,192 を超えると `fp8`、それ以外は `bf16` |
 | `OCTO_DRAFT` | `0` で下書きモデルを使わない。`dspark` で、`dflash2.safetensors` があっても DSpark を使う。公式の重みでは `1` の時だけ使う（確かめる計算が遅く、下書きの分を取り返せないことが多いため） | SQ-10 は使う |
 | `OCTO_TAU` | 下書きを止めるしきい値。下書きの第1候補の確率の積がこれを下回ったら、そこで下書きを止める。実際のしきい値は、それまでの当たり方で 0.5〜2 倍に補正する | 0.35 |
 | `OCTO_KV_GB` | serve が主記憶に残す文脈の合計の上限（GB） | 4 |
@@ -357,6 +368,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 | `src/gpu/dflash2.rs` | 下書きモデル DFlash2 |
 | `src/gpu/host_attn.rs` | 主記憶の KV に対する注意（CPU） |
 | `src/model.rs` | CPU だけの順伝播（GPU 版と比べる基準） |
+| `src/gguf.rs` | GSQ-RCO `.gguf` の読み込みとデ量子化 |
 | `src/strata.rs` | `.strata` の読み込み |
 | `src/tq.rs` | `experts.tq`（トレリス量子化の expert）の読み込み |
 | `src/st.rs`・`src/nvfp4.rs`・`src/kernels.rs` | safetensors の読み込み、NVFP4 の展開、AVX-512 の内積 |
@@ -377,7 +389,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 | 組み立てで `AVX-512 が必要` | CPU に AVX-512 があるか。`.cargo/config.toml` の `target-cpu=native` を消していないか |
 | 起動時に `Unable to dynamically load the "nvrtc" shared library` | `LD_LIBRARY_PATH` に `libnvrtc.so` のディレクトリがあるか。Nix では `nix develop -c` を付けて実行する |
 | カーネルの読み込みで失敗する | NVRTC の版がドライバより新しくないか。GPU が計算能力 12.0 か |
-| `に safetensors も .strata もない` | 重みのディレクトリに `model-00001-of-00001.safetensors` か `.strata` があるか |
+| `に safetensors も .strata もない` | 重みのディレクトリに `model-00001-of-00001.safetensors`、`.gguf`、`.strata` のいずれかがあるか |
 | `tokenizer.json を読めない` | 重みのディレクトリに `tokenizer.json` があるか |
 | 起動時に VRAM が足りない | ほかのプロセスが VRAM を使っていないか。`OCTO_CTX` を小さくするか、`OCTO_DRAFT=0` で下書きモデルを読まない |
 | HTTP 400 `文脈長の上限を超えている` | プロンプトが `OCTO_CTX` 以上の長さ。`OCTO_CTX` を大きくする |
@@ -411,6 +423,10 @@ nix develop -c target/release/examples/spec_bench models/sq10 @prompt.txt 256
 | `OCTO_PROF` | 層や区切りごとに GPU と CPU の時間を出す |
 | `OCTO_TRACE` | CPU 版の各層の出力を、llama.cpp の `l_out-N` と比べられる形で出す |
 | `OCTO_DUMP` | CPU 版（`OCTO_CPU`）で、MoE の入力とルーターが選んだ expert と重みを、指定したファイルに1件ずつ書き出す（層 u32、入力 f32 × 2304、expert u32 × 8、重み f32 × 8）。量子化の誤差を実際の活性で測るのに使う |
+| `OCTO_GPU_DUMP` | GPU 版で `OCTO_DUMP` と同じ形式のファイルを書く。通常（CUDA Graph 再生）は `OCTO_GG_CPU=1` が必要。GPU dequant 経路の h を見るときは `OCTO_TRACE=1` を併用する（グラフを切って層ごとに読むので遅い） |
+| `OCTO_CPU_H` | `OCTO_GPU_DUMP` の書き出しついでに、CPU 側の `OCTO_DUMP` ファイルと先頭から比べ、最初の大きな差分とトークンごとの最大差分を出す。expert の id と重みの最初の不一致も出す（GPU dequant 経路では GPU が選んだ id/重みを記録する） |
+| `OCTO_GG_CPU` | GGUF の expert を GPU の dequant カーネルではなく CPU で計算する（切り分け用） |
+| `OCTO_CPU_KV_F16` / `OCTO_CPU_KV_BF16` | CPU 版の KV を GPU と同じ丸めにする（`1` で両方、`k` / `v` で片方）。CPU と GPU の logits を同じ精度で比べるのに使う |
 | `OCTO_FORCE` | spec_bench で、本体が選んだトークンをファイルのトークン ID の列に置き換える |
 
 ## 参考にしたもの

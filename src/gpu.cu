@@ -20,7 +20,13 @@
 
 typedef unsigned short bf16;
 typedef unsigned char u8;
-typedef unsigned short half_t; // KV キャッシュは f16
+typedef unsigned short half_t; // 重み GEMM 側の f16
+typedef unsigned short kv_t;   // KV キャッシュは bf16 (重みと同じ丸め、指数は f32 と同じ範囲)
+
+// 下の GEMM 用の bf16 ヘルパーを、KV 側からも使うため先に宣言する
+__device__ __forceinline__ float bf(unsigned x);
+__device__ __forceinline__ unsigned short f2bf(float f);
+__device__ __forceinline__ unsigned pack2(float a, float b);
 
 __device__ __forceinline__ half_t f2h(float f) {
     half_t h;
@@ -34,15 +40,25 @@ __device__ __forceinline__ float h2f(half_t h) {
     return f;
 }
 
-// f16 4つを f32 4つに
-__device__ __forceinline__ float4 h4(const half_t* p) {
+// KV キャッシュの丸め。f2bf / bf / pack2 は下の GEMM 用の定義と同じものを使う
+__device__ __forceinline__ kv_t f2kv(float f) { return f2bf(f); }
+__device__ __forceinline__ float kv2f(kv_t h) { return bf(h); }
+__device__ __forceinline__ float2 kv2f2(unsigned u) { return make_float2(kv2f((kv_t)u), kv2f((kv_t)(u >> 16))); }
+
+// bf16 4つを f32 4つに
+__device__ __forceinline__ float4 kv4f(const kv_t* p) {
     uint2 u = *(const uint2*)p;
-    return make_float4(h2f(u.x & 0xffff), h2f(u.x >> 16), h2f(u.y & 0xffff), h2f(u.y >> 16));
+    float2 a = kv2f2(u.x), b = kv2f2(u.y);
+    return make_float4(a.x, a.y, b.x, b.y);
 }
 
 __device__ __forceinline__ float bf(unsigned x) { return __uint_as_float(x << 16); }
 
-// global 層 (ring == 0) の KV キャッシュの形式。0: f16、1: FP8 (E4M3、スケールなし。行は 1024 バイト)。
+// E2M1 と E4M3 は、ビットを f32 の指数部と仮数部の位置へずらすと 2^-126 倍、2^-120 倍の値になる (非正規化数も同じ式で合う)
+__device__ __forceinline__ float e2m1(unsigned n) { return __uint_as_float(((n & 7u) << 22) | ((n & 8u) << 28)) * 0x1p126f; }
+__device__ __forceinline__ float e4m3(unsigned b) { return __uint_as_float(((b & 0x7fu) << 20) | ((b & 0x80u) << 24)) * 0x1p120f; }
+
+// global 層 (ring == 0) の KV キャッシュの形式。0: bf16、1: FP8 (E4M3、スケールなし。行は 1024 バイト)。
 // K は L2 ノルムを 22.6 以下に、V は RMS を 1 にしてあるので、E4M3 の範囲 (448) に収まる
 #ifndef KVQ
 #define KVQ 0
@@ -52,37 +68,32 @@ __device__ __forceinline__ unsigned f2e4m3(float x) {
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(0.f), "f"(x));
     return r & 0xffu;
 }
-// E4M3 2つ (下位バイトが先) を f16 2つに
-__device__ __forceinline__ unsigned e4m3x2_h2(unsigned b) {
-    unsigned r;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"((unsigned short)b));
-    return r;
+// E4M3 2つ (下位バイトが先) を bf16 2つに
+__device__ __forceinline__ unsigned e4m3x2_bf(unsigned b) {
+    return pack2(e4m3(b & 0xffu), e4m3((b >> 8) & 0xffu));
 }
 // KV の行の要素 i に x を書く
-__device__ __forceinline__ void kv_put(half_t* base, size_t i, float x, int ring) {
+__device__ __forceinline__ void kv_put(kv_t* base, size_t i, float x, int ring) {
     if (KVQ == 1 && !ring) ((u8*)base)[i] = f2e4m3(x);
-    else base[i] = f2h(x);
+    else base[i] = f2kv(x);
 }
 // KV の行の要素 i から 4 個を f32 で
-__device__ __forceinline__ float4 kv4(const half_t* base, size_t i, int ring) {
+__device__ __forceinline__ float4 kv4(const kv_t* base, size_t i, int ring) {
     if (KVQ == 1 && !ring) {
-        unsigned u = *(const unsigned*)((const u8*)base + i), a = e4m3x2_h2(u & 0xffffu), b = e4m3x2_h2(u >> 16);
-        return make_float4(h2f(a & 0xffff), h2f(a >> 16), h2f(b & 0xffff), h2f(b >> 16));
+        unsigned u = *(const unsigned*)((const u8*)base + i);
+        float2 a = kv2f2(e4m3x2_bf(u & 0xffffu)), b = kv2f2(e4m3x2_bf(u >> 16));
+        return make_float4(a.x, a.y, b.x, b.y);
     }
-    return h4(base + i);
+    return kv4f(base + i);
 }
-// KV の行の要素 i から 8 個を f16 x 8 で
-__device__ __forceinline__ uint4 kv8(const half_t* base, size_t i, int ring) {
+// KV の行の要素 i から 8 個を bf16 x 8 (MMA の B フラグメントそのまま) で
+__device__ __forceinline__ uint4 kv8(const kv_t* base, size_t i, int ring) {
     if (KVQ == 1 && !ring) {
         uint2 u = *(const uint2*)((const u8*)base + i);
-        return make_uint4(e4m3x2_h2(u.x & 0xffffu), e4m3x2_h2(u.x >> 16), e4m3x2_h2(u.y & 0xffffu), e4m3x2_h2(u.y >> 16));
+        return make_uint4(e4m3x2_bf(u.x & 0xffffu), e4m3x2_bf(u.x >> 16), e4m3x2_bf(u.y & 0xffffu), e4m3x2_bf(u.y >> 16));
     }
     return *(const uint4*)(base + i);
 }
-
-// E2M1 と E4M3 は、ビットを f32 の指数部と仮数部の位置へずらすと 2^-126 倍、2^-120 倍の値になる (非正規化数も同じ式で合う)
-__device__ __forceinline__ float e2m1(unsigned n) { return __uint_as_float(((n & 7u) << 22) | ((n & 8u) << 28)) * 0x1p126f; }
-__device__ __forceinline__ float e4m3(unsigned b) { return __uint_as_float(((b & 0x7fu) << 20) | ((b & 0x80u) << 24)) * 0x1p120f; }
 __device__ __forceinline__ float sigmoidf(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float situ(float g, float u) { return 4.f * tanhf(g / 4.f) * sigmoidf(g) * 25.f * tanhf(u / 25.f); }
 
@@ -212,6 +223,13 @@ __device__ __forceinline__ unsigned e4m3x2(unsigned v) {
 
 __device__ __forceinline__ void mma_f16(float c[4], const unsigned a[4], unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// KV が bf16 なので注意の MMA も bf16 入力 (重み GEMM の f16 用 mma_f16 とは別)
+__device__ __forceinline__ void mma_bf16(float c[4], const unsigned a[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
@@ -745,15 +763,19 @@ extern "C" __global__ void mix_p(const float* blocks, int nb, const float* cur, 
     mix_t<256>(blocks, nb, cur, queries, out, T, nw, nws, rms);
 }
 
-// control の前半: トークンごとに [rmsnorm(cur), rmsnorm(msg)] を out [T][2D] に並べる。ブロックは (2, T)
+// control の前半: トークンごとに [cur, msg] を繋いだ 2D をまとめて RMS 正規化し out [T][2D] に並べる。ブロックは (1, T)
 extern "C" __global__ void norm2(const float* cur, const float* msg, float* out) {
     PDL();
     int t = blockIdx.y;
-    const float* x = (blockIdx.x ? msg : cur) + (size_t)t * D;
+    const float* c = cur + (size_t)t * D;
+    const float* m = msg + (size_t)t * D;
     float ss = 0.f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
-    float k = rsqrtf(block_sum(ss) / D + 1e-6f);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t)t * 2 * D + blockIdx.x * D + i] = x[i] * k;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += c[i] * c[i] + m[i] * m[i];
+    float k = rsqrtf(block_sum(ss) / (2 * D) + 1e-6f);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        out[(size_t)t * 2 * D + i] = c[i] * k;
+        out[(size_t)t * 2 * D + D + i] = m[i] * k;
+    }
 }
 
 // control の後半: gf は [T][gain D, forget D]。cur を上書きしてよい。ブロックは (D/256, T)
@@ -830,7 +852,7 @@ __device__ float clip_scale(float v, float threshold) {
 // 位置はデバイスのメモリから読む (先頭トークンの位置)。CUDA Graph で同じカーネル列を毎トークン再生するため
 // ring > 0 なら SWA で、キャッシュは ring 行のリングバッファ
 extern "C" __global__ void qkv_post(float* qx, const float* kp, const float* vp, const float* qclip, const float* rclip, const int* posp,
-                                    int ring, half_t* kc, half_t* vc) {
+                                    int ring, kv_t* kc, kv_t* vc) {
     PDL();
     int b = blockIdx.x, t = threadIdx.x, pos = *posp + blockIdx.y;
     float* q = qx + (size_t)blockIdx.y * QX;
@@ -867,7 +889,7 @@ __device__ __forceinline__ float rel_bias(const float* rh, const float* rel_proj
     if (d >= EXTENT) return 0.f;
     float s = 0.f;
     #pragma unroll
-    for (int i = 0; i < NREL; i++) s += rh[i] * rel_proj[i * EXTENT + d];
+    for (int i = 0; i < NREL; i++) s += rh[i] * rel_proj[d * NREL + i];
     return s;
 }
 
@@ -884,7 +906,7 @@ __device__ __forceinline__ size_t kv_row(int j, int ring) { return (size_t)(ring
 __device__ void attn_combine(const float* qx, const float* part, float* out, int h, int tt);
 
 // 最後に終わった分割のブロックが、その 3 ヘッドの部分結果を合わせて ob [T][3072] に書く。done は KV ヘッドごとの終わった分割の数 [T][24] (最後のブロックが 0 に戻す)
-extern "C" __global__ void attn_part(const float* qx, const half_t* kc, const half_t* vc, const float* rel_proj, float* part, const int* posp, int ring,
+extern "C" __global__ void attn_part(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp, int ring,
                                      float* ob, unsigned* done) {
     PDL();
     __shared__ float sc[3][SUB];
@@ -911,7 +933,7 @@ extern "C" __global__ void attn_part(const float* qx, const half_t* kc, const ha
         for (int j = s0 + warp; j < s1; j += 4) {
             float4 k = kv4(kc, kv_row(j, ring) + kvh * HD + lane * 4, ring);
             int d = pos - j;
-            float rp = lane < NREL && d < EXTENT ? rel_proj[lane * EXTENT + d] : 0.f;
+            float rp = lane < NREL && d < EXTENT ? rel_proj[d * NREL + lane] : 0.f;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 float p = warp_sum((q[h].x * k.x + q[h].y * k.y + q[h].z * k.z + q[h].w * k.w) * rsqrtf((float)HD) + rl[h] * rp);
@@ -965,7 +987,7 @@ extern "C" __global__ void attn_part(const float* qx, const half_t* kc, const ha
     for (int h = 0; h < 3; h++) attn_combine(qx, part, ob, kvh * 3 + h, tt);
 }
 
-// (2 <= T <= 8、VRAM の KV) 検証の注意をテンソルコア (f16 入力、f32 累積) で計算する。attn_part はトークンとヘッドごとにブロックを分け、
+// (2 <= T <= 8、VRAM の KV) 検証の注意をテンソルコア (bf16 入力、f32 累積) で計算する。attn_part はトークンとヘッドごとにブロックを分け、
 // ワープがキーを1つずつワープの和で計算するので、文脈が長いと KV を T 回読み、待ちが積み重なる。
 // ここでは KV を共有する 3 ヘッド x T トークンの行 (8h + tt、24 行) を 16 行のタイル2つにし、キーの範囲を NSPLIT 個に分けて、
 // ブロックが KV ヘッド 1つの1つの範囲を全部の行について計算する。キーの範囲は T 個のトークンの範囲を合わせたもの (行ごとに見えないキーは除く)。
@@ -973,11 +995,11 @@ extern "C" __global__ void attn_part(const float* qx, const half_t* kc, const ha
 // グリッドは (KV ヘッド 8, NSPLIT)、128スレッド。ワープ w は行のタイル w%2 を、キーの組 w/2 (TK 個ずつ交互) について計算し、最後に2組を合わせる。
 // 相対位置のバイアスは、キーの組ごとに [行][キー] の表を共有メモリに作って足す
 #define TK 16
-#define TST (HD + 8) // 共有メモリの行の長さ (f16)
-extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const half_t* kc, const half_t* vc, const float* rel_proj, float* part, const int* posp,
+#define TST (HD + 8) // 共有メモリの行の長さ (bf16)
+extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp,
                                                           int ring, float* ob, unsigned* done, int T) {
     PDL();
-    __shared__ __align__(16) half_t Ks[2][TK * TST], Vs[2][TK * TST];
+    __shared__ __align__(16) kv_t Ks[2][TK * TST], Vs[2][TK * TST];
     __shared__ float rs[24][NREL], bias[2][24][TK];
     __shared__ float mbuf[2][32][68]; // キーの組 1 の状態 (o 64、m 2、z 2) をレーンごとに置き、組 0 が合わせる
     __shared__ bool last;
@@ -1000,7 +1022,7 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
         for (int i = 0; i < 4; i++) {
             int r = i & 1, dim = ks * 16 + (i >> 1) * 8 + 2 * t;
             float2 v = rok[r] ? *(const float2*)(qx + (size_t)g * QX + (kvh * 3 + hrow[r]) * HD + dim) : make_float2(0.f, 0.f);
-            qa[ks][i] = h2pack(v.x * qs, v.y * qs);
+            qa[ks][i] = pack2(v.x * qs, v.y * qs);
         }
     float m[2] = {-INFINITY, -INFINITY}, z[2] = {}, o[16][4] = {};
     // キーの塊 (2組 x TK 個) は、前の塊の積和の前にレジスタへ読んでおく。スレッドは 16 バイト単位 tid + 128q (q < 4) を受け持つ
@@ -1031,7 +1053,7 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
             float b = 0.f;
             if (d >= 0 && d < EXTENT)
                 #pragma unroll
-                for (int i = 0; i < NREL; i++) b += rs[row][i] * __ldg(rel_proj + i * EXTENT + d);
+                for (int i = 0; i < NREL; i++) b += rs[row][i] * __ldg(rel_proj + d * NREL + i);
             bias[gi][row][k] = b;
         }
         __syncthreads();
@@ -1042,8 +1064,8 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
         for (int ks = 0; ks < 8; ks++) {
             unsigned b[4];
             ldb((const unsigned*)Ks[grp], TST, 0, ks * 16, b);
-            mma_f16(s[0], qa[ks], b[0], b[1]);
-            mma_f16(s[1], qa[ks], b[2], b[3]);
+            mma_bf16(s[0], qa[ks], b[0], b[1]);
+            mma_bf16(s[1], qa[ks], b[2], b[3]);
         }
         // 見えないキー (範囲の外、そのトークンより後、SWA の窓の外) は -inf
         float mx[2] = {-INFINITY, -INFINITY};
@@ -1077,15 +1099,15 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
             }
         #pragma unroll
         for (int dn = 0; dn < 16; dn++) o[dn][0] *= f[0], o[dn][1] *= f[0], o[dn][2] *= f[1], o[dn][3] *= f[1];
-        unsigned pa[4] = {h2pack(s[0][0], s[0][1]), h2pack(s[0][2], s[0][3]), h2pack(s[1][0], s[1][1]), h2pack(s[1][2], s[1][3])};
+        unsigned pa[4] = {pack2(s[0][0], s[0][1]), pack2(s[0][2], s[0][3]), pack2(s[1][0], s[1][1]), pack2(s[1][2], s[1][3])};
         #pragma unroll
         for (int dn = 0; dn < 16; dn += 2) {
             // V [キー][次元] を転置して読む: 行列 0,1 は次元 8dn のキー 0..7, 8..15、行列 2,3 は次元 8(dn+1)
-            const half_t* a = &Vs[grp][((lane & 7) + ((lane >> 3) & 1) * 8) * TST + (dn + (lane >> 4)) * 8];
+            const kv_t* a = &Vs[grp][((lane & 7) + ((lane >> 3) & 1) * 8) * TST + (dn + (lane >> 4)) * 8];
             unsigned b0, b1, b2, b3, addr = (unsigned)__cvta_generic_to_shared(a);
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
-            mma_f16(o[dn], pa, b0, b1);
-            mma_f16(o[dn + 1], pa, b2, b3);
+            mma_bf16(o[dn], pa, b0, b1);
+            mma_bf16(o[dn + 1], pa, b2, b3);
         }
     }
     // キーの組 1 の状態を組 0 に渡して合わせる (フラグメントの並びは同じ。m は行の 4 レーンで同じ値)
@@ -1161,7 +1183,7 @@ __device__ __forceinline__ void attn_init(const float* qx, const float* acc, int
 }
 
 // 位置 jlo..=jmax のキーの分を (m, z, o) に足す。行 j の KV は kb, vb の kv_row(j - b0, ring) にある
-__device__ __forceinline__ void attn_keys(const float* qx, const half_t* kb, const half_t* vb, int b0, int ring, int jlo, int jmax, const float* rel_proj, int t0, int nq,
+__device__ __forceinline__ void attn_keys(const float* qx, const kv_t* kb, const kv_t* vb, int b0, int ring, int jlo, int jmax, const float* rel_proj, int t0, int nq,
                                           int p0, int kvh, const float qr[3][AD], float o[3][AD], float* m, float* z) {
     __shared__ __align__(16) float Ks[AK][HD];
     __shared__ __align__(16) float Vs[AK][HD];
@@ -1178,8 +1200,8 @@ __device__ __forceinline__ void attn_keys(const float* qx, const half_t* kb, con
         for (int i = tid; i < AK * HD; i += blockDim.x) {
             int k = i / HD, j = j0 + k;
             bool in = j <= jmax;
-            Ks[k][i % HD] = in ? h2f(kb[kv_row(j - b0, ring) + kvh * HD + i % HD]) : 0.f;
-            Vs[k][i % HD] = in ? h2f(vb[kv_row(j - b0, ring) + kvh * HD + i % HD]) : 0.f;
+            Ks[k][i % HD] = in ? kv2f(kb[kv_row(j - b0, ring) + kvh * HD + i % HD]) : 0.f;
+            Vs[k][i % HD] = in ? kv2f(vb[kv_row(j - b0, ring) + kvh * HD + i % HD]) : 0.f;
         }
         __syncthreads();
         float tmax[3] = {-INFINITY, -INFINITY, -INFINITY};
@@ -1233,7 +1255,7 @@ __device__ __forceinline__ void attn_keys(const float* qx, const half_t* kb, con
 
 // (prefill、長い文脈の global 層) VRAM に送った KV の塊 (位置 b0 から nb 個、kb [nb][1024]、vb 同じ) の分だけ注意を計算し、
 // acc [T][24][HD + 2] の (最大値, 指数和, 重み付き和) に足す。first なら sink から始める
-extern "C" __global__ void attn_blk(const float* qx, const half_t* kb, const half_t* vb, int b0, int nb, const float* rel_proj, float* acc,
+extern "C" __global__ void attn_blk(const float* qx, const kv_t* kb, const kv_t* vb, int b0, int nb, const float* rel_proj, float* acc,
                                     const int* posp, int T, int first) {
     PDL();
     int kvh = blockIdx.x, qi = threadIdx.x / AP, part = threadIdx.x % AP;
@@ -1291,19 +1313,19 @@ extern "C" __global__ void rel_table(const float* qx, const float* rel_proj, flo
     for (int d = threadIdx.x; d < EXTENT; d += blockDim.x) {
         float s = 0.f;
         #pragma unroll
-        for (int i = 0; i < NREL; i++) s += r[i] * rel_proj[i * EXTENT + d];
+        for (int i = 0; i < NREL; i++) s += r[i] * rel_proj[d * NREL + i];
         relb[((size_t)t * 24 + h) * EXTENT + d] = s;
     }
 }
 
-// (prefill、VRAM の KV) 注意をテンソルコア (f16 入力、f32 累積) で計算し、出力ゲートをかけて out [T][3072] に書く。ring > 0 なら SWA 層で、直近 EXTENT 個の位置を見る。
+// (prefill、VRAM の KV) 注意をテンソルコア (bf16 入力、f32 累積) で計算し、出力ゲートをかけて out [T][3072] に書く。ring > 0 なら SWA 層で、直近 EXTENT 個の位置を見る。
 // グリッドは (KV ヘッド 8, T/32)、192スレッド。ワープ w はヘッド kvh*3 + w%3 の、トークン 16 個 (t0 + (w/3)*16 から) を受け持つ。
 // キーを 64 個ずつ共有メモリに載せ、KV を共有する 3 ヘッドで使い回す。確率は書き出さずに、行ごとの最大値と指数和を更新しながら V と掛ける
 #define FK 32
-#define FST (HD + 8) // 共有メモリの行の長さ (f16)。フラグメントを読むときにバンクが衝突しない
-extern "C" __global__ void attn_fa(const float* qx, const half_t* kc, const half_t* vc, const float* relb, float* out, const int* posp, int ring, int T) {
+#define FST (HD + 8) // 共有メモリの行の長さ (bf16)。フラグメントを読むときにバンクが衝突しない
+extern "C" __global__ void attn_fa(const float* qx, const kv_t* kc, const kv_t* vc, const float* relb, float* out, const int* posp, int ring, int T) {
     PDL();
-    __shared__ __align__(16) half_t Ks[FK * FST], Vs[FK * FST];
+    __shared__ __align__(16) kv_t Ks[FK * FST], Vs[FK * FST];
     int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     int kvh = blockIdx.x, head = kvh * 3 + warp % 3, t0 = blockIdx.y * 32, nq = min(32, T - t0);
     int pos = *posp, p0 = pos + t0, jlo = ring ? max(0, p0 + 1 - EXTENT) : 0, jmax = p0 + nq - 1;
@@ -1318,7 +1340,7 @@ extern "C" __global__ void attn_fa(const float* qx, const half_t* kc, const half
         for (int i = 0; i < 4; i++) {
             int r = i & 1, dim = ks * 16 + (i >> 1) * 8 + 2 * t;
             float2 v = qok[r] ? *(const float2*)(qx + (size_t)tq[r] * QX + head * HD + dim) : make_float2(0.f, 0.f);
-            qa[ks][i] = h2pack(v.x * sc, v.y * sc);
+            qa[ks][i] = pack2(v.x * sc, v.y * sc);
         }
     }
     float sink = qx[(size_t)min(tq[0], T - 1) * QX + SINK_OFF + head], sink1 = qx[(size_t)min(tq[1], T - 1) * QX + SINK_OFF + head];
@@ -1358,8 +1380,8 @@ extern "C" __global__ void attn_fa(const float* qx, const half_t* kc, const half
             for (int nt = 0; nt < FK / 8; nt += 2) {
                 unsigned b[4];
                 ldb((const unsigned*)Ks, FST, nt * 8, ks * 16, b);
-                mma_f16(s[nt], qa[ks], b[0], b[1]);
-                mma_f16(s[nt + 1], qa[ks], b[2], b[3]);
+                mma_bf16(s[nt], qa[ks], b[0], b[1]);
+                mma_bf16(s[nt + 1], qa[ks], b[2], b[3]);
             }
         }
         float mx[2] = {-INFINITY, -INFINITY};
@@ -1397,15 +1419,15 @@ extern "C" __global__ void attn_fa(const float* qx, const half_t* kc, const half
         for (int dn = 0; dn < 16; dn++) o[dn][0] *= f[0], o[dn][1] *= f[0], o[dn][2] *= f[1], o[dn][3] *= f[1];
         #pragma unroll
         for (int kk = 0; kk < FK / 16; kk++) {
-            unsigned pa[4] = {h2pack(s[2 * kk][0], s[2 * kk][1]), h2pack(s[2 * kk][2], s[2 * kk][3]), h2pack(s[2 * kk + 1][0], s[2 * kk + 1][1]), h2pack(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+            unsigned pa[4] = {pack2(s[2 * kk][0], s[2 * kk][1]), pack2(s[2 * kk][2], s[2 * kk][3]), pack2(s[2 * kk + 1][0], s[2 * kk + 1][1]), pack2(s[2 * kk + 1][2], s[2 * kk + 1][3])};
             #pragma unroll
             for (int dn = 0; dn < 16; dn += 2) {
                 // V [キー][次元] を転置して読む: 行列 0,1 は次元 8dn のキー 0..7, 8..15、行列 2,3 は次元 8(dn+1)
-                const half_t* a = &Vs[(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * FST + (dn + (lane >> 4)) * 8];
+                const kv_t* a = &Vs[(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * FST + (dn + (lane >> 4)) * 8];
                 unsigned b0, b1, b2, b3, addr = (unsigned)__cvta_generic_to_shared(a);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
-                mma_f16(o[dn], pa, b0, b1);
-                mma_f16(o[dn + 1], pa, b2, b3);
+                mma_bf16(o[dn], pa, b0, b1);
+                mma_bf16(o[dn + 1], pa, b2, b3);
             }
         }
     }
@@ -3180,36 +3202,34 @@ extern "C" __global__ void attn_from_host(const float* qx, const float* ho, floa
 // (2 <= T <= 8 用) ctrl_down と ctrl_up の、T トークンをまとめて計算する版。control j の入力は cur + j * cs (cs = 0 なら共通)、
 // メッセージは msg + j * T * D、出力は out + j * T * D で、どれも [T][D]。g は [j][T][64]。重みは1回読んで T 本と積和する
 
-// g[j][t][r] = down_j[r] . [rmsnorm(cur_j[t]), rmsnorm(msg_j[t])] (r < 64)。グリッドは (16, n)、256 スレッド。ブロックは 4 行を受け持ち、
+// g[j][t][r] = down_j[r] . rmsnorm([cur_j[t], msg_j[t]]) (r < 64)。グリッドは (16, n)、256 スレッド。ブロックは 4 行を受け持ち、
 // ワープ 2r が行 r の入力側、2r+1 がメッセージ側を計算する
 extern "C" __global__ void ctrl_down_t(const float* cur, int cs, const float* msg, const bf16* w0, const bf16* w1, const bf16* w2, float* g, int T) {
     PDL();
-    __shared__ float kc[8], km[8], part[8][16], hs[4][8];
+    __shared__ float kc[8], part[8][8], hs[4][8];
     int jc = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     cur += (size_t)jc * cs;
     msg += (size_t)jc * T * D;
     const bf16* w = jc == 0 ? w0 : jc == 1 ? w1 : w2;
-    // 正規化の係数: 全トークンの入力とメッセージの二乗和を1回の走査で求める
-    float ss[16] = {};
+    // 正規化の係数: cur と msg を繋いだ 2D の二乗和を1回の走査で求める
+    float ss[8] = {};
     for (int i = threadIdx.x; i < D; i += blockDim.x)
         #pragma unroll
         for (int t = 0; t < 8; t++)
             if (t < T) {
                 float a = cur[(size_t)t * D + i], b = msg[(size_t)t * D + i];
-                ss[2 * t] += a * a, ss[2 * t + 1] += b * b;
+                ss[t] += a * a + b * b;
             }
     #pragma unroll
-    for (int q = 0; q < 16; q++) {
+    for (int q = 0; q < 8; q++) {
         float v = warp_sum(ss[q]);
         if (lane == 0) part[warp][q] = v;
     }
     __syncthreads();
-    if (threadIdx.x < 2 * T) {
+    if (threadIdx.x < T) {
         float v = 0.f;
         for (int w = 0; w < 8; w++) v += part[w][threadIdx.x];
-        float k = rsqrtf(v / D + 1e-6f);
-        if (threadIdx.x & 1) km[threadIdx.x / 2] = k;
-        else kc[threadIdx.x / 2] = k;
+        kc[threadIdx.x] = rsqrtf(v / (2 * D) + 1e-6f);
     }
     __syncthreads();
     int row = blockIdx.x * 4 + (warp >> 1), h = warp & 1;
@@ -3224,7 +3244,7 @@ extern "C" __global__ void ctrl_down_t(const float* cur, int cs, const float* ms
             if (t >= T) break;
             const float4* xx = (const float4*)(xs + (size_t)t * D + i * 8);
             float4 a = xx[0], b = xx[1];
-            float k = h ? km[t] : kc[t];
+            float k = kc[t];
             acc[t] += k * (wf[0] * a.x + wf[1] * a.y + wf[2] * a.z + wf[3] * a.w + wf[4] * b.x + wf[5] * b.y + wf[6] * b.z + wf[7] * b.w);
         }
     }
@@ -3278,18 +3298,29 @@ extern "C" __global__ void ctrl_up_t(const float* cur, int cs, float* out, const
 // norm2、down の行列×ベクトル、gf の行列×ベクトル、control の4カーネルを2つにまとめ、さらに n (<= 3) 本の control を1回の起動で計算する。
 // control j の入力は cur + j * cs (cs = 0 なら共通)、メッセージは msg + j * D、出力は out + j * D。足す順はまとめる前と同じ
 
-// g[j][r] = down_j[r] . [rmsnorm(cur_j), rmsnorm(msg_j)] (r < 64)。グリッドは (8, n)。正規化の係数は cur_rms, msg_rms から読む。256 スレッド
+// g[j][r] = down_j[r] . rmsnorm([cur_j, msg_j]) (r < 64)。グリッドは (8, n)、256 スレッド。cur と msg をまとめて正規化する
 extern "C" __global__ void ctrl_down(const float* cur, int cs, const float* msg, const bf16* w0, const bf16* w1, const bf16* w2, float* g,
                                      const float* cur_rms, const float* msg_rms) {
     PDL();
-    int jc = blockIdx.y;
+    __shared__ float part[8], k;
+    int jc = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     cur += jc * cs;
     msg += jc * D;
     g += jc * 64;
     const bf16* w = jc == 0 ? w0 : jc == 1 ? w1 : w2;
-    // 正規化の係数は、入力とメッセージを作った mix が書いたもの
-    float k[2] = {cur_rms[cs ? jc : 0], msg_rms[jc]};
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    // cur と msg を繋いだ 2D の二乗和。mix が書いた個別の rms は使わない
+    float ss = 0.f;
+    for (int i = lane; i < D; i += 32) ss += cur[i] * cur[i] + msg[i] * msg[i];
+    ss = warp_sum(ss);
+    if (lane == 0) part[warp] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float v = 0.f;
+        for (int w = 0; w < 8; w++) v += part[w];
+        k = rsqrtf(v / (2 * D) + 1e-6f);
+    }
+    __syncthreads();
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (row >= 64) return;
     const uint4* wr = (const uint4*)(w + (size_t)row * 2 * D);
     float s = 0.f;
@@ -3298,9 +3329,8 @@ extern "C" __global__ void ctrl_down(const float* cur, int cs, const float* msg,
         uint4 v = __ldg(wr + i);
         int h = i >= D / 8;
         const float* xs = (h ? msg : cur) + (i * 8 - h * D);
-        float kh = k[h];
         float4 a0 = ((const float4*)xs)[0], b0 = ((const float4*)xs)[1];
-        float4 a = make_float4(a0.x * kh, a0.y * kh, a0.z * kh, a0.w * kh), b = make_float4(b0.x * kh, b0.y * kh, b0.z * kh, b0.w * kh);
+        float4 a = make_float4(a0.x * k, a0.y * k, a0.z * k, a0.w * k), b = make_float4(b0.x * k, b0.y * k, b0.z * k, b0.w * k);
         s += bf(v.x & 0xffffu) * a.x + bf(v.x >> 16) * a.y + bf(v.y & 0xffffu) * a.z + bf(v.y >> 16) * a.w;
         s += bf(v.z & 0xffffu) * b.x + bf(v.z >> 16) * b.y + bf(v.w & 0xffffu) * b.z + bf(v.w >> 16) * b.w;
     }
@@ -3362,7 +3392,7 @@ extern "C" __global__ void mv3_bf16(const bf16* w0, const float* x0, float* y0, 
 // 畳み込みの式と足す順は conv と同じ (dyn は 1024、cph は 128)。hk, hv は K, V の hist、sk, sv は seq
 extern "C" __global__ void qkv_conv_post(float* qx, const float* kx, const float* vx, const float* kw, const float* vw, int dyn,
                                          float* hk, float* hv, float* sk, float* sv, const float* qclip, const float* rclip, const int* posp,
-                                         int ring, half_t* kc, half_t* vc, int host) {
+                                         int ring, kv_t* kc, kv_t* vc, int host) {
     PDL();
     int b = blockIdx.x, t = threadIdx.x, pos = *posp;
     float* q = qx;
@@ -3514,4 +3544,196 @@ extern "C" __global__ void done_host(const unsigned long long* best, unsigned lo
     *(volatile unsigned long long*)out = *best;
     __threadfence_system();
     *(volatile unsigned*)flag = 1;
+}
+
+// ---- GGUF の IQ 量子化重みを GPU で直接読む ----
+// 格子表は Rust (gguf.rs) が作って1回だけアップロードする。オフセットは gguf::gpu_tables と同じ。
+#define GG_KSIGNS 0
+#define GG_IQ2XXS 128
+#define GG_IQ2XS 2176
+#define GG_IQ2S 6272
+#define GG_IQ3XXS 14464
+#define GG_IQ3S 15488
+#define GG_IQ1S 17536
+#define GG_IQ4NL 33920
+
+__device__ __forceinline__ unsigned gg_u16(const u8* p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
+__device__ __forceinline__ unsigned gg_u32(const u8* p) { return gg_u16(p) | (gg_u16(p + 2) << 16); }
+__device__ __forceinline__ unsigned long long gg_grid(const u8* tab, int off, unsigned idx) {
+    return *(const unsigned long long*)(tab + off + (size_t)idx * 8);
+}
+__device__ __forceinline__ float gg_sign(u8 s, int j) { return (s & (1u << j)) ? -1.f : 1.f; }
+
+// 256 要素のグループの先頭 p から、レーン i が受け持つ 8 要素を v に展開する。
+// 計算と添字は gguf.rs の lane8 (CPU の decode_row と一致することをテスト済み) と同じ。
+__device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab, int i, float* v) {
+    if (ty == 19) { // IQ1_S
+        float d = h2f((half_t)gg_u16(p));
+        unsigned qh = gg_u16(p + 34 + 2 * (i >> 2));
+        float dl = d * (2.f * (float)((qh >> 12) & 7) + 1.f);
+        float delta = (qh & 0x8000) ? -0.125f : 0.125f;
+        unsigned idx = (unsigned)p[2 + 4 * (i >> 2) + (i & 3)] | ((((qh >> (3 * (i & 3))) & 7) << 8));
+        const u8* g = (const u8*)&((const unsigned long long*) (tab + GG_IQ1S))[idx];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = dl * ((float)(int)(signed char)g[j] + delta);
+    } else if (ty == 29) { // IQ1_M
+        int sh[4];
+        #pragma unroll
+        for (int k = 0; k < 4; k++) sh[k] = gg_u16(p + 48 + 2 * k);
+        unsigned bits = (sh[0] >> 12) | ((sh[1] >> 8) & 0x00f0) | ((sh[2] >> 4) & 0x0f00) | (sh[3] & 0xf000);
+        float d = h2f((half_t)bits);
+        int ib = i >> 2, l = i & 3;
+        unsigned sv = sh[ib >> 1];
+        float dl = d * (2.f * (float)((sv >> (6 * (ib & 1) + 3 * (l >> 1))) & 7) + 1.f);
+        unsigned q0 = p[32 + 2 * ib], q1 = p[33 + 2 * ib];
+        unsigned idx;
+        float delta;
+        if (l == 0) { idx = p[4 * ib] | ((q0 << 8) & 0x700); delta = (q0 & 0x08) ? -0.125f : 0.125f; }
+        else if (l == 1) { idx = p[4 * ib + 1] | ((q0 << 4) & 0x700); delta = (q0 & 0x80) ? -0.125f : 0.125f; }
+        else if (l == 2) { idx = p[4 * ib + 2] | ((q1 << 8) & 0x700); delta = (q1 & 0x08) ? -0.125f : 0.125f; }
+        else { idx = p[4 * ib + 3] | ((q1 << 4) & 0x700); delta = (q1 & 0x80) ? -0.125f : 0.125f; }
+        const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ1S))[idx];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = dl * ((float)(int)(signed char)g[j] + delta);
+    } else if (ty == 16) { // IQ2_XXS
+        float d = h2f((half_t)gg_u16(p));
+        int ib = i >> 2, l = i & 3;
+        unsigned a0 = gg_u32(p + 2 + 8 * ib), a1 = gg_u32(p + 6 + 8 * ib);
+        float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+        unsigned aux[2] = {a0, a1};
+        const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ2XXS))[((const u8*)aux)[l]];
+        u8 sg = tab[GG_KSIGNS + ((a1 >> (7 * l)) & 127)];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
+    } else if (ty == 17) { // IQ2_XS
+        float d = h2f((half_t)gg_u16(p));
+        int ib = i >> 2, l = i & 3;
+        unsigned sc = p[66 + ib];
+        float db = d * (0.5f + (float)((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
+        unsigned sv = gg_u16(p + 2 + 2 * (4 * ib + l));
+        const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ2XS))[sv & 511];
+        u8 sg = tab[GG_KSIGNS + (sv >> 9)];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
+    } else if (ty == 22) { // IQ2_S
+        float d = h2f((half_t)gg_u16(p));
+        int ib = i >> 2, l = i & 3;
+        unsigned sc = p[74 + ib];
+        float db = d * (0.5f + (float)((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
+        unsigned idx = (unsigned)p[2 + 4 * ib + l] | (((unsigned)p[66 + ib] << (8 - 2 * l)) & 0x300);
+        const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ2S))[idx];
+        u8 sg = p[2 + 32 + 4 * ib + l];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
+    } else if (ty == 18) { // IQ3_XXS
+        float d = h2f((half_t)gg_u16(p));
+        int sub = i >> 2, l = i & 3;
+        unsigned a = gg_u32(p + 66 + 4 * sub);
+        float db = d * (0.5f + (float)(a >> 28)) * 0.5f;
+        const u8* g1 = (const u8*)&((const unsigned int*)(tab + GG_IQ3XXS))[p[2 + 8 * sub + 2 * l]];
+        const u8* g2 = (const u8*)&((const unsigned int*)(tab + GG_IQ3XXS))[p[2 + 8 * sub + 2 * l + 1]];
+        u8 sg = tab[GG_KSIGNS + ((a >> (7 * l)) & 127)];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)((j < 4) ? g1[j] : g2[j - 4]) * gg_sign(sg, j);
+    } else if (ty == 21) { // IQ3_S
+        float d = h2f((half_t)gg_u16(p));
+        int sub = i >> 2, l = i & 3;
+        unsigned h = p[66 + sub];
+        int at = 8 * sub + 2 * l;
+        unsigned i1 = (unsigned)p[2 + at] | ((h << (8 - 2 * l)) & 256);
+        unsigned i2 = (unsigned)p[2 + at + 1] | ((h << (7 - 2 * l)) & 256);
+        const u8* g1 = (const u8*)&((const unsigned int*)(tab + GG_IQ3S))[i1];
+        const u8* g2 = (const u8*)&((const unsigned int*)(tab + GG_IQ3S))[i2];
+        u8 sg = p[74 + 4 * sub + l];
+        float db = d * (1.f + 2.f * (float)((p[106 + (sub >> 1)] >> (4 * (sub & 1))) & 15));
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = db * (float)((j < 4) ? g1[j] : g2[j - 4]) * gg_sign(sg, j);
+    } else if (ty == 42) { // Q2_0
+        int blk = i >> 3, j = (i & 7) * 8;
+        float d = h2f((half_t)gg_u16(p + blk * 18));
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            unsigned q = (p[blk * 18 + 2 + (j + k) / 4] >> (2 * ((j + k) & 3))) & 3;
+            v[k] = (float)((int)q - 1) * d;
+        }
+    } else if (ty == 20) { // IQ4_NL
+        int blk = i >> 2, q = i & 3;
+        float d = h2f((half_t)gg_u16(p + blk * 18));
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            unsigned b = p[blk * 18 + 2 + (q & 1) * 8 + k];
+            int nib = (q < 2) ? (int)(b & 15) : (int)(b >> 4);
+            v[k] = d * (float)(int)(signed char)tab[GG_IQ4NL + nib];
+        }
+    }
+}
+
+// 256 要素あたりの量子化ブロックのバイト数
+__device__ __forceinline__ int gg_group_bytes(unsigned ty) {
+    if (ty == 19 || ty == 29) return 50;
+    if (ty == 16) return 66;
+    if (ty == 17) return 74;
+    if (ty == 22) return 82;
+    if (ty == 18) return 98;
+    if (ty == 21) return 110;
+    if (ty == 42) return 72;
+    return 144; // IQ4_NL
+}
+
+// 1 行 w (n 要素) と入力 x の内積の、このレーンの部分和
+__device__ __forceinline__ float gg_row(unsigned ty, const u8* w, const u8* tab, int row_bytes, const float* x, int n, int lane) {
+    int gb = gg_group_bytes(ty);
+    float acc = 0.f;
+    int groups = n / 256;
+    for (int g = 0; g < groups; g++) {
+        float v[8];
+        gg_lane8(ty, w + (size_t)g * gb, tab, lane, v);
+        const float* xx = x + g * 256 + lane * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc += v[j] * xx[j];
+    }
+    // down の FF=1152 は 256 の倍数ではない。Q2_0 / IQ4_NL はブロックが 64 / 32 なので、
+    // 最後の 128 要素を読まないと重みの 1 割が欠ける (256 要素のブロックの形式ではあり得ない)
+    int tail = n - groups * 256;
+    if (tail > 0 && (ty == 42 || ty == 20)) {
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = 0.f;
+        if (lane * 8 < tail) gg_lane8(ty, w + (size_t)groups * gb, tab, lane, v);
+        const float* xx = x + groups * 256 + lane * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; j++)
+            if (lane * 8 + j < tail) acc += v[j] * xx[j];
+    }
+    return acc;
+}
+
+// (GGUF) 選ばれた8 expert の gate/up を計算して SITU をかける。1ワープが割り当て a の1行を受け持つ
+extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* ids, const float* x, float* act, int T) {
+    int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (gw >= T * TOPK * FF) return;
+    PDL();
+    int a = gw / FF, i = gw % FF, ex = ids[a];
+    const float* xt = x + (size_t)(a / TOPK) * D;
+    // GGUF の ffn_gate_up_exps.weight は [D, 2*FF, N_EXP]: 前半 FF 行が gate、後半 FF 行が up
+    size_t row = (size_t)ex * 2 * FF + i;
+    float g = warp_sum(gg_row(ty13, w13 + row * row13, tab, row13, xt, D, lane));
+    float u = warp_sum(gg_row(ty13, w13 + (row + FF) * row13, tab, row13, xt, D, lane));
+    if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
+}
+
+// (GGUF) down 射影と8 expert の重み付き和。1ワープがトークン t の1行を受け持つ
+extern "C" __global__ void moe_down_gg(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* ids, const float* wts, const float* act, float* y, int T) {
+    int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (gw >= T * D) return;
+    int t = gw / D, r = gw % D;
+    PDL();
+    float acc = 0.f;
+    for (int k = 0; k < TOPK; k++) {
+        int a = t * TOPK + k, ex = ids[a];
+        const u8* w = w2 + ((size_t)ex * D + r) * row2;
+        acc += gg_row(ty2, w, tab, row2, act + (size_t)a * FF, FF, lane) * wts[a];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t)t * D + r] = acc;
 }
