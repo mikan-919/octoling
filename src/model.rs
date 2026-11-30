@@ -493,12 +493,18 @@ impl Model {
             let tau = 1.0 + 0.1 * ((pos as f32 + 1.0) / 8192.0).max(1.0).ln();
             q.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= tau);
         }
-        // GPU の KV キャッシュは f16。CPU 参照を同じ丸めにして差を切り分ける (OCTO_CPU_KV_F16)
+        // GPU の KV キャッシュと同じ丸めを CPU 参照にもかけて差を切り分ける (OCTO_CPU_KV_F16 / OCTO_CPU_KV_BF16)
         if KV_F16.0 {
             k.iter_mut().for_each(|x| *x = round_f16(*x));
         }
         if KV_F16.1 {
             v.iter_mut().for_each(|x| *x = round_f16(*x));
+        }
+        if KV_BF16.0 {
+            k.iter_mut().for_each(|x| *x = round_bf16(*x));
+        }
+        if KV_BF16.1 {
+            v.iter_mut().for_each(|x| *x = round_bf16(*x));
         }
         slot.k.extend_from_slice(&k);
         slot.v.extend_from_slice(&v);
@@ -1008,6 +1014,21 @@ fn round_f16(x: f32) -> f32 {
     f32::from_bits(u & 0xffff_e000)
 }
 
+/// GPU の KV キャッシュ (bf16) と同じ丸め。CUDA 側の f2bf と同じ最近偶数
+static KV_BF16: std::sync::LazyLock<(bool, bool)> = std::sync::LazyLock::new(|| {
+    let v = std::env::var("OCTO_CPU_KV_BF16").unwrap_or_default();
+    (v == "1" || v == "k", v == "1" || v == "v")
+});
+
+fn round_bf16(x: f32) -> f32 {
+    let u = x.to_bits();
+    if u & 0x7f80_0000 == 0x7f80_0000 {
+        return x; // NaN / Inf はそのまま
+    }
+    let u = u.wrapping_add(0x7fff + ((u >> 16) & 1));
+    f32::from_bits(u & 0xffff_0000)
+}
+
 static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_TRACE").is_some());
 
 /// OCTO_TRACE を設定すると、各キャッシュスロットの層出力を llama.cpp の l_out-N と比べられる形で出す。
@@ -1036,4 +1057,18 @@ fn dump(il: usize, h: &[f32], sel: &[usize], wts: &[f32]) {
 
 pub(crate) fn tracing() -> bool {
     *TRACE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_bf16;
+
+    #[test]
+    fn kv_bf16_rounding_matches_cuda_f2bf() {
+        assert_eq!(round_bf16(1.0), 1.0);
+        assert_eq!(round_bf16(1.003), 1.0);
+        assert_eq!(round_bf16(1.006), 1.0078125);
+        assert_eq!(round_bf16(-1.006), -1.0078125);
+        assert_eq!(round_bf16(f32::INFINITY), f32::INFINITY);
+    }
 }

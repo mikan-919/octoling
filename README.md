@@ -423,6 +423,10 @@ nix develop -c target/release/examples/spec_bench models/sq10 @prompt.txt 256
 | `OCTO_PROF` | 層や区切りごとに GPU と CPU の時間を出す |
 | `OCTO_TRACE` | CPU 版の各層の出力を、llama.cpp の `l_out-N` と比べられる形で出す |
 | `OCTO_DUMP` | CPU 版（`OCTO_CPU`）で、MoE の入力とルーターが選んだ expert と重みを、指定したファイルに1件ずつ書き出す（層 u32、入力 f32 × 2304、expert u32 × 8、重み f32 × 8）。量子化の誤差を実際の活性で測るのに使う |
+| `OCTO_GPU_DUMP` | GPU 版で `OCTO_DUMP` と同じ形式のファイルを書く。通常（CUDA Graph 再生）は `OCTO_GG_CPU=1` が必要。GPU dequant 経路の h を見るときは `OCTO_TRACE=1` を併用する（グラフを切って層ごとに読むので遅い） |
+| `OCTO_CPU_H` | `OCTO_GPU_DUMP` の書き出しついでに、CPU 側の `OCTO_DUMP` ファイルと先頭から比べ、最初の大きな差分とトークンごとの最大差分を出す |
+| `OCTO_GG_CPU` | GGUF の expert を GPU の dequant カーネルではなく CPU で計算する（切り分け用） |
+| `OCTO_CPU_KV_F16` / `OCTO_CPU_KV_BF16` | CPU 版の KV を GPU と同じ丸めにする（`1` で両方、`k` / `v` で片方）。CPU と GPU の logits を同じ精度で比べるのに使う |
 | `OCTO_FORCE` | spec_bench で、本体が選んだトークンをファイルのトークン ID の列に置き換える |
 
 ## 参考にしたもの

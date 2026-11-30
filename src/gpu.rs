@@ -523,9 +523,9 @@ impl Gpu {
         if std::env::var_os("OCTO_GPU_DUMP").is_some() {
             eprintln!("[gpu_dump] OCTO_GPU_DUMP を見つけた (OCTO_GG_CPU={gg_cpu})");
             if !gg_cpu {
-                // h のダンプは host_layer (CPU MoE) の中でしか呼ばない。GPU dequant のままだと Dumper が初期化されず、
-                // 「見つけた」だけでレコードが1件も出ないので、ここで注意する
-                eprintln!("[gpu_dump] h のダンプを出すには OCTO_GG_CPU=1 も付けてください");
+                // 通常 (CUDA Graph) では h のダンプは host_layer (CPU MoE) の中でしか呼ばれない。
+                // GPU dequant 経路で見るときは OCTO_TRACE=1 でグラフを切ると layer() から出る
+                eprintln!("[gpu_dump] 通常は OCTO_GG_CPU=1、GPU dequant 経路は OCTO_TRACE=1 を付けてください");
             }
         }
         let layers = cpu
@@ -1842,6 +1842,13 @@ impl Gpu {
                 self.gemm(l.router, b.h, b.rl, 128, D, t);
                 k!(self, "topk", t, 128, 0; b.rl, l.router_bias, b.ids, b.wts);
             }
+        }
+        // (デバッグ) GPU dequant 経路でも MoE 入力 h を出す。dtoh で同期するので CUDA Graph を切る
+        // OCTO_TRACE=1 なら capturing=false になり、ここから全48層分が CPU の OCTO_DUMP と同じ形式で出る
+        if t == 1 && !self.capturing.get() && std::env::var_os("OCTO_GPU_DUMP").is_some() {
+            let h = self.dtoh(b.h, D);
+            let (sel, wts) = self.cpu.route(&self.cpu.layers[il], &h);
+            Self::gpu_dump(il, &h, &sel, &wts);
         }
         match l.experts {
             GExperts::Sk { tab, ixd, tq } => {
