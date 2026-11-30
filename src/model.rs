@@ -126,6 +126,21 @@ pub(crate) fn cast<T>(b: &'static [u8]) -> &'static [T] {
     mid
 }
 
+/// GGUF の注意の行列を Q8_ROW に量子化し直す (GPU が BF16 の代わりに int8 で読む)。名前の対応は gguf_tensor と同じ
+fn gguf_q8(g: &'static crate::gguf::Gguf, name: &str) -> Option<&'static [u8]> {
+    let (li, tail) = name.strip_prefix("model.llm.layers.")?.split_once('.')?;
+    let gn = match tail {
+        "attn.wq_du.weight" => "attn_q",
+        "attn.wr_du.weight" => "attn_rel",
+        "attn.gate_attn.weight" => "attn_gate",
+        "attn.wk_dv.weight" => "attn_k",
+        "attn.wv_dv.weight" => "attn_v",
+        "attn.wo_ud.weight" => "attn_output",
+        _ => return None,
+    };
+    Some(g.q8_row(&format!("blk.{li}.{gn}.weight")))
+}
+
 /// GGUF のテンソル名は safetensors と異なるので、build() が要求する名前を対応付ける。
 /// 2D テンソルは ggml の [in, out] をそのまま [out, in] として読めるが、clip/conv/router の
 /// ように座標軸が入れ替わっているものだけ transpose する。
@@ -266,7 +281,7 @@ impl Model {
             return Self::build(
                 &|name, dtype, shape| gguf_tensor(g, name, dtype, shape),
                 &|i| g.experts(i),
-                &|_| None,
+                &|name| gguf_q8(g, name),
                 None,
                 Some(&|j| cast(g.tensor(&format!("blk.{}.loop_msg_query.weight", CORE.0 + j), "F32", &[4, D]))),
             );

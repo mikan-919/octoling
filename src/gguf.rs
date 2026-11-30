@@ -217,14 +217,36 @@ impl Gguf {
         (&self.data[t.off..t.off + t.bytes], t.ty)
     }
 
-    /// GGUF には Q8_ROW 形式は無い
-    pub fn q8(&self, _name: &str) -> Option<&'static [u8]> {
-        None
-    }
-
-    /// GGUF には S6_K 形式は無い
-    pub fn s6(&self, _name: &str) -> Option<&'static [u8]> {
-        None
+    /// 2D テンソルを SQ 形式の Q8_ROW ([rows] の f32 スケール; [rows][cols] の int8) に量子化し直す。
+    /// GPU の注意の行列を BF16 に広げずに int8 で読むため (読む量が半分になる)
+    pub(crate) fn q8_row(&self, name: &str) -> &'static [u8] {
+        let t = self.infos.get(name).unwrap_or_else(|| panic!("{name} というテンソルがない"));
+        let cols = t.ne[0];
+        let rows = t.ne[1] * t.ne[2] * t.ne[3];
+        let rb = t.bytes / rows;
+        let raw = &self.data[t.off..t.off + t.bytes];
+        let per = (65_536 / cols).max(1);
+        let mut sc = vec![0f32; rows];
+        crate::pool::chunks_mut(&mut sc, per, |c, o| {
+            let mut f = vec![0f32; cols];
+            for (i, s) in o.iter_mut().enumerate() {
+                decode_row(t.ty, &raw[(c * per + i) * rb..][..rb], &mut f, name);
+                *s = f.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
+            }
+        });
+        let mut q = vec![0u8; rows * cols];
+        crate::pool::chunks_mut(&mut q, per * cols, |c, o| {
+            let mut f = vec![0f32; cols];
+            for (i, row) in o.chunks_mut(cols).enumerate() {
+                let r = c * per + i;
+                decode_row(t.ty, &raw[r * rb..][..rb], &mut f, name);
+                let s = sc[r];
+                row.iter_mut().zip(&f).for_each(|(o, &x)| *o = if s > 0.0 { (x / s).round() as i8 as u8 } else { 0 });
+            }
+        });
+        let mut v: Vec<u8> = sc.iter().flat_map(|s| s.to_le_bytes()).collect();
+        v.extend(q);
+        leak_bytes(v)
     }
 }
 
