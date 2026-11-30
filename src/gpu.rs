@@ -388,7 +388,7 @@ struct XCache {
 const GPU_PER_GROUP: f64 = 4.6e-3;
 const CPU_PER_ASSIGN: f64 = 32e-6;
 
-const KERNELS: [&str; 89] = [
+const KERNELS: [&str; 92] = [
     "moe_tqb",
     "rot_tq",
     "mv_bf16",
@@ -478,6 +478,9 @@ const KERNELS: [&str; 89] = [
     "gemm_sk_i8",
     "moe_up_gg",
     "moe_down_gg",
+    "moe_up_gg_sorted",
+    "moe_down_gg_sorted",
+    "moe_down_gg_mma",
 ];
 
 fn as_bytes<T>(v: &[T]) -> &[u8] {
@@ -1953,10 +1956,33 @@ impl Gpu {
             GExperts::Gg { w13, w2, ty13, ty2, row13, row2 } => {
                 // GGUF の量子化重みは VRAM に常駐しているので、CPU を挟まず dequant しながら計算する
                 let tab = self.gg_tab;
-                k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256), 256, 0;
-                    w13, tab, ty13 as i32, row13, b.ids, b.h, b.act, t as i32);
-                k!(self, "moe_down_gg", (t * D * 32).div_ceil(256), 256, 0;
-                    w2, tab, ty2 as i32, row2, b.ids, b.wts, b.act, b.y, t as i32);
+                let n = (t * TOP_K) as i32;
+                if t > 1 && t <= SPEC_T && !gg_scalar() && (ty2 == 42 || ty2 == 20) {
+                    // 検証では複数トークンが同じ expert を選ぶことがある。expert 順にまとめて
+                    // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す。
+                    // down だけテンソルコア (f16 の A 断片 + mma_f16) にする。up は IQ1_S の
+                    // A 断片構築が L1 律速になりスカラーの方が速いので、そのまま
+                    k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
+                    k!(self, "moe_up_gg_sorted", (FF / 4, N_EXP), 128, 0;
+                        w13, tab, ty13 as i32, row13, b.order, b.off, b.h, b.act);
+                    k!(self, "moe_down_gg_mma", (D / 64, N_EXP), 128, 0;
+                        w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
+                } else if t > 1 && t <= SPEC_T {
+                    // 検証では複数トークンが同じ expert を選ぶことがある。expert 順にまとめて
+                    // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す
+                    k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
+                    k!(self, "moe_up_gg_sorted", (FF / 4, N_EXP), 128, 0;
+                        w13, tab, ty13 as i32, row13, b.order, b.off, b.h, b.act);
+                    k!(self, "moe_down_gg_sorted", (D / 4, N_EXP), 128, 0;
+                        w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
+                } else {
+                    k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256), 256, 0;
+                        w13, tab, ty13 as i32, row13, b.ids, b.h, b.act, t as i32);
+                    k!(self, "moe_down_gg", (t * D * 32).div_ceil(256), 256, 0;
+                        w2, tab, ty2 as i32, row2, b.ids, b.wts, b.act, b.y, t as i32);
+                }
             }
             // CPU との受け渡しをグラフの中で待つ (serve_host)。グラフを切らずに 1 トークンを回す
             GExperts::Host if t == 1 && self.capturing.get() => {
@@ -2002,6 +2028,12 @@ impl Gpu {
 /// OCTO_STAMP を付けると、生成の CUDA Graph の各カーネルのあとに GPU の時刻を記録し、トークンごとにカーネルの種類別の時間 (直前の記録からの差) を出す
 fn stamping() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_STAMP").is_some());
+    *ON
+}
+
+/// OCTO_GG_SCALAR を付けると、GGUF の expert を f32 のスカラー積で計算する (テンソルコア経路と比べるため)
+fn gg_scalar() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_GG_SCALAR").is_some());
     *ON
 }
 

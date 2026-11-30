@@ -3556,6 +3556,8 @@ extern "C" __global__ void done_host(const unsigned long long* best, unsigned lo
 #define GG_IQ3S 15488
 #define GG_IQ1S 17536
 #define GG_IQ4NL 33920
+// IQ4_NL の kvalues を f16 にした表 (32 バイト、gguf.rs の gpu_tables の末尾)
+#define GG_KV4NL_F16 33936
 
 __device__ __forceinline__ unsigned gg_u16(const u8* p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
 __device__ __forceinline__ unsigned gg_u32(const u8* p) { return gg_u16(p) | (gg_u16(p + 2) << 16); }
@@ -3737,4 +3739,174 @@ extern "C" __global__ void moe_down_gg(const u8* w2, const u8* tab, unsigned ty2
     }
     acc = warp_sum(acc);
     if (lane == 0) y[(size_t)t * D + r] = acc;
+}
+
+// (GGUF, 検証用) 同じ expert を選んだトークンで dequant を再利用する。1 ワープが expert e の行 i を受け持ち、
+// order[off[e]..off[e+1]] の割り当てに同じ重みを掛ける。CAP 個ずつ dequant するので、同じ行を最大 CAP 回再利用できる。
+extern "C" __global__ void moe_up_gg_sorted(const u8* w13, const u8* tab, unsigned ty13, int row13,
+                                            const int* order, const int* off, const float* x, float* act) {
+    int e = blockIdx.y, i = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    int beg = off[e], end = off[e + 1];
+    if (beg == end) return;
+    PDL();
+    size_t row = (size_t)e * 2 * FF + i;
+    const u8* wg = w13 + row * row13;
+    const u8* wu = w13 + (row + FF) * row13;
+    int gb = gg_group_bytes(ty13), groups = D / 256;
+    const int CAP = 8;
+    for (int c0 = beg; c0 < end; c0 += CAP) {
+        int cnt = min(CAP, end - c0);
+        float ag[CAP], au[CAP];
+        for (int j = 0; j < CAP; j++) ag[j] = au[j] = 0.f;
+        for (int g = 0; g < groups; g++) {
+            float vg[8], vu[8];
+            gg_lane8(ty13, wg + (size_t)g * gb, tab, lane, vg);
+            gg_lane8(ty13, wu + (size_t)g * gb, tab, lane, vu);
+            for (int j = 0; j < cnt; j++) {
+                int a = order[c0 + j];
+                const float* xt = x + (size_t)(a / TOPK) * D + g * 256 + lane * 8;
+                for (int q = 0; q < 8; q++) {
+                    ag[j] += vg[q] * xt[q];
+                    au[j] += vu[q] * xt[q];
+                }
+            }
+        }
+        for (int j = 0; j < cnt; j++) {
+            int a = order[c0 + j];
+            float g = warp_sum(ag[j]), u = warp_sum(au[j]);
+            if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
+        }
+    }
+}
+
+// (GGUF, 検証用) down も expert 単位にまとめる。yd[a][r] に expert ごとの寄与を書き、moe_sum で重み付き和を取る
+extern "C" __global__ void moe_down_gg_sorted(const u8* w2, const u8* tab, unsigned ty2, int row2,
+                                              const int* order, const int* off, const float* act, float* yd) {
+    int e = blockIdx.y, r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    int beg = off[e], end = off[e + 1];
+    if (beg == end) return;
+    PDL();
+    const u8* w = w2 + ((size_t)e * D + r) * row2;
+    int gb = gg_group_bytes(ty2), groups = FF / 256, tail = FF - groups * 256;
+    const int CAP = 8;
+    for (int c0 = beg; c0 < end; c0 += CAP) {
+        int cnt = min(CAP, end - c0);
+        float acc[CAP];
+        for (int j = 0; j < CAP; j++) acc[j] = 0.f;
+        for (int g = 0; g < groups; g++) {
+            float v[8];
+            gg_lane8(ty2, w + (size_t)g * gb, tab, lane, v);
+            for (int j = 0; j < cnt; j++) {
+                int a = order[c0 + j];
+                const float* xa = act + (size_t)a * FF + g * 256 + lane * 8;
+                for (int q = 0; q < 8; q++) acc[j] += v[q] * xa[q];
+            }
+        }
+        if (tail > 0 && (ty2 == 42 || ty2 == 20)) {
+            float v[8];
+            for (int q = 0; q < 8; q++) v[q] = 0.f;
+            if (lane * 8 < tail) gg_lane8(ty2, w + (size_t)groups * gb, tab, lane, v);
+            for (int j = 0; j < cnt; j++) {
+                int a = order[c0 + j];
+                const float* xa = act + (size_t)a * FF + groups * 256 + lane * 8;
+                for (int q = 0; q < 8; q++)
+                    if (lane * 8 + q < tail) acc[j] += v[q] * xa[q];
+            }
+        }
+        for (int j = 0; j < cnt; j++) {
+            int a = order[c0 + j];
+            float s = warp_sum(acc[j]);
+            if (lane == 0) yd[(size_t)a * D + r] = s;
+        }
+    }
+}
+
+// ---- テンソルコア経路 (SQ-10 の moe_skb と同じ作り) ----
+// down の重みだけを f16 にして mma_f16 (m16n8k16, f32 累算) に渡す。活性も f16 にする
+// (SQ-10 のデコードと同じ)。IQ1_S の up は A 断片構築が L1 律速になりスカラーより遅いので使わない。
+// 1 ワープが 16 行 x 8 割り当てを受け持つ。
+
+// Q2_0 の (行, k) の要素 k, k+1 を f16 2 つにする。値は (q - 1) * d (q は 0..3)
+__device__ __forceinline__ unsigned gg_q20_pair(const u8* p, int k) {
+    const u8* b = p + (k >> 6) * 18;
+    float d = h2f((half_t)gg_u16(b));
+    unsigned word = gg_u16(b + 2 + ((k & 63) >> 2));
+    unsigned s = 2 * (k & 3);
+    const unsigned long long hv = 0x40003c000000bc00ull; // f16 の -1, 0, 1, 2
+    unsigned lo = (unsigned)((hv >> (16 * ((word >> s) & 3))) & 0xffff);
+    unsigned hi = (unsigned)((hv >> (16 * ((word >> (s + 2)) & 3))) & 0xffff);
+    unsigned d2, r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d2) : "f"(d), "f"(d));
+    asm("mul.f16x2 %0, %1, %2;" : "=r"(r) : "r"(lo | (hi << 16)), "r"(d2));
+    return r;
+}
+
+// IQ4_NL の (行, k) の要素 k, k+1 を f16 2 つにする。値は d * kvalues[4bit]
+// ブロックは 32 要素 18 バイト (d + 16 バイトの 4bit)。要素 e はバイト 2 + (e & 15) で、
+// e < 16 が下位、16 <= e が上位の 4bit
+__device__ __forceinline__ unsigned gg_q4nl_pair(const u8* p, const u8* tab, int k) {
+    const u8* b = p + (k >> 5) * 18;
+    float d = h2f((half_t)gg_u16(b));
+    unsigned e = (unsigned)k & 31;
+    unsigned byte0 = b[2 + (e & 15)], byte1 = b[2 + ((e + 1) & 15)];
+    unsigned n0 = (e & 16) ? (byte0 >> 4) : (byte0 & 15);
+    unsigned n1 = ((e + 1) & 16) ? (byte1 >> 4) : (byte1 & 15);
+    unsigned lo = gg_u16(tab + GG_KV4NL_F16 + 2 * n0), hi = gg_u16(tab + GG_KV4NL_F16 + 2 * n1);
+    unsigned d2, r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d2) : "f"(d), "f"(d));
+    asm("mul.f16x2 %0, %1, %2;" : "=r"(r) : "r"(lo | (hi << 16)), "r"(d2));
+    return r;
+}
+
+// down の重み (Q2_0 か IQ4_NL) の行 g と g+8 の k0..k0+15 を A 断片にする
+__device__ __forceinline__ void gg_a_down(unsigned ty, const u8* w, int row_bytes, const u8* tab, int k0, int lane, unsigned a[4]) {
+    int g = lane >> 2, t = lane & 3;
+    const u8* p0 = w + (size_t)g * row_bytes;
+    const u8* p1 = p0 + (size_t)8 * row_bytes;
+    #pragma unroll
+    for (int h = 0; h < 2; h++) {
+        int k = k0 + 2 * t + 8 * h;
+        if (ty == 42) {
+            a[2 * h] = gg_q20_pair(p0, k);
+            a[2 * h + 1] = gg_q20_pair(p1, k);
+        } else {
+            a[2 * h] = gg_q4nl_pair(p0, tab, k);
+            a[2 * h + 1] = gg_q4nl_pair(p1, tab, k);
+        }
+    }
+}
+
+// (GGUF, テンソルコア) down 射影。1 ワープが expert e の 16 行を割り当て 8 個について計算し、
+// yd[割り当て][行] に書く (重みは moe_sum が掛ける)
+extern "C" __global__ void moe_down_gg_mma(const u8* w2, const u8* tab, unsigned ty2, int row2,
+                                           const int* order, const int* off, const float* act, float* yd) {
+    int e = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int g = lane >> 2, t = lane & 3;
+    int r0 = blockIdx.x * 64 + warp * 16;
+    int beg = off[e], end = off[e + 1];
+    if (beg == end || (ty2 != 42 && ty2 != 20)) return;
+    PDL();
+    const u8* w = w2 + ((size_t)e * D + r0) * row2;
+    for (int c0 = beg; c0 < end; c0 += 8) {
+        int cnt = min(8, end - c0);
+        int col = c0 + g;
+        const float* xr = (g < cnt) ? act + (size_t)order[col] * FF : nullptr;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k0 = 0; k0 < FF; k0 += 16) {
+            unsigned b0 = xr ? h2pack(xr[k0 + 2 * t], xr[k0 + 2 * t + 1]) : 0u;
+            unsigned b1 = xr ? h2pack(xr[k0 + 2 * t + 8], xr[k0 + 2 * t + 9]) : 0u;
+            unsigned a[4];
+            gg_a_down(ty2, w, row2, tab, k0, lane, a);
+            mma_f16(acc, a, b0, b1);
+        }
+        #pragma unroll
+        for (int c = 0; c < 2; c++) {
+            int cc = 2 * t + c;
+            if (cc < cnt) {
+                size_t o = (size_t)order[c0 + cc] * D + r0 + g;
+                yd[o] = acc[c];
+                yd[o + 8] = acc[2 + c];
+            }
+        }
+    }
 }

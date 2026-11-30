@@ -294,7 +294,7 @@ pub(crate) fn gpu_supported(ty: u32) -> bool {
 }
 
 /// CUDA の dequant カーネルが読む格子表。gpu.cu の GG_* オフセットと同じ順で並べる。
-/// 合計 33,936 バイトで、すべて 16 バイト境界から始まる。
+/// 合計 33,968 バイトで、すべて 16 バイト境界から始まる。
 pub(crate) fn gpu_tables() -> Vec<u8> {
     let mut v = Vec::with_capacity(34_000);
     v.extend_from_slice(as_bytes(&KSIGNS_IQ2XS));
@@ -306,7 +306,25 @@ pub(crate) fn gpu_tables() -> Vec<u8> {
     v.extend_from_slice(as_bytes(&IQ1S_GRID));
     v.extend_from_slice(as_bytes(&KVALUES_IQ4NL));
     assert_eq!(v.len(), 33_936);
+    // IQ4_NL の kvalues を f16 にした表 (32 バイト、GG_KV4NL_F16)。値は整数なので f16 で厳密
+    for &k in KVALUES_IQ4NL.iter() {
+        v.extend_from_slice(&to_f16_exact(k as f32).to_le_bytes());
+    }
     v
+}
+
+/// f32 を f16 にする。格子表の値 (0.125 刻みの整数倍) 専用なので、厳密に表せない値は panic する
+fn to_f16_exact(f: f32) -> u16 {
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    if f == 0.0 {
+        return sign;
+    }
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let man = bits & 0x7f_ffff;
+    assert!((-14..=15).contains(&exp), "f16 の指数の範囲外: {f}");
+    assert_eq!(man & 0x1fff, 0, "f16 で表せない値: {f}");
+    sign | (((exp + 15) as u16) << 10) | ((man >> 13) as u16)
 }
 
 /// 任意の型の配列をバイト列として読む
@@ -5059,6 +5077,17 @@ mod tests {
         for ty in [19u32, 29, 16, 17, 22, 18, 21, 42, 20] {
             let (blk, bytes) = layout(ty).unwrap();
             assert_eq!(cuda_group_bytes(ty), bytes * (QK_K / blk), "ty {ty}: CUDA と layout のブロックサイズが違う");
+        }
+    }
+
+    /// down のテンソルコア経路が読む IQ4_NL の f16 表 (GG_KV4NL_F16 = 33936) の照合
+    #[test]
+    fn iq4nl_f16_table_matches_kvalues() {
+        let tab = gpu_tables();
+        assert_eq!(tab.len(), 33_968);
+        for (i, &k) in KVALUES_IQ4NL.iter().enumerate() {
+            let b = [tab[33_936 + 2 * i], tab[33_937 + 2 * i]];
+            assert_eq!(u16::from_le_bytes(b), to_f16_exact(k as f32), "IQ4_NL[{i}]");
         }
     }
 
