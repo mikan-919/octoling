@@ -763,15 +763,19 @@ extern "C" __global__ void mix_p(const float* blocks, int nb, const float* cur, 
     mix_t<256>(blocks, nb, cur, queries, out, T, nw, nws, rms);
 }
 
-// control の前半: トークンごとに [rmsnorm(cur), rmsnorm(msg)] を out [T][2D] に並べる。ブロックは (2, T)
+// control の前半: トークンごとに [cur, msg] を繋いだ 2D をまとめて RMS 正規化し out [T][2D] に並べる。ブロックは (1, T)
 extern "C" __global__ void norm2(const float* cur, const float* msg, float* out) {
     PDL();
     int t = blockIdx.y;
-    const float* x = (blockIdx.x ? msg : cur) + (size_t)t * D;
+    const float* c = cur + (size_t)t * D;
+    const float* m = msg + (size_t)t * D;
     float ss = 0.f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
-    float k = rsqrtf(block_sum(ss) / D + 1e-6f);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t)t * 2 * D + blockIdx.x * D + i] = x[i] * k;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += c[i] * c[i] + m[i] * m[i];
+    float k = rsqrtf(block_sum(ss) / (2 * D) + 1e-6f);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        out[(size_t)t * 2 * D + i] = c[i] * k;
+        out[(size_t)t * 2 * D + D + i] = m[i] * k;
+    }
 }
 
 // control の後半: gf は [T][gain D, forget D]。cur を上書きしてよい。ブロックは (D/256, T)
@@ -885,7 +889,7 @@ __device__ __forceinline__ float rel_bias(const float* rh, const float* rel_proj
     if (d >= EXTENT) return 0.f;
     float s = 0.f;
     #pragma unroll
-    for (int i = 0; i < NREL; i++) s += rh[i] * rel_proj[i * EXTENT + d];
+    for (int i = 0; i < NREL; i++) s += rh[i] * rel_proj[d * NREL + i];
     return s;
 }
 
@@ -929,7 +933,7 @@ extern "C" __global__ void attn_part(const float* qx, const kv_t* kc, const kv_t
         for (int j = s0 + warp; j < s1; j += 4) {
             float4 k = kv4(kc, kv_row(j, ring) + kvh * HD + lane * 4, ring);
             int d = pos - j;
-            float rp = lane < NREL && d < EXTENT ? rel_proj[lane * EXTENT + d] : 0.f;
+            float rp = lane < NREL && d < EXTENT ? rel_proj[d * NREL + lane] : 0.f;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 float p = warp_sum((q[h].x * k.x + q[h].y * k.y + q[h].z * k.z + q[h].w * k.w) * rsqrtf((float)HD) + rl[h] * rp);
@@ -1049,7 +1053,7 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
             float b = 0.f;
             if (d >= 0 && d < EXTENT)
                 #pragma unroll
-                for (int i = 0; i < NREL; i++) b += rs[row][i] * __ldg(rel_proj + i * EXTENT + d);
+                for (int i = 0; i < NREL; i++) b += rs[row][i] * __ldg(rel_proj + d * NREL + i);
             bias[gi][row][k] = b;
         }
         __syncthreads();
@@ -1309,7 +1313,7 @@ extern "C" __global__ void rel_table(const float* qx, const float* rel_proj, flo
     for (int d = threadIdx.x; d < EXTENT; d += blockDim.x) {
         float s = 0.f;
         #pragma unroll
-        for (int i = 0; i < NREL; i++) s += r[i] * rel_proj[i * EXTENT + d];
+        for (int i = 0; i < NREL; i++) s += r[i] * rel_proj[d * NREL + i];
         relb[((size_t)t * 24 + h) * EXTENT + d] = s;
     }
 }
@@ -3198,36 +3202,34 @@ extern "C" __global__ void attn_from_host(const float* qx, const float* ho, floa
 // (2 <= T <= 8 用) ctrl_down と ctrl_up の、T トークンをまとめて計算する版。control j の入力は cur + j * cs (cs = 0 なら共通)、
 // メッセージは msg + j * T * D、出力は out + j * T * D で、どれも [T][D]。g は [j][T][64]。重みは1回読んで T 本と積和する
 
-// g[j][t][r] = down_j[r] . [rmsnorm(cur_j[t]), rmsnorm(msg_j[t])] (r < 64)。グリッドは (16, n)、256 スレッド。ブロックは 4 行を受け持ち、
+// g[j][t][r] = down_j[r] . rmsnorm([cur_j[t], msg_j[t]]) (r < 64)。グリッドは (16, n)、256 スレッド。ブロックは 4 行を受け持ち、
 // ワープ 2r が行 r の入力側、2r+1 がメッセージ側を計算する
 extern "C" __global__ void ctrl_down_t(const float* cur, int cs, const float* msg, const bf16* w0, const bf16* w1, const bf16* w2, float* g, int T) {
     PDL();
-    __shared__ float kc[8], km[8], part[8][16], hs[4][8];
+    __shared__ float kc[8], part[8][8], hs[4][8];
     int jc = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     cur += (size_t)jc * cs;
     msg += (size_t)jc * T * D;
     const bf16* w = jc == 0 ? w0 : jc == 1 ? w1 : w2;
-    // 正規化の係数: 全トークンの入力とメッセージの二乗和を1回の走査で求める
-    float ss[16] = {};
+    // 正規化の係数: cur と msg を繋いだ 2D の二乗和を1回の走査で求める
+    float ss[8] = {};
     for (int i = threadIdx.x; i < D; i += blockDim.x)
         #pragma unroll
         for (int t = 0; t < 8; t++)
             if (t < T) {
                 float a = cur[(size_t)t * D + i], b = msg[(size_t)t * D + i];
-                ss[2 * t] += a * a, ss[2 * t + 1] += b * b;
+                ss[t] += a * a + b * b;
             }
     #pragma unroll
-    for (int q = 0; q < 16; q++) {
+    for (int q = 0; q < 8; q++) {
         float v = warp_sum(ss[q]);
         if (lane == 0) part[warp][q] = v;
     }
     __syncthreads();
-    if (threadIdx.x < 2 * T) {
+    if (threadIdx.x < T) {
         float v = 0.f;
         for (int w = 0; w < 8; w++) v += part[w][threadIdx.x];
-        float k = rsqrtf(v / D + 1e-6f);
-        if (threadIdx.x & 1) km[threadIdx.x / 2] = k;
-        else kc[threadIdx.x / 2] = k;
+        kc[threadIdx.x] = rsqrtf(v / (2 * D) + 1e-6f);
     }
     __syncthreads();
     int row = blockIdx.x * 4 + (warp >> 1), h = warp & 1;
@@ -3242,7 +3244,7 @@ extern "C" __global__ void ctrl_down_t(const float* cur, int cs, const float* ms
             if (t >= T) break;
             const float4* xx = (const float4*)(xs + (size_t)t * D + i * 8);
             float4 a = xx[0], b = xx[1];
-            float k = h ? km[t] : kc[t];
+            float k = kc[t];
             acc[t] += k * (wf[0] * a.x + wf[1] * a.y + wf[2] * a.z + wf[3] * a.w + wf[4] * b.x + wf[5] * b.y + wf[6] * b.z + wf[7] * b.w);
         }
     }
@@ -3296,18 +3298,29 @@ extern "C" __global__ void ctrl_up_t(const float* cur, int cs, float* out, const
 // norm2、down の行列×ベクトル、gf の行列×ベクトル、control の4カーネルを2つにまとめ、さらに n (<= 3) 本の control を1回の起動で計算する。
 // control j の入力は cur + j * cs (cs = 0 なら共通)、メッセージは msg + j * D、出力は out + j * D。足す順はまとめる前と同じ
 
-// g[j][r] = down_j[r] . [rmsnorm(cur_j), rmsnorm(msg_j)] (r < 64)。グリッドは (8, n)。正規化の係数は cur_rms, msg_rms から読む。256 スレッド
+// g[j][r] = down_j[r] . rmsnorm([cur_j, msg_j]) (r < 64)。グリッドは (8, n)、256 スレッド。cur と msg をまとめて正規化する
 extern "C" __global__ void ctrl_down(const float* cur, int cs, const float* msg, const bf16* w0, const bf16* w1, const bf16* w2, float* g,
                                      const float* cur_rms, const float* msg_rms) {
     PDL();
-    int jc = blockIdx.y;
+    __shared__ float part[8], k;
+    int jc = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     cur += jc * cs;
     msg += jc * D;
     g += jc * 64;
     const bf16* w = jc == 0 ? w0 : jc == 1 ? w1 : w2;
-    // 正規化の係数は、入力とメッセージを作った mix が書いたもの
-    float k[2] = {cur_rms[cs ? jc : 0], msg_rms[jc]};
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    // cur と msg を繋いだ 2D の二乗和。mix が書いた個別の rms は使わない
+    float ss = 0.f;
+    for (int i = lane; i < D; i += 32) ss += cur[i] * cur[i] + msg[i] * msg[i];
+    ss = warp_sum(ss);
+    if (lane == 0) part[warp] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float v = 0.f;
+        for (int w = 0; w < 8; w++) v += part[w];
+        k = rsqrtf(v / (2 * D) + 1e-6f);
+    }
+    __syncthreads();
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (row >= 64) return;
     const uint4* wr = (const uint4*)(w + (size_t)row * 2 * D);
     float s = 0.f;
@@ -3316,9 +3329,8 @@ extern "C" __global__ void ctrl_down(const float* cur, int cs, const float* msg,
         uint4 v = __ldg(wr + i);
         int h = i >= D / 8;
         const float* xs = (h ? msg : cur) + (i * 8 - h * D);
-        float kh = k[h];
         float4 a0 = ((const float4*)xs)[0], b0 = ((const float4*)xs)[1];
-        float4 a = make_float4(a0.x * kh, a0.y * kh, a0.z * kh, a0.w * kh), b = make_float4(b0.x * kh, b0.y * kh, b0.z * kh, b0.w * kh);
+        float4 a = make_float4(a0.x * k, a0.y * k, a0.z * k, a0.w * k), b = make_float4(b0.x * k, b0.y * k, b0.z * k, b0.w * k);
         s += bf(v.x & 0xffffu) * a.x + bf(v.x >> 16) * a.y + bf(v.y & 0xffffu) * a.z + bf(v.y >> 16) * a.w;
         s += bf(v.z & 0xffffu) * b.x + bf(v.z >> 16) * b.y + bf(v.w & 0xffffu) * b.z + bf(v.w >> 16) * b.w;
     }
@@ -3703,9 +3715,10 @@ extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13
     PDL();
     int a = gw / FF, i = gw % FF, ex = ids[a];
     const float* xt = x + (size_t)(a / TOPK) * D;
-    size_t row = (size_t)ex * 2 * FF + 2 * i;
+    // GGUF の ffn_gate_up_exps.weight は [D, 2*FF, N_EXP]: 前半 FF 行が gate、後半 FF 行が up
+    size_t row = (size_t)ex * 2 * FF + i;
     float g = warp_sum(gg_row(ty13, w13 + row * row13, tab, row13, xt, D, lane));
-    float u = warp_sum(gg_row(ty13, w13 + (row + 1) * row13, tab, row13, xt, D, lane));
+    float u = warp_sum(gg_row(ty13, w13 + (row + FF) * row13, tab, row13, xt, D, lane));
     if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
 }
 

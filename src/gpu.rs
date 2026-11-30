@@ -867,7 +867,7 @@ impl Gpu {
         }
         for (j, c) in cs.iter().enumerate() {
             let (o, m) = (out + slab(j), msg + slab(j));
-            k!(self, "norm2", (2, t), 256, 0; o, m, b.cat);
+            k!(self, "norm2", (1, t), 256, 0; o, m, b.cat);
             self.gemm(c.down, b.cat, b.g, 64, 2 * D, t);
             self.gemm(c.gf, b.g, b.gf, 2 * D, 64, t);
             k!(self, "control", (D.div_ceil(256), t), 256, 0; o, m, b.gf);
@@ -1864,10 +1864,15 @@ impl Gpu {
         // OCTO_TRACE=1 なら capturing=false になり、ここから全48層分が CPU の OCTO_DUMP と同じ形式で出る
         if t == 1 && !self.capturing.get() && std::env::var_os("OCTO_GPU_DUMP").is_some() {
             let h = self.dtoh(b.h, D);
-            // ここでは GPU が実際に選んだ expert と重みを出す (CPU route で代用すると router の差が消える)
-            let ids: Vec<i32> = self.dtoh(b.ids, TOP_K);
-            let sel: Vec<usize> = ids.into_iter().map(|x| x as usize).collect();
-            let wts: Vec<f32> = self.dtoh(b.wts, TOP_K);
+            // GPU dequant 経路では GPU が選んだ id/重みを出す。OCTO_GG_CPU=1 のときは
+            // router カーネルが走らないので、実際に MoE が使う CPU route を出す
+            let (sel, wts) = if matches!(l.experts, GExperts::Host) {
+                let (s, w) = self.cpu.route(&self.cpu.layers[il], &h);
+                (s.to_vec(), w.to_vec())
+            } else {
+                let ids: Vec<i32> = self.dtoh(b.ids, TOP_K);
+                (ids.into_iter().map(|x| x as usize).collect(), self.dtoh(b.wts, TOP_K))
+            };
             Self::gpu_dump(il, &h, &sel, &wts);
         }
         match l.experts {

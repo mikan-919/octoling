@@ -23,9 +23,9 @@ pub(crate) unsafe fn attend(q: &[f32], r: &[f32], sinks: &[f32], kc: *const u16,
     let dn = EXTENT.min(n);
     let mut bias = vec![0f32; N_HEAD * dn];
     for (h, b) in bias.chunks_mut(dn).enumerate() {
-        for i in 0..N_REL {
-            let w = r[h * N_REL + i];
-            b.iter_mut().zip(&rel_proj[i * EXTENT..][..dn]).for_each(|(b, p)| *b += w * p);
+        // GGUF の rel_bias は [ne0=N_REL, ne1=EXTENT] なので距離 d が外側
+        for (d, b) in b.iter_mut().enumerate() {
+            *b = (0..N_REL).map(|i| r[h * N_REL + i] * rel_proj[d * N_REL + i]).sum();
         }
     }
     let range = (n / 64).max(128);
@@ -186,7 +186,7 @@ mod tests {
                 .map(|j| {
                     let dot: f64 = (0..HD).map(|e| q[h * HD + e] as f64 * kf[j * ROW + kv * HD + e] as f64).sum();
                     let d = n - 1 - j;
-                    let b: f64 = if d < EXTENT { (0..N_REL).map(|i| r[h * N_REL + i] as f64 * rel[i * EXTENT + d] as f64).sum() } else { 0.0 };
+                    let b: f64 = if d < EXTENT { (0..N_REL).map(|i| r[h * N_REL + i] as f64 * rel[d * N_REL + i] as f64).sum() } else { 0.0 };
                     dot / (HD as f64).sqrt() + b
                 })
                 .collect();

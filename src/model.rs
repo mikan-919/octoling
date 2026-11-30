@@ -66,7 +66,7 @@ pub(crate) struct Layer {
     pub(crate) sink: W,
     pub(crate) q_clip: W,
     pub(crate) rel_clip: W,
-    pub(crate) rel_proj: W,           // [N_REL, EXTENT]
+    pub(crate) rel_proj: W,           // [EXTENT, N_REL] (距離が外側。全形式でこの並びに統一する)
     pub(crate) k_conv: Vec<[f32; 4]>, // [ch][k]、k=3 が現在のトークン
     pub(crate) v_conv: Vec<[f32; 4]>,
     pub(crate) k_dyn: Option<W>,
@@ -351,6 +351,9 @@ impl Model {
                 } else {
                     (conv(&n("attn.k_sconv.weight"), N_KV * HD), conv(&n("attn.v_sconv.weight"), N_KV * HD), None, None)
                 };
+                // GGUF は元から距離が外側。safetensors / strata は [N_REL][EXTENT] なので並べ直す
+                let rp = bf(&n("attn.rel_logits_proj.proj"), &[N_REL, EXTENT]);
+                let rp = if loop_msg.is_some() { rp } else { rel_distance_major(rp) };
                 Layer {
                     global,
                     attn_query: (i > 0).then(|| {
@@ -370,7 +373,7 @@ impl Model {
                         .map(|s| q8(&n(s))),
                     q_clip: bf(&n("attn.q_l2_clip.scale"), &[N_HEAD, HD]),
                     rel_clip: bf(&n("attn.rel_l2_clip.scale"), &[N_HEAD, N_REL]),
-                    rel_proj: bf(&n("attn.rel_logits_proj.proj"), &[N_REL, EXTENT]),
+                    rel_proj: rp,
                     k_conv,
                     v_conv,
                     k_dyn,
@@ -519,7 +522,8 @@ impl Model {
             let rh = &r[h * N_REL..][..N_REL];
             let kvh = h / (N_HEAD / N_KV);
             // 距離 d の相対位置バイアス。d >= EXTENT は 0
-            let rel: Vec<f32> = (0..EXTENT).map(|d| (0..N_REL).map(|i| rh[i] * rel_proj[i * EXTENT + d]).sum()).collect();
+            // GGUF の attn_rel_bias.weight は [N_REL, EXTENT] (ne0=N_REL) なので d が外側
+            let rel: Vec<f32> = (0..EXTENT).map(|d| (0..N_REL).map(|i| rh[i] * rel_proj[d * N_REL + i]).sum()).collect();
             let s: Vec<f32> = (first..n)
                 .map(|j| {
                     let kj = &slot.k[(j * N_KV + kvh) * HD..][..HD];
@@ -635,7 +639,12 @@ impl Model {
             }
         });
         let mut act = vec![0.0; n * FF];
-        crate::pool::chunks_mut(&mut act, 256, |c, o| o.copy_from_slice(&situ_pairs(&gu[c * 512..][..2 * o.len()])));
+        if e.gg.is_some() {
+            // GGUF の gate_up は前半 FF 行が gate、後半 FF 行が up
+            crate::pool::chunks_mut(&mut act, FF, |k, o| o.copy_from_slice(&situ_split(&gu[k * 2 * FF..][..2 * FF])));
+        } else {
+            crate::pool::chunks_mut(&mut act, 256, |c, o| o.copy_from_slice(&situ_pairs(&gu[c * 512..][..2 * o.len()])));
+        }
         let ar: Vec<Option<Vec<f32>>> = (0..n).map(|k| tq(sel[k], 1).map(|_| e.tq.unwrap().0.rotate(&act[k * FF..][..FF]))).collect();
         let mut y = vec![0.0; D];
         crate::pool::chunks_mut(&mut y, 64, |c, o| {
@@ -688,7 +697,11 @@ impl Model {
             );
         });
         let mut act = vec![0.0; n_assign * FF];
-        crate::pool::chunks_mut(&mut act, FF, |a, o| o.copy_from_slice(&situ_pairs(&gu[a * 2 * FF..][..2 * FF])));
+        if e.gg.is_some() {
+            crate::pool::chunks_mut(&mut act, FF, |a, o| o.copy_from_slice(&situ_split(&gu[a * 2 * FF..][..2 * FF])));
+        } else {
+            crate::pool::chunks_mut(&mut act, FF, |a, o| o.copy_from_slice(&situ_pairs(&gu[a * 2 * FF..][..2 * FF])));
+        }
 
         let mut yd = vec![0.0; n_assign * D];
         let out = Shared(yd.as_mut_ptr());
@@ -802,13 +815,36 @@ impl Shared {
     }
 }
 
-/// gate と up が交互に並ぶ列に SITU をかける
+/// gate と up が交互に並ぶ列に SITU をかける (strata / mxfp8 / nvfp4)
 fn situ_pairs(gu: &[f32]) -> Vec<f32> {
-    gu.chunks(2).map(|c| SITU_BETA * (c[0] / SITU_BETA).tanh() * sigmoid(c[0]) * SITU_LINEAR * (c[1] / SITU_LINEAR).tanh()).collect()
+    gu.chunks(2).map(|c| situ(c[0], c[1])).collect()
+}
+
+/// gate が前半、up が後半に並ぶ列に SITU をかける (GGUF)
+fn situ_split(gu: &[f32]) -> Vec<f32> {
+    let (g, u) = gu.split_at(gu.len() / 2);
+    g.iter().zip(u).map(|(&g, &u)| situ(g, u)).collect()
+}
+
+/// situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+fn situ(g: f32, u: f32) -> f32 {
+    SITU_BETA * (g / SITU_BETA).tanh() * sigmoid(g) * SITU_LINEAR * (u / SITU_LINEAR).tanh()
 }
 
 fn bf16(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
+}
+
+/// [N_REL][EXTENT] の BF16 行列を [EXTENT][N_REL] に並べ直す
+fn rel_distance_major(w: W) -> W {
+    assert_eq!(w.len(), N_REL * EXTENT);
+    let mut out = vec![0u16; w.len()];
+    for (d, row) in out.as_chunks_mut::<N_REL>().0.iter_mut().enumerate() {
+        for (i, o) in row.iter_mut().enumerate() {
+            *o = w[i * EXTENT + d];
+        }
+    }
+    Box::leak(out.into_boxed_slice())
 }
 
 pub(crate) fn bf_vec(w: W) -> Vec<f32> {
@@ -987,11 +1023,10 @@ fn convolve(cur: &[f32], w: &[[f32; 4]], dynamic: Option<&[f32]>, hist: &mut [[f
 
 /// ループの2周目以降で、前の周からのメッセージを入力に混ぜる。
 fn control(cur: &[f32], msg: &[f32], c: &Ctrl) -> Vec<f32> {
+    // llama.cpp は cur と message を繋いだ [2D] をまとめて RMS 正規化する
     let mut a = cur.to_vec();
-    let mut b = msg.to_vec();
+    a.extend_from_slice(msg);
     rmsnorm(&mut a, None);
-    rmsnorm(&mut b, None);
-    a.extend_from_slice(&b);
     let g = mv(c.down, &a);
     let gain = mv(c.gain, &g);
     let forget = mv(c.forget, &g);
