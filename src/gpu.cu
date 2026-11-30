@@ -3901,29 +3901,37 @@ __device__ __forceinline__ float gg_dot8(const float* v, const float* x) {
     return v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y + v[6] * x1.z + v[7] * x1.w;
 }
 
-// (GGUF, 検証と prefill) 同じ expert を選んだトークンで dequant を再利用する。1 ワープが expert e の UP_ROWS 行を受け持ち、
-// order[off[e]..off[e+1]] の割り当てに CAP 個ずつ同じ重みを掛ける。格子表と int8 の扱いは moe_up_gg と同じ
-template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st, const u8* w13, const u8* tab, int row13, const int* order, const int* off,
-                                                              const float* x, const signed char* xq, const float* xs, float* act) {
-    constexpr int LO = gg_lo(TY), HI = gg_hi(TY), GB = gg_group_bytes(TY), CAP = 8;
+// (GGUF, 検証と prefill) 同じ expert を選んだトークンで dequant を再利用する。ブロックが expert e の 8 * UP_ROWS 行を受け持ち、
+// order[off[e]..off[e+1]] の割り当てを UPS_CAP 個ずつ処理する。各組の int8 の活性を shared memory に写してから、
+// 各ワープが UP_ROWS 行を dequant して組の全員に掛ける (行ごとに活性を L2 から読み直さない)。格子表と int8 の扱いは moe_up_gg と同じ
+#define UPS_CAP 8
+template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st, signed char* xsm, float* ssm, const u8* w13, const u8* tab, int row13,
+                                                              const int* order, const int* off, const float* x, const signed char* xq, const float* xs, float* act) {
+    constexpr int LO = gg_lo(TY), HI = gg_hi(TY), GB = gg_group_bytes(TY), CAP = UPS_CAP;
     PDL();
     int e = blockIdx.y, beg = off[e], end = off[e + 1];
     if (beg == end) return; // ブロック全体で同じなので __syncthreads の前に抜けてよい
     const u8* tb = tab;
     if (HI > LO) {
         for (int k = threadIdx.x; k < (HI - LO) / 16; k += blockDim.x) ((uint4*)st)[k] = ((const uint4*)(tab + LO))[k];
-        __syncthreads();
         tb = st - LO;
     }
     int lane = threadIdx.x & 31, i0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * UP_ROWS;
-    for (int i = i0; i < i0 + UP_ROWS; i++) {
-        const u8* wg = w13 + ((size_t)e * 2 * FF + i) * row13;
-        const u8* wu = wg + (size_t)FF * row13;
-        for (int c0 = beg; c0 < end; c0 += CAP) {
-            int cnt = min(CAP, end - c0), tk[CAP];
+    for (int c0 = beg; c0 < end; c0 += CAP) {
+        int cnt = min(CAP, end - c0);
+        __syncthreads(); // 前の組の活性を読み終えてから書き換える
+        if constexpr (gg_i8(TY)) {
+            for (int k = threadIdx.x; k < cnt * (D / 16); k += blockDim.x)
+                ((uint4*)xsm)[k] = ((const uint4*)(xq + (size_t)(order[c0 + k / (D / 16)] / TOPK) * D))[k % (D / 16)];
+            for (int k = threadIdx.x; k < cnt * (D / 64); k += blockDim.x) ssm[k] = xs[(size_t)(order[c0 + k / (D / 64)] / TOPK) * (D / 64) + k % (D / 64)];
+        }
+        __syncthreads();
+        for (int i = i0; i < i0 + UP_ROWS; i++) {
+            const u8* wg = w13 + ((size_t)e * 2 * FF + i) * row13;
+            const u8* wu = wg + (size_t)FF * row13;
             float ag[CAP], au[CAP];
             #pragma unroll
-            for (int j = 0; j < CAP; j++) tk[j] = j < cnt ? order[c0 + j] / TOPK : 0, ag[j] = au[j] = 0.f;
+            for (int j = 0; j < CAP; j++) ag[j] = au[j] = 0.f;
             #pragma unroll
             for (int g = 0; g < D / 256; g++) {
                 if constexpr (gg_i8(TY)) {
@@ -3934,8 +3942,8 @@ template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st
                     #pragma unroll
                     for (int j = 0; j < CAP; j++) {
                         if (j >= cnt) break;
-                        uint2 xv = *(const uint2*)(xq + (size_t)tk[j] * D + g * 256 + lane * 8);
-                        float sx = xs[(size_t)tk[j] * (D / 64) + g * 4 + (lane >> 3)];
+                        uint2 xv = *(const uint2*)(xsm + j * D + g * 256 + lane * 8);
+                        float sx = ssm[j * (D / 64) + g * 4 + (lane >> 3)];
                         float sg = (float)dp4a(qg[1], xv.y, dp4a(qg[0], xv.x, 0)), su = (float)dp4a(qu[1], xv.y, dp4a(qu[0], xv.x, 0));
                         if (TY == 19 || TY == 29) {
                             float sum = (float)dp4a(0x01010101u, xv.y, dp4a(0x01010101u, xv.x, 0));
@@ -3950,7 +3958,7 @@ template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st
                     #pragma unroll
                     for (int j = 0; j < CAP; j++) {
                         if (j >= cnt) break;
-                        const float* xt = x + (size_t)tk[j] * D + g * 256 + lane * 8;
+                        const float* xt = x + (size_t)(order[c0 + j] / TOPK) * D + g * 256 + lane * 8;
                         ag[j] += gg_dot8(vg, xt), au[j] += gg_dot8(vu, xt);
                     }
                 }
@@ -3969,7 +3977,9 @@ template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st
 extern "C" __global__ void moe_up_gg_sorted(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* order, const int* off,
                                             const float* x, const signed char* xq, const float* xs, float* act) {
     __shared__ __align__(16) u8 st[GG_SMEM];
-#define UPS(TY) moe_up_gg_sorted_t<TY>(st, w13, tab, row13, order, off, x, xq, xs, act)
+    __shared__ __align__(16) signed char xsm[UPS_CAP * D];
+    __shared__ float ssm[UPS_CAP * (D / 64)];
+#define UPS(TY) moe_up_gg_sorted_t<TY>(st, xsm, ssm, w13, tab, row13, order, off, x, xq, xs, act)
     GG_DISPATCH(ty13, UPS)
 #undef UPS
 }
