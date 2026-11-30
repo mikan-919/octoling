@@ -652,7 +652,7 @@ impl Gpu {
         eprintln!(
             "GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {})。残り {:.2} GB",
             up.total as f64 / 1e9,
-            ["f16", "FP8"][kvq as usize],
+            ["bf16", "FP8"][kvq as usize],
             free as f64 / 1e9
         );
         let ev = || ctx.new_event(None).unwrap();
