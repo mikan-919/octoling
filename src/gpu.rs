@@ -286,7 +286,8 @@ pub struct Gpu {
     layers: Vec<GLayer>,
     slots: Vec<GSlot>,
     unembed: P,
-    unembed_s6: P, // (SQ 形式) 出力層の S6_K を並べ直したもの。0 なら unembed (BF16) を使う
+    unembed_s6: P,    // (SQ 形式) 出力層の S6_K を並べ直したもの。0 なら unembed (BF16) を使う
+    unembed_iq4xs: P, // (GGUF) 出力層の IQ4_XS。0 でなければ unembed (BF16) の代わりに使う
     norm: P,
     output_query: P,
     msg_queries: P, // ループの 12 層の msg_query を並べたもの [12][4][D]
@@ -388,7 +389,7 @@ struct XCache {
 const GPU_PER_GROUP: f64 = 4.6e-3;
 const CPU_PER_ASSIGN: f64 = 32e-6;
 
-const KERNELS: [&str; 92] = [
+const KERNELS: [&str; 94] = [
     "moe_tqb",
     "rot_tq",
     "mv_bf16",
@@ -475,6 +476,8 @@ const KERNELS: [&str; 92] = [
     "gemm_q8i2",
     "mv_s6",
     "s6_to_bf16",
+    "mv_iq4xs",
+    "iq4xs_to_bf16",
     "gemm_sk_i8",
     "moe_up_gg",
     "moe_down_gg",
@@ -604,7 +607,8 @@ impl Gpu {
         let small = Bufs::new(SPEC_T, false, false, |n| up.zeros(n));
         // SQ 形式は出力層を S6_K のまま計算するので、BF16 の出力層は VRAM に置かない (0.93 GB)
         let unembed_s6 = cpu.unembed_s6.map_or(0, |b| up.bytes(b));
-        let unembed = if unembed_s6 == 0 { up.bytes(as_bytes(cpu.unembed)) } else { 0 };
+        let unembed_iq4xs = cpu.unembed_iq4xs.map_or(0, |b| up.bytes(b));
+        let unembed = if unembed_s6 == 0 && unembed_iq4xs == 0 { up.bytes(as_bytes(cpu.unembed)) } else { 0 };
         let norm = f32s(&model::bf_vec(cpu.norm), &mut up);
         let output_query = f32s(cpu.output_query, &mut up);
         let mq: Vec<f32> = cpu.layers[CORE.0..CORE.1].iter().flat_map(|l| l.msg_query.as_ref().unwrap().iter().copied()).collect();
@@ -713,6 +717,7 @@ impl Gpu {
             slots,
             unembed,
             unembed_s6,
+            unembed_iq4xs,
             norm,
             output_query,
             msg_queries,
@@ -802,8 +807,14 @@ impl Gpu {
         }
     }
 
-    /// 出力層: y[t] = unembed x[t] (語彙 201024 行)。SQ 形式は S6_K のまま、SPEC_T トークンずつ計算する
+    /// 出力層: y[t] = unembed x[t] (語彙 201024 行)。SQ 形式は S6_K のまま SPEC_T トークンずつ、GGUF の IQ4_XS はそのまま 1 トークンずつ計算する
     pub(crate) fn logits(&self, x: P, y: P, t: usize) {
+        if self.unembed_iq4xs != 0 {
+            for t0 in 0..t {
+                k!(self, "mv_iq4xs", (201024 * 32usize).div_ceil(256), 256, 0; self.unembed_iq4xs, self.gg_tab, x + f4(t0 * D), y + f4(t0 * 201024), 201024i32);
+            }
+            return;
+        }
         if self.unembed_s6 == 0 {
             return self.gemm(self.unembed, x, y, 201024, D, t);
         }
@@ -815,6 +826,10 @@ impl Gpu {
 
     /// 出力層の行 v0..v0+n の BF16 の場所。SQ 形式は S6_K を tmp ([n][D] の BF16) に広げて、その場所を返す
     pub(crate) fn unembed_bf16(&self, v0: usize, n: usize, tmp: P) -> P {
+        if self.unembed_iq4xs != 0 {
+            k!(self, "iq4xs_to_bf16", n, 256, 0; self.unembed_iq4xs, self.gg_tab, v0 as i32, tmp);
+            return tmp;
+        }
         if self.unembed_s6 == 0 {
             return self.unembed + (v0 * D * 2) as u64;
         }

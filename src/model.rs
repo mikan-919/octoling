@@ -90,6 +90,8 @@ pub struct Model {
     pub(crate) unembed: W,
     /// (SQ 形式) 出力層の S6_K を並べ直したもの (Pack::s6)。GPU の T <= 8 の logits はこれで計算する
     pub(crate) unembed_s6: Option<&'static [u8]>,
+    /// (GGUF) 出力層が IQ4_XS なら、そのバイト列。GPU は BF16 に広げずにこれを読む
+    pub(crate) unembed_iq4xs: Option<&'static [u8]>,
     pub(crate) output_query: &'static [f32],
     pub(crate) layers: Vec<Layer>,
 }
@@ -278,13 +280,16 @@ impl Model {
             .find(|p| p.extension().is_some_and(|x| x == "gguf") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("dspark-")))
         {
             let g: &'static crate::gguf::Gguf = Box::leak(Box::new(crate::gguf::Gguf::open(&path).unwrap_or_else(|e| panic!("{e}"))));
-            return Self::build(
+            let mut m = Self::build(
                 &|name, dtype, shape| gguf_tensor(g, name, dtype, shape),
                 &|i| g.experts(i),
                 &|name| gguf_q8(g, name),
                 None,
                 Some(&|j| cast(g.tensor(&format!("blk.{}.loop_msg_query.weight", CORE.0 + j), "F32", &[4, D]))),
             );
+            let (out, ty) = g.raw("output.weight", &[201024, D]);
+            m.unembed_iq4xs = (ty == 23).then_some(out);
+            return m;
         }
         let pack = std::fs::read_dir(dir)
             .expect("重みのディレクトリを読めない")
@@ -419,6 +424,7 @@ impl Model {
             norm: bf("model.llm.norm.weight", &[D]),
             unembed: bf("model.llm.unembed.weight", &[201024, D]),
             unembed_s6,
+            unembed_iq4xs: None,
             output_query: f32s("model.llm.attn_res.output_query", &[D]),
             layers,
         }
