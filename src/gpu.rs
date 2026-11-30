@@ -1957,8 +1957,8 @@ impl Gpu {
                 // GGUF の量子化重みは VRAM に常駐しているので、CPU を挟まず dequant しながら計算する
                 let tab = self.gg_tab;
                 let n = (t * TOP_K) as i32;
-                if t > 1 && t <= SPEC_T && !gg_scalar() && (ty2 == 42 || ty2 == 20) {
-                    // 検証では複数トークンが同じ expert を選ぶことがある。expert 順にまとめて
+                if t > 1 && !gg_scalar() && (ty2 == 42 || ty2 == 20) {
+                    // 検証と prefill では複数トークンが同じ expert を選ぶ。expert 順にまとめて
                     // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す。
                     // down だけテンソルコア (f16 の A 断片 + mma_f16) にする。up は IQ1_S の
                     // A 断片構築が L1 律速になりスカラーの方が速いので、そのまま
@@ -1968,8 +1968,8 @@ impl Gpu {
                     k!(self, "moe_down_gg_mma", (D / 64, N_EXP), 128, 0;
                         w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
-                } else if t > 1 && t <= SPEC_T {
-                    // 検証では複数トークンが同じ expert を選ぶことがある。expert 順にまとめて
+                } else if t > 1 {
+                    // 検証と prefill では複数トークンが同じ expert を選ぶ。expert 順にまとめて
                     // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す
                     k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
                     k!(self, "moe_up_gg_sorted", (FF / 4, N_EXP), 128, 0;
