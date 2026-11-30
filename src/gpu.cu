@@ -3738,3 +3738,83 @@ extern "C" __global__ void moe_down_gg(const u8* w2, const u8* tab, unsigned ty2
     acc = warp_sum(acc);
     if (lane == 0) y[(size_t)t * D + r] = acc;
 }
+
+// (GGUF, 検証用) 同じ expert を選んだトークンで dequant を再利用する。1 ワープが expert e の行 i を受け持ち、
+// order[off[e]..off[e+1]] の割り当てに同じ重みを掛ける。CAP 個ずつ dequant するので、同じ行を最大 CAP 回再利用できる。
+extern "C" __global__ void moe_up_gg_sorted(const u8* w13, const u8* tab, unsigned ty13, int row13,
+                                            const int* order, const int* off, const float* x, float* act) {
+    int e = blockIdx.y, i = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    int beg = off[e], end = off[e + 1];
+    if (beg == end) return;
+    PDL();
+    size_t row = (size_t)e * 2 * FF + i;
+    const u8* wg = w13 + row * row13;
+    const u8* wu = w13 + (row + FF) * row13;
+    int gb = gg_group_bytes(ty13), groups = D / 256;
+    const int CAP = 8;
+    for (int c0 = beg; c0 < end; c0 += CAP) {
+        int cnt = min(CAP, end - c0);
+        float ag[CAP], au[CAP];
+        for (int j = 0; j < CAP; j++) ag[j] = au[j] = 0.f;
+        for (int g = 0; g < groups; g++) {
+            float vg[8], vu[8];
+            gg_lane8(ty13, wg + (size_t)g * gb, tab, lane, vg);
+            gg_lane8(ty13, wu + (size_t)g * gb, tab, lane, vu);
+            for (int j = 0; j < cnt; j++) {
+                int a = order[c0 + j];
+                const float* xt = x + (size_t)(a / TOPK) * D + g * 256 + lane * 8;
+                for (int q = 0; q < 8; q++) {
+                    ag[j] += vg[q] * xt[q];
+                    au[j] += vu[q] * xt[q];
+                }
+            }
+        }
+        for (int j = 0; j < cnt; j++) {
+            int a = order[c0 + j];
+            float g = warp_sum(ag[j]), u = warp_sum(au[j]);
+            if (lane == 0) act[(size_t)a * FF + i] = situ(g, u);
+        }
+    }
+}
+
+// (GGUF, 検証用) down も expert 単位にまとめる。yd[a][r] に expert ごとの寄与を書き、moe_sum で重み付き和を取る
+extern "C" __global__ void moe_down_gg_sorted(const u8* w2, const u8* tab, unsigned ty2, int row2,
+                                              const int* order, const int* off, const float* act, float* yd) {
+    int e = blockIdx.y, r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    int beg = off[e], end = off[e + 1];
+    if (beg == end) return;
+    PDL();
+    const u8* w = w2 + ((size_t)e * D + r) * row2;
+    int gb = gg_group_bytes(ty2), groups = FF / 256, tail = FF - groups * 256;
+    const int CAP = 8;
+    for (int c0 = beg; c0 < end; c0 += CAP) {
+        int cnt = min(CAP, end - c0);
+        float acc[CAP];
+        for (int j = 0; j < CAP; j++) acc[j] = 0.f;
+        for (int g = 0; g < groups; g++) {
+            float v[8];
+            gg_lane8(ty2, w + (size_t)g * gb, tab, lane, v);
+            for (int j = 0; j < cnt; j++) {
+                int a = order[c0 + j];
+                const float* xa = act + (size_t)a * FF + g * 256 + lane * 8;
+                for (int q = 0; q < 8; q++) acc[j] += v[q] * xa[q];
+            }
+        }
+        if (tail > 0 && (ty2 == 42 || ty2 == 20)) {
+            float v[8];
+            for (int q = 0; q < 8; q++) v[q] = 0.f;
+            if (lane * 8 < tail) gg_lane8(ty2, w + (size_t)groups * gb, tab, lane, v);
+            for (int j = 0; j < cnt; j++) {
+                int a = order[c0 + j];
+                const float* xa = act + (size_t)a * FF + groups * 256 + lane * 8;
+                for (int q = 0; q < 8; q++)
+                    if (lane * 8 + q < tail) acc[j] += v[q] * xa[q];
+            }
+        }
+        for (int j = 0; j < cnt; j++) {
+            int a = order[c0 + j];
+            float s = warp_sum(acc[j]);
+            if (lane == 0) yd[(size_t)a * D + r] = s;
+        }
+    }
+}
