@@ -1,5 +1,5 @@
 //! GPU (CUDA) 版の順伝播。計算の順序は model.rs の CPU 版と同じ。
-//! 20〜23層の MXFP8 expert は VRAM に載らないので CPU で計算する。埋め込み表も CPU に置く。
+//! 20〜23層の MXFP8 expert は VRAM に載らないので CPU で計算する。GGUF の expert は量子化したまま VRAM に載せ、カーネルが直接 dequant する。埋め込み表も CPU に置く。
 //! 生成 (forward) は1トークンずつで、カーネル列を CUDA Graph に記録して再生する。
 //! prefill は最大 TMAX トークンをまとめて処理し、重みを読む回数をトークン数で割る。
 
@@ -12,10 +12,10 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// global 層の KV キャッシュを VRAM に置ける文脈の長さ。KV は f16 で、8192 トークンで global 層 268 MB、SWA 層のリング 250 MB。
+/// global 層の KV キャッシュを VRAM に置ける文脈の長さ。KV は bf16 で、8192 トークンで global 層 268 MB、SWA 層のリング 250 MB。
 /// 文脈長 (Gpu::new の ctx) がこれより長いと、global 層の KV を GPU から直接読める主記憶 (ページ固定) に置く。
 /// 1 位置あたり 8 スロット x (K + V) x 2 KB = 32 KB で、256K トークンなら 8.6 GB。
-/// ponytail: 主記憶の KV は f16 のまま。8 ビットにすれば量も生成時の読み出しも半分になる
+/// ponytail: 主記憶の KV は bf16 のまま。8 ビットにすれば量も生成時の読み出しも半分になる
 pub const VRAM_CTX: usize = 8192;
 
 /// prefill で一度に処理するトークン数の上限
@@ -161,9 +161,10 @@ fn q8_mat(parts: &[(Option<&'static [u8]>, W)], cols: usize) -> Option<Vec<u8>> 
 
 #[derive(Clone, Copy)]
 enum GExperts {
-    Fp4([P; 6]),                     // w13, s13, a13, w2, s2, a2
+    Fp4([P; 6]),                                                      // w13, s13, a13, w2, s2, a2
     Sk { tab: P, ixd: P, tq: bool }, // SQ 形式。tab は行列ごとの SkMat、ixd は活性の逆スケール [128][FF]。tq ならトレリスの expert がある
-    Host,                            // MXFP8。CPU と分担する
+    Gg { w13: P, w2: P, ty13: u32, ty2: u32, row13: i32, row2: i32 }, // GGUF。量子化バイト列を GPU で直接読む
+    Host,                            // MXFP8 など。CPU と分担する
 }
 
 struct GSlot {
@@ -290,11 +291,12 @@ pub struct Gpu {
     output_query: P,
     msg_queries: P, // ループの 12 層の msg_query を並べたもの [12][4][D]
     rot: [P; 4],    // トレリスの expert の入力側の回転 (D の符号, D の q, FF の符号, FF の q)。tq.rs の Rot
+    gg_tab: P,      // GGUF の格子表。gpu.cu の GG_* オフセットで参照する
     small: Bufs,
     big: Bufs, // expert の枠と同じ場所
     pos: usize,
     kv_pin: usize,   // KV を主記憶へ写すときに経由するページ固定メモリ (PIN バイト)
-    kv_bytes: usize, // global 層の KV の 1 位置のバイト数 (K か V の片方)。f16 なら 2048、FP8 なら 1024
+    kv_bytes: usize, // global 層の KV の 1 位置のバイト数 (K か V の片方)。bf16 なら 2048、FP8 なら 1024
     ctx: usize,
     // T トークン分の GPU の処理を、CPU で MoE を計算する所で区切って記録した CUDA Graph。(T, 検証か) ごと
     graphs: RefCell<HashMap<(usize, bool), Vec<CudaGraph>>>,
@@ -314,17 +316,18 @@ pub struct Gpu {
     hx: (P, usize),
     // 生成の入力 (x, 位置) と結果 (旗, 最大の位置, logits) を受け渡す主記憶。HIO_* の並び。転送エンジンを使わないので、枠への大きい転送の後ろで待たされない
     hio: (P, usize),
-    // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに HA バイト。文脈が VRAM_CTX 以下なら使わない
+    // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに HA バイト。KV が VRAM に載るなら使わない
     ha: (P, usize),
     host_seq: RefCell<Vec<HostEv>>, // 1トークンのグラフが CPU を待つ順番
+    moe_seq: RefCell<Vec<usize>>,   // グラフを切った順番の MoE の層番号 (GPU カーネルの無い形式だけ)
     token_done: CudaEvent,          // 生成の1トークン分の CUDA Graph の終わり
 }
 
 /// 生成のグラフが CPU に頼む処理
 #[derive(Clone, Copy)]
 enum HostEv {
-    Attn(usize), // スロット番号
-    Moe(usize),  // 20 層からの番号
+    Attn(usize),      // スロット番号
+    Moe(usize, bool), // (層番号, GGUF なら true。false なら 20 層からの番号)
 }
 
 /// prefill で1回に PCIe で送る MXFP8 expert の数。置き場は2つあり、片方を送るあいだにもう片方で計算する
@@ -342,6 +345,9 @@ const XDECAY: f32 = 0.95;
 const XFILLS: usize = 2;
 /// 枠を確保したあとに残す VRAM。Windows (WDDM) は VRAM が足りなくなると主記憶へ退避させ、何倍も遅くなる
 const VRAM_MARGIN: usize = 150 << 20;
+/// KV を GPU に置くか決めるときに見込む余裕。CUDA の確保の丸めやカーネルの読み込みで
+/// malloc の合計 (up.total) より消費が増えるので、この分を残してから KV を置く
+const KV_HEADROOM: usize = 1 << 30;
 
 // CPU との受け渡しの場所の並び (層ごと、バイト)。h と y は f32 x D、route は [n u32, 枠の番号 u64 (+8), 重み f32 x 8 (+16)]、旗は u32
 const HX: usize = 20480;
@@ -382,7 +388,7 @@ struct XCache {
 const GPU_PER_GROUP: f64 = 4.6e-3;
 const CPU_PER_ASSIGN: f64 = 32e-6;
 
-const KERNELS: [&str; 87] = [
+const KERNELS: [&str; 92] = [
     "moe_tqb",
     "rot_tq",
     "mv_bf16",
@@ -470,6 +476,11 @@ const KERNELS: [&str; 87] = [
     "mv_s6",
     "s6_to_bf16",
     "gemm_sk_i8",
+    "moe_up_gg",
+    "moe_down_gg",
+    "moe_up_gg_sorted",
+    "moe_down_gg_sorted",
+    "moe_down_gg_mma",
 ];
 
 fn as_bytes<T>(v: &[T]) -> &[u8] {
@@ -482,7 +493,7 @@ fn f4(n: usize) -> u64 {
 }
 
 impl Gpu {
-    /// n_ctx は文脈長の上限。VRAM_CTX より長ければ、global 層の KV を主記憶に置く
+    /// n_ctx は文脈長の上限。VRAM に余裕があれば、VRAM_CTX より長くても global 層の KV を GPU に置く
     pub fn new(mut cpu: Model, n_ctx: usize) -> Self {
         let ctx = CudaContext::new(0).expect("GPU を開けない");
         ctx.bind_to_thread().unwrap();
@@ -493,15 +504,13 @@ impl Gpu {
             (e.w13, e.s13, e.w2, e.s2) = (pin(e.w13), pin(e.s13), pin(e.w2), pin(e.s2));
         }
         let cpu: &'static Model = Box::leak(Box::new(cpu));
-        // SQ 形式は VRAM に余裕があるので、長い文脈の KV も VRAM に置く
-        let host_kv = n_ctx > VRAM_CTX && cpu.layers.iter().any(|l| l.experts.mx);
-        let kvq = kv_format(n_ctx, host_kv);
-        let kv_bytes = if kvq == 1 { 1024 } else { 2048 };
-        let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
         // 既定のストリームは CUDA Graph に記録できない
         let stream = ctx.new_stream().unwrap();
-        let module = ctx.load_module(ptx).unwrap();
-        let f = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
+        // KVQ はカーネルに焼き込まれる。まず希望の形式で読み込んでおき、VRAM の空きを正確に測れるようにする
+        let want_kvq = kv_format(n_ctx, false);
+        let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(want_kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
+        let mut module = ctx.load_module(ptx).unwrap();
+        let mut f = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
 
         let mut up = Uploader::new(&stream);
         let f32s = |v: &[f32], up: &mut Uploader| up.bytes(as_bytes(v));
@@ -511,6 +520,18 @@ impl Gpu {
             Some(b) => M { p: up.bytes(&b), q8: true },
             None => M { p: bfs(&parts.iter().map(|p| p.1).collect::<Vec<W>>(), up), q8: false },
         };
+        // GGUF の格子表は全層で共用する (33,936 バイト)
+        let gg_tab = if cpu.layers.iter().any(|l| l.experts.gg.is_some()) { up.bytes(&crate::gguf::gpu_tables()) } else { 0 };
+        // OCTO_GG_CPU=1 で GGUF の MoE を CPU に戻す (GPU dequant の切り分け用)
+        let gg_cpu = std::env::var_os("OCTO_GG_CPU").is_some();
+        if std::env::var_os("OCTO_GPU_DUMP").is_some() {
+            eprintln!("[gpu_dump] OCTO_GPU_DUMP を見つけた (OCTO_GG_CPU={gg_cpu})");
+            if !gg_cpu {
+                // 通常 (CUDA Graph) では h のダンプは host_layer (CPU MoE) の中でしか呼ばれない。
+                // GPU dequant 経路で見るときは OCTO_TRACE=1 でグラフを切ると layer() から出る
+                eprintln!("[gpu_dump] 通常は OCTO_GG_CPU=1、GPU dequant 経路は OCTO_TRACE=1 を付けてください");
+            }
+        }
         let layers = cpu
             .layers
             .iter()
@@ -560,6 +581,15 @@ impl Gpu {
                         let base = up.bytes(&im.bytes);
                         let tab: Vec<[u64; 3]> = im.tab.iter().map(|m| [base + m[0], base + m[1], m[2]]).collect();
                         GExperts::Sk { tab: up.bytes(as_bytes(&tab)), ixd: f32s(&im.ixd, &mut up), tq: trellis.contains(&true) }
+                    } else if let Some(gg) = &e.gg {
+                        let (r13, t13, n13) = gg.raw13();
+                        let (r2, t2, n2) = gg.raw2();
+                        if !gg_cpu && crate::gguf::gpu_supported(t13) && crate::gguf::gpu_supported(t2) {
+                            // 量子化バイト列を VRAM に常駐させ、カーネルが直接 dequant する
+                            GExperts::Gg { w13: up.bytes(r13), w2: up.bytes(r2), ty13: t13, ty2: t2, row13: n13 as i32, row2: n2 as i32 }
+                        } else {
+                            GExperts::Host
+                        }
                     } else if e.mx {
                         GExperts::Host
                     } else {
@@ -568,25 +598,9 @@ impl Gpu {
                 }
             })
             .collect();
-        let slots: Vec<GSlot> = (0..N_SLOT)
-            .map(|s| {
-                let global = GLOBAL_LAYERS.contains(&phys(s));
-                let rows = if global { n_ctx } else { RING };
-                let ([kc, vc], host) = if global && host_kv {
-                    let [(kd, kh), (vd, vh)] = [0; 2].map(|_| mapped(rows * 1024 * 2));
-                    ([kd, vd], Some([kh, vh]))
-                } else {
-                    ([0; 2].map(|_| up.zeros(rows * if global { kv_bytes } else { 2048 })), None)
-                };
-                GSlot {
-                    kc,
-                    vc,
-                    host,
-                    hist: [1024, 1024, D, D].map(|ch| up.zeros(ch * 3 * 4)),
-                    seq: [1024, 1024, D, D].map(|ch| up.zeros(ch * (SPEC_T + 3) * 4)),
-                }
-            })
-            .collect();
+        // KV の置き場は VRAM の空きを見てから決めるので、まず hist/seq だけ確保する
+        let slot_hist: Vec<[P; 4]> = (0..N_SLOT).map(|_| [1024, 1024, D, D].map(|ch| up.zeros(ch * 3 * 4))).collect();
+        let slot_seq: Vec<[P; 4]> = (0..N_SLOT).map(|_| [1024, 1024, D, D].map(|ch| up.zeros(ch * (SPEC_T + 3) * 4))).collect();
         let small = Bufs::new(SPEC_T, false, false, |n| up.zeros(n));
         // SQ 形式は出力層を S6_K のまま計算するので、BF16 の出力層は VRAM に置かない (0.93 GB)
         let unembed_s6 = cpu.unembed_s6.map_or(0, |b| up.bytes(b));
@@ -603,13 +617,50 @@ impl Gpu {
         // 先頭の枠は prefill の置き場 (staging、2 * GROUP 枠) と prefill 用の作業領域を兼ねる
         let align = |n: usize| n.div_ceil(256) * 256;
         let mut big_bytes = 0;
-        Bufs::new(TMAX, host_kv, cpu.unembed_s6.is_some(), |n| {
+        // acc は主記憶の KV 用なので、ここでは多めに見積もる
+        Bufs::new(TMAX, true, cpu.unembed_s6.is_some(), |n| {
             big_bytes += align(n);
             0
         });
         let reserved = (2 * GROUP * XSLOT + big_bytes).div_ceil(XSLOT);
+
+        // KV の置き場を決める。文脈が長くても、VRAM に KV と最低限の expert の枠を置けるなら GPU に置く。
+        // 主記憶に回すなら CPU が bf16 で読むので、希望が FP8 の場合だけ KVQ を付け替える。
+        let want_bytes = if want_kvq == 1 { 1024 } else { 2048 };
         let (free, _) = result::mem_get_info().unwrap();
+        let has_mx_or_gg = cpu.layers.iter().any(|l| l.experts.mx || l.experts.gg.is_some());
+        let host = need_host_kv(n_ctx, has_mx_or_gg, free, want_bytes, reserved * XSLOT);
+        if host {
+            eprintln!(
+                "VRAM が足りないので global 層の KV は主記憶に置く (GPU なら {:.2} GB 必要、空き {:.2} GB)",
+                (kv_gpu_bytes(n_ctx, want_bytes) + reserved * XSLOT + VRAM_MARGIN + KV_HEADROOM) as f64 / 1e9,
+                free as f64 / 1e9
+            );
+        }
+        let kvq = kv_format(n_ctx, host);
+        let kv_bytes = if kvq == 1 { 1024 } else { 2048 };
+        if kvq != want_kvq {
+            // 主記憶の KV は CPU が bf16 で読むので KVQ を 0 に付け替える
+            let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
+            module = ctx.load_module(ptx).unwrap();
+            f = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
+        }
+
+        let slots: Vec<GSlot> = (0..N_SLOT)
+            .map(|s| {
+                let global = GLOBAL_LAYERS.contains(&phys(s));
+                let rows = if global { n_ctx } else { RING };
+                let ([kc, vc], host) = if global && host {
+                    let [(kd, kh), (vd, vh)] = [0; 2].map(|_| mapped(rows * 1024 * 2));
+                    ([kd, vd], Some([kh, vh]))
+                } else {
+                    ([0; 2].map(|_| up.zeros(rows * if global { kv_bytes } else { 2048 })), None)
+                };
+                GSlot { kc, vc, host, hist: slot_hist[s], seq: slot_seq[s] }
+            })
+            .collect();
         // MXFP8 の層がなければ (SQ 形式) 枠は要らず、prefill の作業領域の分だけとる
+        let (free, _) = result::mem_get_info().unwrap();
         let n_slots = if cpu.layers.iter().any(|l| l.experts.mx) {
             std::env::var("OCTO_EXPERT_SLOTS")
                 .map_or(free.saturating_sub(VRAM_MARGIN) / XSLOT, |s| s.parse().expect("OCTO_EXPERT_SLOTS は数"))
@@ -620,7 +671,7 @@ impl Gpu {
         let xbase = up.zeros(n_slots * XSLOT);
         let staging = [xbase, xbase + (GROUP * XSLOT) as u64];
         let mut at = xbase + (2 * GROUP * XSLOT) as u64;
-        let big = Bufs::new(TMAX, host_kv, cpu.unembed_s6.is_some(), |n| {
+        let big = Bufs::new(TMAX, host, cpu.unembed_s6.is_some(), |n| {
             let p = at;
             at += align(n) as u64;
             p
@@ -628,12 +679,8 @@ impl Gpu {
         let tab: Vec<u64> = slots.iter().flat_map(|s: &GSlot| (0..4).flat_map(move |k| [s.seq[k], s.hist[k], [1024, 1024, D, D][k] as u64])).collect();
         let rewind_tab = up.bytes(as_bytes(&tab));
         let (free, _) = result::mem_get_info().unwrap();
-        eprintln!(
-            "GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {})。残り {:.2} GB",
-            up.total as f64 / 1e9,
-            ["f16", "FP8"][kvq as usize],
-            free as f64 / 1e9
-        );
+        let kv_where = if host { "主記憶 (bf16)".to_string() } else { format!("GPU ({})", ["bf16", "FP8"][kvq as usize]) };
+        eprintln!("GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {kv_where})。残り {:.2} GB", up.total as f64 / 1e9, free as f64 / 1e9);
         let ev = || ctx.new_event(None).unwrap();
         Self {
             cpu,
@@ -652,10 +699,11 @@ impl Gpu {
                 issued: vec![],
             }),
             fill_done: ev(),
-            hx: mapped(4 * HX),
+            hx: mapped(N_LAYER * HX),
             hio: mapped(HIO_LOGITS + VOCAB * 4),
-            ha: if host_kv { mapped(N_SLOT * HA) } else { (0, 0) },
+            ha: if host { mapped(N_SLOT * HA) } else { (0, 0) },
             host_seq: RefCell::new(vec![]),
+            moe_seq: RefCell::new(vec![]),
             token_done: ev(),
             _ctx: ctx.clone(),
             stream,
@@ -669,6 +717,7 @@ impl Gpu {
             output_query,
             msg_queries,
             rot,
+            gg_tab,
             small,
             big,
             pos: 0,
@@ -839,7 +888,7 @@ impl Gpu {
         }
         for (j, c) in cs.iter().enumerate() {
             let (o, m) = (out + slab(j), msg + slab(j));
-            k!(self, "norm2", (2, t), 256, 0; o, m, b.cat);
+            k!(self, "norm2", (1, t), 256, 0; o, m, b.cat);
             self.gemm(c.down, b.cat, b.g, 64, 2 * D, t);
             self.gemm(c.gf, b.g, b.gf, 2 * D, 64, t);
             k!(self, "control", (D.div_ceil(256), t), 256, 0; o, m, b.gf);
@@ -909,12 +958,25 @@ impl Gpu {
             && let Some(gs) = self.graphs.borrow().get(&key)
         {
             if t == 1 {
-                gs[0].launch().unwrap();
+                let moe_seq = self.moe_seq.borrow().clone();
+                if !moe_seq.is_empty() {
+                    // GGUF expert は recording 時に各層でグラフを切っているので、
+                    // 記録した層番号で CPU MoE をはさんで全グラフを launch する
+                    for (i, g) in gs.iter().enumerate() {
+                        g.launch().unwrap();
+                        if let Some(&il) = moe_seq.get(i) {
+                            self.cpu_moe(il, 1);
+                        }
+                    }
+                } else {
+                    gs[0].launch().unwrap();
+                }
                 self.serve_host();
                 return;
             }
             // OCTO_PROF を付けると、区切りごとに GPU と CPU の時間 (ms) を交互に出す
             let prof = std::env::var_os("OCTO_PROF").is_some();
+            let moe_seq = self.moe_seq.borrow().clone();
             let mut ms = vec![];
             for (i, g) in gs.iter().enumerate() {
                 let t0 = Instant::now();
@@ -925,7 +987,7 @@ impl Gpu {
                 }
                 if i + 1 < gs.len() {
                     let t0 = Instant::now();
-                    self.cpu_moe(MXFP8_FROM + i, t);
+                    self.cpu_moe(moe_seq.get(i).copied().unwrap_or(MXFP8_FROM + i), t);
                     ms.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
             }
@@ -939,6 +1001,9 @@ impl Gpu {
             self.take_big();
         }
         self.capturing.set(small);
+        if small {
+            self.moe_seq.borrow_mut().clear();
+        }
         if small && t == 1 {
             self.host_seq.borrow_mut().clear();
         }
@@ -1190,6 +1255,12 @@ impl Gpu {
     fn cpu_moe(&self, il: usize, t: usize) {
         let h: Vec<f32> = self.dtoh(self.small.h, t * D);
         let l = &self.cpu.layers[il];
+        if l.experts.gg.is_some() {
+            // GGUF expert は GPU の枠に積めないので、トークンごとに CPU で計算する
+            let y: Vec<f32> = h.chunks(D).flat_map(|x| self.cpu.moe(l, x)).collect();
+            self.htod(self.small.y, &y);
+            return;
+        }
         if t == 1 {
             // (トレース中だけ) グラフを使わないので、全部 CPU で計算する
             return self.htod(self.small.y, &self.cpu.moe(l, &h));
@@ -1307,17 +1378,17 @@ impl Gpu {
         let mut ms = vec![];
         let seq = self.host_seq.borrow().clone();
         for ev in seq {
-            let li = match ev {
+            let (li, gg) = match ev {
                 HostEv::Attn(slot) => {
                     self.host_attn(slot);
                     continue;
                 }
-                HostEv::Moe(li) => li,
+                HostEv::Moe(li, gg) => (li, gg),
             };
             let t0 = Instant::now();
             let h = self.host_h(li);
             let t1 = Instant::now();
-            self.host_layer(li, &h);
+            self.host_layer(li, &h, gg);
             if prof {
                 ms.extend([(t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3]);
             }
@@ -1377,7 +1448,110 @@ impl Gpu {
     /// 層 li (20 + li 層) の MoE。選ばれた expert のうち枠にあって中身が届いているものを GPU に頼み (route)、残りを同時に CPU で計算して y に書く。
     /// そのあと、CPU で計算した expert のうち選ばれた回数の多いものを、空いた枠か回数の最も少ない枠へ送ると決める。
     /// 転送は、CPU の計算と主記憶の帯域を取り合わず、GPU がまだ枠を読んでいるかもしれないので、このトークンのグラフが終わってから出す
-    fn host_layer(&self, li: usize, h: &[f32]) {
+    /// (デバッグ) OCTO_GPU_DUMP に、CPU の OCTO_DUMP と同じ形式で MoE の入力 h と route を書く。
+    /// 層 (u32)、h [D] (f32)、expert [8] (u32)、重み [8] (f32) の繰り返し。
+    /// OCTO_CPU_H に CPU 側ダンプのパスを渡すと、書き出しついでに先頭から比べて最初の差分を1行で出す (ファイルの添付が要らない)。
+    fn gpu_dump(li: usize, h: &[f32], sel: &[usize], wts: &[f32]) {
+        use std::io::Write;
+        type Dump = (
+            std::sync::Mutex<std::fs::File>, // 書き出し先
+            Option<Vec<u8>>,                 // CPU 側ダンプ (OCTO_CPU_H)
+            std::sync::atomic::AtomicUsize,  // 今何レコード目か
+            std::sync::Mutex<(f32, usize)>,  // 今までの最大差分とそのレコード
+            std::sync::atomic::AtomicBool,   // 大きい差分を1度だけ出すための旗
+            std::sync::atomic::AtomicBool,   // route の不一致を1度だけ出すための旗
+        );
+        static F: std::sync::LazyLock<Option<Dump>> = std::sync::LazyLock::new(|| {
+            std::env::var_os("OCTO_GPU_DUMP").map(|p| {
+                let path = p.to_string_lossy();
+                let cpu = std::env::var_os("OCTO_CPU_H").and_then(|p| std::fs::read(p).ok());
+                eprintln!(
+                    "[gpu_dump] 有効: {path} (CPU 比較: {}、CPU レコード数: {})",
+                    if cpu.is_some() { "あり" } else { "なし" },
+                    cpu.as_ref().map_or(0, |v| v.len() / 9284)
+                );
+                (
+                    std::sync::Mutex::new(std::fs::File::create(p).expect("OCTO_GPU_DUMP のファイルを作れない")),
+                    cpu,
+                    std::sync::atomic::AtomicUsize::new(0),
+                    std::sync::Mutex::new((0f32, 0)),
+                    std::sync::atomic::AtomicBool::new(false),
+                    std::sync::atomic::AtomicBool::new(false),
+                )
+            })
+        });
+        let Some((f, cpu, count, worst, printed, route_printed)) = &*F else { return };
+        let mut b = (li as u32).to_le_bytes().to_vec();
+        h.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        sel.iter().for_each(|&e| b.extend((e as u32).to_le_bytes()));
+        wts.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        let n = b.len();
+        f.lock().unwrap().write_all(&b).unwrap();
+        let i = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(cpu) = cpu {
+            if (i + 1) * n <= cpu.len() {
+                let c = &cpu[i * n..][..n];
+                let mut d = 0f32;
+                for j in 0..D {
+                    let x = f32::from_le_bytes(c[4 + j * 4..][..4].try_into().unwrap());
+                    d = d.max((x - h[j]).abs());
+                }
+                let w = {
+                    let mut x = worst.lock().unwrap();
+                    if d > x.0 {
+                        *x = (d, i);
+                    }
+                    *x
+                };
+                // h が一致していても、ルーターが違えば MoE の結果は大きく狂う。id と重みも比べる
+                let cs = 4 + D * 4;
+                let cw = cs + TOP_K * 4;
+                let cids = (0..TOP_K).map(|k| u32::from_le_bytes(c[cs + k * 4..][..4].try_into().unwrap()) as usize).collect::<Vec<_>>();
+                let cwts = (0..TOP_K).map(|k| f32::from_le_bytes(c[cw + k * 4..][..4].try_into().unwrap())).collect::<Vec<_>>();
+                if cids != sel && !route_printed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[gpu_dump] first route diff record {i} layer {li} cpu ids {cids:?} gpu ids {sel:?}");
+                }
+                let dw = cwts.iter().zip(wts).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                if dw > 1e-3 && !route_printed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("[gpu_dump] first route weight diff record {i} layer {li} maxdiff {dw:.6} cpu {cwts:?} gpu {wts:?}");
+                }
+                // 1トークンは 48 回 layer() を通る。トークンごとの最大差分を出す
+                if i % 48 == 47 {
+                    eprintln!("[gpu_dump] token {} の終わり: 最大差分 {:.4} (record {})", i / 48, w.0, w.1);
+                }
+                if d > 0.05 && !printed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let at = |c: &[u8], k: usize| f32::from_le_bytes(c[4 + k * 4..][..4].try_into().unwrap()).to_string();
+                    eprintln!(
+                        "[gpu_dump] first big diff record {i} layer {li} maxdiff {d:.4} cpu {} {} {} gpu {:.4} {:.4} {:.4}",
+                        at(c, 0),
+                        at(c, 1),
+                        at(c, 2),
+                        h[0],
+                        h[1],
+                        h[2]
+                    );
+                }
+            }
+        } else if i == 0 {
+            eprintln!("[gpu_dump] 最初のレコード: layer {li} h [{:.4} {:.4} {:.4}]", h[0], h[1], h[2]);
+        }
+    }
+
+    fn host_layer(&self, li: usize, h: &[f32], gg: bool) {
+        if gg {
+            // GGUF expert は枠に積めないので、CPU で MoE 全体を計算して y だけを渡す
+            if std::env::var_os("OCTO_GPU_DUMP").is_some() {
+                let (sel, wts) = self.cpu.route(&self.cpu.layers[li], h);
+                Self::gpu_dump(li, h, &sel, &wts);
+            }
+            let y = self.cpu.moe(&self.cpu.layers[li], h);
+            unsafe {
+                std::ptr::copy_nonoverlapping(y.as_ptr(), self.hx_at::<f32>(li, HX_Y), D);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                std::ptr::write_volatile(self.hx_at::<u32>(li, HX_FY), 1);
+            }
+            return;
+        }
         let l = &self.cpu.layers[MXFP8_FROM + li];
         let (sel, wts) = self.cpu.route(l, h);
         let mut xc = self.xc.borrow_mut();
@@ -1443,6 +1617,13 @@ impl Gpu {
     /// b.h を読み b.y に書く
     fn hybrid_moe(&self, il: usize, t: usize) {
         let (b, l, cl) = (&self.big, &self.layers[il], &self.cpu.layers[il]);
+        if cl.experts.gg.is_some() {
+            // GGUF expert は GPU の枠に積めないので、トークンごとに CPU で計算する
+            let h: Vec<f32> = self.dtoh(b.h, t * D);
+            let y: Vec<f32> = h.chunks(D).flat_map(|x| self.cpu.moe(cl, x)).collect();
+            self.htod(b.y, &y);
+            return;
+        }
         let n = t * TOP_K;
         self.gemm(l.router, b.h, b.rl, 128, D, t);
         k!(self, "topk", t, 128, 0; b.rl, l.router_bias, b.ids, b.wts);
@@ -1700,6 +1881,21 @@ impl Gpu {
                 k!(self, "topk", t, 128, 0; b.rl, l.router_bias, b.ids, b.wts);
             }
         }
+        // (デバッグ) GPU dequant 経路でも MoE 入力 h を出す。dtoh で同期するので CUDA Graph を切る
+        // OCTO_TRACE=1 なら capturing=false になり、ここから全48層分が CPU の OCTO_DUMP と同じ形式で出る
+        if t == 1 && !self.capturing.get() && std::env::var_os("OCTO_GPU_DUMP").is_some() {
+            let h = self.dtoh(b.h, D);
+            // GPU dequant 経路では GPU が選んだ id/重みを出す。OCTO_GG_CPU=1 のときは
+            // router カーネルが走らないので、実際に MoE が使う CPU route を出す
+            let (sel, wts) = if matches!(l.experts, GExperts::Host) {
+                let (s, w) = self.cpu.route(&self.cpu.layers[il], &h);
+                (s.to_vec(), w.to_vec())
+            } else {
+                let ids: Vec<i32> = self.dtoh(b.ids, TOP_K);
+                (ids.into_iter().map(|x| x as usize).collect(), self.dtoh(b.wts, TOP_K))
+            };
+            Self::gpu_dump(il, &h, &sel, &wts);
+        }
         match l.experts {
             GExperts::Sk { tab, ixd, tq } => {
                 // 活性は f16 にして並べ替えておく (置き場は、この後の down が書く yd)。トレリスの expert には回転した活性 hr も作る
@@ -1757,19 +1953,62 @@ impl Gpu {
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
                 }
             }
+            GExperts::Gg { w13, w2, ty13, ty2, row13, row2 } => {
+                // GGUF の量子化重みは VRAM に常駐しているので、CPU を挟まず dequant しながら計算する
+                let tab = self.gg_tab;
+                let n = (t * TOP_K) as i32;
+                if t > 1 && t <= SPEC_T && !gg_scalar() && (ty2 == 42 || ty2 == 20) {
+                    // 検証では複数トークンが同じ expert を選ぶことがある。expert 順にまとめて
+                    // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す。
+                    // down だけテンソルコア (f16 の A 断片 + mma_f16) にする。up は IQ1_S の
+                    // A 断片構築が L1 律速になりスカラーの方が速いので、そのまま
+                    k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
+                    k!(self, "moe_up_gg_sorted", (FF / 4, N_EXP), 128, 0;
+                        w13, tab, ty13 as i32, row13, b.order, b.off, b.h, b.act);
+                    k!(self, "moe_down_gg_mma", (D / 64, N_EXP), 128, 0;
+                        w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
+                } else if t > 1 && t <= SPEC_T {
+                    // 検証では複数トークンが同じ expert を選ぶことがある。expert 順にまとめて
+                    // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す
+                    k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
+                    k!(self, "moe_up_gg_sorted", (FF / 4, N_EXP), 128, 0;
+                        w13, tab, ty13 as i32, row13, b.order, b.off, b.h, b.act);
+                    k!(self, "moe_down_gg_sorted", (D / 4, N_EXP), 128, 0;
+                        w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
+                } else {
+                    k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256), 256, 0;
+                        w13, tab, ty13 as i32, row13, b.ids, b.h, b.act, t as i32);
+                    k!(self, "moe_down_gg", (t * D * 32).div_ceil(256), 256, 0;
+                        w2, tab, ty2 as i32, row2, b.ids, b.wts, b.act, b.y, t as i32);
+                }
+            }
+            // CPU との受け渡しをグラフの中で待つ (serve_host)。グラフを切らずに 1 トークンを回す
             GExperts::Host if t == 1 && self.capturing.get() => {
-                // CPU との受け渡しをグラフの中で待つ (serve_host)。枠にある expert は GPU で計算し、CPU の分と足す
-                let at = |off: usize| self.hx.0 + ((il - MXFP8_FROM) * HX + off) as u64;
-                let base = self.xc.borrow().base;
-                self.host_seq.borrow_mut().push(HostEv::Moe(il - MXFP8_FROM));
+                let gg = self.cpu.layers[il].experts.gg.is_some();
+                let li = if gg { il } else { il - MXFP8_FROM };
+                let at = |off: usize| self.hx.0 + (li * HX + off) as u64;
+                self.host_seq.borrow_mut().push(HostEv::Moe(li, gg));
                 k!(self, "to_host", 1, 256, 0; b.h, at(HX_H), at(HX_FH));
-                k!(self, "wait_host", 1, 32, 0; at(HX_FR), at(HX_ROUTE), b.route, 12i32);
-                k!(self, "moe_up_mx", (TOP_K * FF * 32).div_ceil(256), 256, 0; base, b.route, b.h, b.act);
-                k!(self, "moe_down_mx", (D * 32).div_ceil(256), 256, 0; base, b.route, b.act, b.yd);
-                k!(self, "wait_host", 1, 32, 0; at(HX_FY), 0u64, 0u64, 0i32);
-                k!(self, "add_host", D.div_ceil(256), 256, 0; b.yd, at(HX_Y), b.y);
+                if gg {
+                    // GGUF は枠が無いので CPU の MoE 結果をそのまま b.y に置く
+                    unsafe { result::memset_d8_async(b.y, 0, D * 4, self.stream.cu_stream()) }.unwrap();
+                    k!(self, "wait_host", 1, 32, 0; at(HX_FY), 0u64, 0u64, 0i32);
+                    k!(self, "add_host", D.div_ceil(256), 256, 0; b.y, at(HX_Y), b.y);
+                } else {
+                    let base = self.xc.borrow().base;
+                    k!(self, "wait_host", 1, 32, 0; at(HX_FR), at(HX_ROUTE), b.route, 12i32);
+                    k!(self, "moe_up_mx", (TOP_K * FF * 32).div_ceil(256), 256, 0; base, b.route, b.h, b.act);
+                    k!(self, "moe_down_mx", (D * 32).div_ceil(256), 256, 0; base, b.route, b.act, b.yd);
+                    k!(self, "wait_host", 1, 32, 0; at(HX_FY), 0u64, 0u64, 0i32);
+                    k!(self, "add_host", D.div_ceil(256), 256, 0; b.yd, at(HX_Y), b.y);
+                }
             }
             GExperts::Host if t <= SPEC_T => {
+                if self.capturing.get() {
+                    self.moe_seq.borrow_mut().push(il);
+                }
                 self.end();
                 self.cpu_moe(il, t);
                 self.begin();
@@ -1789,6 +2028,12 @@ impl Gpu {
 /// OCTO_STAMP を付けると、生成の CUDA Graph の各カーネルのあとに GPU の時刻を記録し、トークンごとにカーネルの種類別の時間 (直前の記録からの差) を出す
 fn stamping() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_STAMP").is_some());
+    *ON
+}
+
+/// OCTO_GG_SCALAR を付けると、GGUF の expert を f32 のスカラー積で計算する (テンソルコア経路と比べるため)
+fn gg_scalar() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_GG_SCALAR").is_some());
     *ON
 }
 
@@ -1939,15 +2184,29 @@ impl Drafter {
     }
 }
 
-/// global 層の KV の形式 (gpu.cu の KVQ)。0 は f16、1 は FP8。OCTO_KV (f16 か fp8) で決め、無ければ文脈長の上限が VRAM_CTX を超えるとき FP8。
-/// KV が主記憶にあるときは CPU が f16 で読むので f16
+/// global 層の KV を GPU に置くときのバイト数 (K と V の両方、全スロット分)
+fn kv_gpu_bytes(n_ctx: usize, bytes_per_pos: usize) -> usize {
+    (0..N_SLOT).filter(|&s| GLOBAL_LAYERS.contains(&phys(s))).count() * n_ctx * 2 * bytes_per_pos
+}
+
+/// 文脈が長く、VRAM に KV と最低限の expert の枠を置く余裕がないときだけ主記憶へ回す。
+/// 余裕があれば VRAM_CTX を超えても GPU に置く (CPU の注意は使わない)。
+fn need_host_kv(n_ctx: usize, has_mx_or_gg: bool, free: usize, bytes_per_pos: usize, reserved_bytes: usize) -> bool {
+    if n_ctx <= VRAM_CTX || !has_mx_or_gg {
+        return false;
+    }
+    free < kv_gpu_bytes(n_ctx, bytes_per_pos) + reserved_bytes + VRAM_MARGIN + KV_HEADROOM
+}
+
+/// global 層の KV の形式 (gpu.cu の KVQ)。0 は bf16、1 は FP8。OCTO_KV (bf16 か fp8) で決め、無ければ文脈長の上限が VRAM_CTX を超えるとき FP8。
+/// KV が主記憶にあるときは CPU が bf16 で読むので bf16。OCTO_KV=f16 は旧名として受け付ける。
 fn kv_format(n_ctx: usize, host_kv: bool) -> u32 {
     match std::env::var("OCTO_KV").as_deref() {
         _ if host_kv => 0,
         Ok("fp8") => 1,
-        Ok("f16") => 0,
+        Ok("bf16") | Ok("f16") => 0,
         Err(_) => (n_ctx > VRAM_CTX) as u32,
-        Ok(v) => panic!("OCTO_KV は f16 か fp8 ({v})"),
+        Ok(v) => panic!("OCTO_KV は bf16 か fp8 ({v})"),
     }
 }
 
@@ -1969,6 +2228,20 @@ fn mapped(bytes: usize) -> (P, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_stays_on_gpu_while_it_fits() {
+        let bytes = 1024; // FP8
+        let reserved = 100 * XSLOT;
+        let need = kv_gpu_bytes(16384, bytes) + reserved + VRAM_MARGIN + KV_HEADROOM;
+        assert!(!need_host_kv(16384, true, need, bytes, reserved));
+        assert!(need_host_kv(16384, true, need - 1, bytes, reserved));
+        // 短い文脈と、CPU expert のない形式 (SQ) は従来どおり常に GPU
+        assert!(!need_host_kv(VRAM_CTX, true, 0, bytes, reserved));
+        assert!(!need_host_kv(16384, false, 0, bytes, reserved));
+        // bf16 は FP8 の2倍の KV を要する
+        assert!(need_host_kv(16384, true, need, 2048, reserved));
+    }
 
     /// カーネルが NVRTC でコンパイルでき、KERNELS の名前がどれも gpu.cu にある (GPU がなくても確かめられる)
     #[test]
