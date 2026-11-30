@@ -3668,9 +3668,10 @@ __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab
     }
 }
 
-// 256 要素あたりの量子化ブロックのバイト数
+// 256 要素あたりの量子化ブロックのバイト数 (gguf.rs の tests::cuda_group_bytes と同期させる)
 __device__ __forceinline__ int gg_group_bytes(unsigned ty) {
-    if (ty == 19 || ty == 29) return 50;
+    if (ty == 19) return 50;
+    if (ty == 29) return 56; // IQ1_M は qs[32] + qh[16] + scales[8] = 56 バイト (IQ1_S の 50 ではない)
     if (ty == 16) return 66;
     if (ty == 17) return 74;
     if (ty == 22) return 82;
