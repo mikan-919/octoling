@@ -316,7 +316,7 @@ pub struct Gpu {
     hx: (P, usize),
     // 生成の入力 (x, 位置) と結果 (旗, 最大の位置, logits) を受け渡す主記憶。HIO_* の並び。転送エンジンを使わないので、枠への大きい転送の後ろで待たされない
     hio: (P, usize),
-    // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに HA バイト。文脈が VRAM_CTX 以下なら使わない
+    // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに HA バイト。KV が VRAM に載るなら使わない
     ha: (P, usize),
     host_seq: RefCell<Vec<HostEv>>, // 1トークンのグラフが CPU を待つ順番
     moe_seq: RefCell<Vec<usize>>,   // グラフを切った順番の MoE の層番号 (GPU カーネルの無い形式だけ)
@@ -345,6 +345,9 @@ const XDECAY: f32 = 0.95;
 const XFILLS: usize = 2;
 /// 枠を確保したあとに残す VRAM。Windows (WDDM) は VRAM が足りなくなると主記憶へ退避させ、何倍も遅くなる
 const VRAM_MARGIN: usize = 150 << 20;
+/// KV を GPU に置くか決めるときに見込む余裕。CUDA の確保の丸めやカーネルの読み込みで
+/// malloc の合計 (up.total) より消費が増えるので、この分を残してから KV を置く
+const KV_HEADROOM: usize = 1 << 30;
 
 // CPU との受け渡しの場所の並び (層ごと、バイト)。h と y は f32 x D、route は [n u32, 枠の番号 u64 (+8), 重み f32 x 8 (+16)]、旗は u32
 const HX: usize = 20480;
@@ -487,7 +490,7 @@ fn f4(n: usize) -> u64 {
 }
 
 impl Gpu {
-    /// n_ctx は文脈長の上限。VRAM_CTX より長ければ、global 層の KV を主記憶に置く
+    /// n_ctx は文脈長の上限。VRAM に余裕があれば、VRAM_CTX より長くても global 層の KV を GPU に置く
     pub fn new(mut cpu: Model, n_ctx: usize) -> Self {
         let ctx = CudaContext::new(0).expect("GPU を開けない");
         ctx.bind_to_thread().unwrap();
@@ -498,15 +501,13 @@ impl Gpu {
             (e.w13, e.s13, e.w2, e.s2) = (pin(e.w13), pin(e.s13), pin(e.w2), pin(e.s2));
         }
         let cpu: &'static Model = Box::leak(Box::new(cpu));
-        // SQ 形式は VRAM に余裕があるので、長い文脈の KV も VRAM に置く
-        let host_kv = n_ctx > VRAM_CTX && cpu.layers.iter().any(|l| l.experts.mx || l.experts.gg.is_some());
-        let kvq = kv_format(n_ctx, host_kv);
-        let kv_bytes = if kvq == 1 { 1024 } else { 2048 };
-        let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
         // 既定のストリームは CUDA Graph に記録できない
         let stream = ctx.new_stream().unwrap();
-        let module = ctx.load_module(ptx).unwrap();
-        let f = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
+        // KVQ はカーネルに焼き込まれる。まず希望の形式で読み込んでおき、VRAM の空きを正確に測れるようにする
+        let want_kvq = kv_format(n_ctx, false);
+        let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(want_kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
+        let mut module = ctx.load_module(ptx).unwrap();
+        let mut f = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
 
         let mut up = Uploader::new(&stream);
         let f32s = |v: &[f32], up: &mut Uploader| up.bytes(as_bytes(v));
@@ -594,25 +595,9 @@ impl Gpu {
                 }
             })
             .collect();
-        let slots: Vec<GSlot> = (0..N_SLOT)
-            .map(|s| {
-                let global = GLOBAL_LAYERS.contains(&phys(s));
-                let rows = if global { n_ctx } else { RING };
-                let ([kc, vc], host) = if global && host_kv {
-                    let [(kd, kh), (vd, vh)] = [0; 2].map(|_| mapped(rows * 1024 * 2));
-                    ([kd, vd], Some([kh, vh]))
-                } else {
-                    ([0; 2].map(|_| up.zeros(rows * if global { kv_bytes } else { 2048 })), None)
-                };
-                GSlot {
-                    kc,
-                    vc,
-                    host,
-                    hist: [1024, 1024, D, D].map(|ch| up.zeros(ch * 3 * 4)),
-                    seq: [1024, 1024, D, D].map(|ch| up.zeros(ch * (SPEC_T + 3) * 4)),
-                }
-            })
-            .collect();
+        // KV の置き場は VRAM の空きを見てから決めるので、まず hist/seq だけ確保する
+        let slot_hist: Vec<[P; 4]> = (0..N_SLOT).map(|_| [1024, 1024, D, D].map(|ch| up.zeros(ch * 3 * 4))).collect();
+        let slot_seq: Vec<[P; 4]> = (0..N_SLOT).map(|_| [1024, 1024, D, D].map(|ch| up.zeros(ch * (SPEC_T + 3) * 4))).collect();
         let small = Bufs::new(SPEC_T, false, false, |n| up.zeros(n));
         // SQ 形式は出力層を S6_K のまま計算するので、BF16 の出力層は VRAM に置かない (0.93 GB)
         let unembed_s6 = cpu.unembed_s6.map_or(0, |b| up.bytes(b));
@@ -629,13 +614,50 @@ impl Gpu {
         // 先頭の枠は prefill の置き場 (staging、2 * GROUP 枠) と prefill 用の作業領域を兼ねる
         let align = |n: usize| n.div_ceil(256) * 256;
         let mut big_bytes = 0;
-        Bufs::new(TMAX, host_kv, cpu.unembed_s6.is_some(), |n| {
+        // acc は主記憶の KV 用なので、ここでは多めに見積もる
+        Bufs::new(TMAX, true, cpu.unembed_s6.is_some(), |n| {
             big_bytes += align(n);
             0
         });
         let reserved = (2 * GROUP * XSLOT + big_bytes).div_ceil(XSLOT);
+
+        // KV の置き場を決める。文脈が長くても、VRAM に KV と最低限の expert の枠を置けるなら GPU に置く。
+        // 主記憶に回すなら CPU が bf16 で読むので、希望が FP8 の場合だけ KVQ を付け替える。
+        let want_bytes = if want_kvq == 1 { 1024 } else { 2048 };
         let (free, _) = result::mem_get_info().unwrap();
+        let has_mx_or_gg = cpu.layers.iter().any(|l| l.experts.mx || l.experts.gg.is_some());
+        let host = need_host_kv(n_ctx, has_mx_or_gg, free, want_bytes, reserved * XSLOT);
+        if host {
+            eprintln!(
+                "VRAM が足りないので global 層の KV は主記憶に置く (GPU なら {:.2} GB 必要、空き {:.2} GB)",
+                (kv_gpu_bytes(n_ctx, want_bytes) + reserved * XSLOT + VRAM_MARGIN + KV_HEADROOM) as f64 / 1e9,
+                free as f64 / 1e9
+            );
+        }
+        let kvq = kv_format(n_ctx, host);
+        let kv_bytes = if kvq == 1 { 1024 } else { 2048 };
+        if kvq != want_kvq {
+            // 主記憶の KV は CPU が bf16 で読むので KVQ を 0 に付け替える
+            let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
+            module = ctx.load_module(ptx).unwrap();
+            f = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
+        }
+
+        let slots: Vec<GSlot> = (0..N_SLOT)
+            .map(|s| {
+                let global = GLOBAL_LAYERS.contains(&phys(s));
+                let rows = if global { n_ctx } else { RING };
+                let ([kc, vc], host) = if global && host {
+                    let [(kd, kh), (vd, vh)] = [0; 2].map(|_| mapped(rows * 1024 * 2));
+                    ([kd, vd], Some([kh, vh]))
+                } else {
+                    ([0; 2].map(|_| up.zeros(rows * if global { kv_bytes } else { 2048 })), None)
+                };
+                GSlot { kc, vc, host, hist: slot_hist[s], seq: slot_seq[s] }
+            })
+            .collect();
         // MXFP8 の層がなければ (SQ 形式) 枠は要らず、prefill の作業領域の分だけとる
+        let (free, _) = result::mem_get_info().unwrap();
         let n_slots = if cpu.layers.iter().any(|l| l.experts.mx) {
             std::env::var("OCTO_EXPERT_SLOTS")
                 .map_or(free.saturating_sub(VRAM_MARGIN) / XSLOT, |s| s.parse().expect("OCTO_EXPERT_SLOTS は数"))
@@ -646,7 +668,7 @@ impl Gpu {
         let xbase = up.zeros(n_slots * XSLOT);
         let staging = [xbase, xbase + (GROUP * XSLOT) as u64];
         let mut at = xbase + (2 * GROUP * XSLOT) as u64;
-        let big = Bufs::new(TMAX, host_kv, cpu.unembed_s6.is_some(), |n| {
+        let big = Bufs::new(TMAX, host, cpu.unembed_s6.is_some(), |n| {
             let p = at;
             at += align(n) as u64;
             p
@@ -654,12 +676,8 @@ impl Gpu {
         let tab: Vec<u64> = slots.iter().flat_map(|s: &GSlot| (0..4).flat_map(move |k| [s.seq[k], s.hist[k], [1024, 1024, D, D][k] as u64])).collect();
         let rewind_tab = up.bytes(as_bytes(&tab));
         let (free, _) = result::mem_get_info().unwrap();
-        eprintln!(
-            "GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {})。残り {:.2} GB",
-            up.total as f64 / 1e9,
-            ["bf16", "FP8"][kvq as usize],
-            free as f64 / 1e9
-        );
+        let kv_where = if host { "主記憶 (bf16)".to_string() } else { format!("GPU ({})", ["bf16", "FP8"][kvq as usize]) };
+        eprintln!("GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {kv_where})。残り {:.2} GB", up.total as f64 / 1e9, free as f64 / 1e9);
         let ev = || ctx.new_event(None).unwrap();
         Self {
             cpu,
@@ -680,7 +698,7 @@ impl Gpu {
             fill_done: ev(),
             hx: mapped(N_LAYER * HX),
             hio: mapped(HIO_LOGITS + VOCAB * 4),
-            ha: if host_kv { mapped(N_SLOT * HA) } else { (0, 0) },
+            ha: if host { mapped(N_SLOT * HA) } else { (0, 0) },
             host_seq: RefCell::new(vec![]),
             moe_seq: RefCell::new(vec![]),
             token_done: ev(),
@@ -2134,6 +2152,20 @@ impl Drafter {
     }
 }
 
+/// global 層の KV を GPU に置くときのバイト数 (K と V の両方、全スロット分)
+fn kv_gpu_bytes(n_ctx: usize, bytes_per_pos: usize) -> usize {
+    (0..N_SLOT).filter(|&s| GLOBAL_LAYERS.contains(&phys(s))).count() * n_ctx * 2 * bytes_per_pos
+}
+
+/// 文脈が長く、VRAM に KV と最低限の expert の枠を置く余裕がないときだけ主記憶へ回す。
+/// 余裕があれば VRAM_CTX を超えても GPU に置く (CPU の注意は使わない)。
+fn need_host_kv(n_ctx: usize, has_mx_or_gg: bool, free: usize, bytes_per_pos: usize, reserved_bytes: usize) -> bool {
+    if n_ctx <= VRAM_CTX || !has_mx_or_gg {
+        return false;
+    }
+    free < kv_gpu_bytes(n_ctx, bytes_per_pos) + reserved_bytes + VRAM_MARGIN + KV_HEADROOM
+}
+
 /// global 層の KV の形式 (gpu.cu の KVQ)。0 は bf16、1 は FP8。OCTO_KV (bf16 か fp8) で決め、無ければ文脈長の上限が VRAM_CTX を超えるとき FP8。
 /// KV が主記憶にあるときは CPU が bf16 で読むので bf16。OCTO_KV=f16 は旧名として受け付ける。
 fn kv_format(n_ctx: usize, host_kv: bool) -> u32 {
@@ -2164,6 +2196,20 @@ fn mapped(bytes: usize) -> (P, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_stays_on_gpu_while_it_fits() {
+        let bytes = 1024; // FP8
+        let reserved = 100 * XSLOT;
+        let need = kv_gpu_bytes(16384, bytes) + reserved + VRAM_MARGIN + KV_HEADROOM;
+        assert!(!need_host_kv(16384, true, need, bytes, reserved));
+        assert!(need_host_kv(16384, true, need - 1, bytes, reserved));
+        // 短い文脈と、CPU expert のない形式 (SQ) は従来どおり常に GPU
+        assert!(!need_host_kv(VRAM_CTX, true, 0, bytes, reserved));
+        assert!(!need_host_kv(16384, false, 0, bytes, reserved));
+        // bf16 は FP8 の2倍の KV を要する
+        assert!(need_host_kv(16384, true, need, 2048, reserved));
+    }
 
     /// カーネルが NVRTC でコンパイルでき、KERNELS の名前がどれも gpu.cu にある (GPU がなくても確かめられる)
     #[test]
