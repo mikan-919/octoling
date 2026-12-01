@@ -3239,10 +3239,17 @@ mod tests {
         }
     }
 
+    /// GPU の無い CI 環境 (AVX-512 のみのランナー) ではスキップできるよう CUDA 初期化を保護する
+    fn try_cuda() -> Option<Arc<CudaContext>> {
+        std::panic::catch_unwind(|| CudaContext::new(0)).ok()?.ok()
+    }
+
     #[test]
     fn planar_gpu_matches_cpu() {
         use crate::gguf::{decode_row, gpu_tables, repack_planar};
-        let ctx = CudaContext::new(0).unwrap();
+        let Some(ctx) = try_cuda() else {
+            return;
+        };
         ctx.bind_to_thread().unwrap();
         let stream = ctx.new_stream().unwrap();
         let ptx = compile_ptx_with_opts(include_str!("gpu.cu").replace("CTRL_SCALE", "1.0f"), cuda_opts(0)).unwrap();
@@ -3390,7 +3397,9 @@ mod tests {
 
     #[test]
     fn multi_stream_kernels_match_single_stream() {
-        let ctx = CudaContext::new(0).unwrap();
+        let Some(ctx) = try_cuda() else {
+            return;
+        };
         ctx.bind_to_thread().unwrap();
         let stream = ctx.new_stream().unwrap();
         let mut seed = 0x1234_5678_9abc_def0u64;
@@ -3588,7 +3597,7 @@ mod tests {
     #[test]
     fn qsa_indexer_gpu_matches_cpu() {
         use crate::qsa::{BLK_SZ, D_IDX, H_IDX, MAGIC, QsaConfig, QsaCpuLayerState, QsaIndexer, VERSION, f16_to_f32, f32_to_f16};
-        let Ok(Ok(ctx)) = std::panic::catch_unwind(|| CudaContext::new(0)) else {
+        let Some(ctx) = try_cuda() else {
             return;
         };
         ctx.bind_to_thread().unwrap();
@@ -3774,7 +3783,7 @@ mod tests {
 
     #[test]
     fn qsa_sparse_attention_kernels_match_cpu() {
-        let Ok(Ok(ctx)) = std::panic::catch_unwind(|| CudaContext::new(0)) else {
+        let Some(ctx) = try_cuda() else {
             return;
         };
         ctx.bind_to_thread().unwrap();
