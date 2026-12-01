@@ -807,11 +807,13 @@ impl Gpu {
         }
     }
 
-    /// 出力層: y[t] = unembed x[t] (語彙 201024 行)。SQ 形式は S6_K のまま SPEC_T トークンずつ、GGUF の IQ4_XS はそのまま 1 トークンずつ計算する
+    /// 出力層: y[t] = unembed x[t] (語彙 201024 行)。SQ 形式の S6_K と GGUF の IQ4_XS は、そのまま SPEC_T トークンずつ計算する
     pub(crate) fn logits(&self, x: P, y: P, t: usize) {
         if self.unembed_iq4xs != 0 {
-            for t0 in 0..t {
-                k!(self, "mv_iq4xs", (201024 * 32usize).div_ceil(256), 256, 0; self.unembed_iq4xs, self.gg_tab, x + f4(t0 * D), y + f4(t0 * 201024), 201024i32);
+            // mv_iq4xs は 1 回に 8 トークンまで
+            for t0 in (0..t).step_by(SPEC_T) {
+                let n = SPEC_T.min(t - t0) as i32;
+                k!(self, "mv_iq4xs", (201024 * 32usize).div_ceil(256), 256, 0; self.unembed_iq4xs, self.gg_tab, x + f4(t0 * D), y + f4(t0 * 201024), 201024i32, n);
             }
             return;
         }

@@ -4122,8 +4122,8 @@ extern "C" __global__ void moe_down_gg_mma(const u8* w2, const u8* tab, unsigned
 // レーン i の 8 要素 (i * 8 から) は、組 ib = i / 4 の qs[ib * 16 + (i & 1) * 8 ..] の 8 バイトの、i & 2 なら上位の 4bit
 #define IQ4XS_ROW (D / 256 * 136)
 
-// y[r] = sum_c W[r][c] x[c] (T = 1)。1 ワープが 1 行
-extern "C" __global__ void mv_iq4xs(const u8* __restrict__ w, const u8* __restrict__ tab, const float* __restrict__ x, float* __restrict__ y, int rows) {
+// y[t][r] = sum_c W[r][c] x[t][c] (T <= 8)。1 ワープが 1 行で、行を 1 回 dequant して T トークンに掛ける
+extern "C" __global__ void mv_iq4xs(const u8* __restrict__ w, const u8* __restrict__ tab, const float* __restrict__ x, float* __restrict__ y, int rows, int T) {
     __shared__ float kv[16];
     if (threadIdx.x < 16) kv[threadIdx.x] = (float)(signed char)tab[GG_IQ4NL + threadIdx.x];
     __syncthreads();
@@ -4131,20 +4131,28 @@ extern "C" __global__ void mv_iq4xs(const u8* __restrict__ w, const u8* __restri
     PDL();
     if (row >= rows) return;
     const u8* p0 = w + (size_t)row * IQ4XS_ROW;
-    float acc = 0.f;
+    float acc[8] = {};
     #pragma unroll
     for (int g = 0; g < D / 256; g++) {
         const u8* p = p0 + g * 136;
         int ls = ((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((gg_u16(p + 2) >> (2 * ib)) & 3) << 4);
         float dl = h2f((half_t)gg_u16(p)) * (float)(ls - 32);
         uint2 b = *(const uint2*)(p + 8 + ib * 16 + (lane & 1) * 8);
-        float4 x0 = *(const float4*)(x + g * 256 + lane * 8), x1 = *(const float4*)(x + g * 256 + lane * 8 + 4);
-        float s = kv[(b.x >> sh) & 15] * x0.x + kv[(b.x >> (8 + sh)) & 15] * x0.y + kv[(b.x >> (16 + sh)) & 15] * x0.z + kv[(b.x >> (24 + sh)) & 15] * x0.w
-                + kv[(b.y >> sh) & 15] * x1.x + kv[(b.y >> (8 + sh)) & 15] * x1.y + kv[(b.y >> (16 + sh)) & 15] * x1.z + kv[(b.y >> (24 + sh)) & 15] * x1.w;
-        acc += dl * s;
+        float v[8];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) v[k] = kv[((k < 4 ? b.x : b.y) >> (8 * (k & 3) + sh)) & 15];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= T) break;
+            acc[j] += dl * gg_dot8(v, x + (size_t)j * D + g * 256 + lane * 8);
+        }
     }
-    acc = warp_sum(acc);
-    if (lane == 0) y[row] = acc;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        if (j >= T) break;
+        float s = warp_sum(acc[j]);
+        if (lane == 0) y[(size_t)j * rows + row] = s;
+    }
 }
 
 // 行 r0 + blockIdx.x を BF16 にして out[blockIdx.x] に書く (下書きモデルが出力層を行列積で読むため)
