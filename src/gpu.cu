@@ -4144,36 +4144,48 @@ extern "C" __global__ void moe_down_gg_mma(const u8* w2, const u8* tab, unsigned
 // レーン i の 8 要素 (i * 8 から) は、組 ib = i / 4 の qs[ib * 16 + (i & 1) * 8 ..] の 8 バイトの、i & 2 なら上位の 4bit
 #define IQ4XS_ROW (D / 256 * 136)
 
-// y[t][r] = sum_c W[r][c] x[t][c] (T <= 8)。1 ワープが 1 行で、行を 1 回 dequant して T トークンに掛ける
+// y[t][r] = sum_c W[r][c] x[t][c] (T <= 8)。1 ワープが IQ4XS_R 行を受け持ち、各行を 1 回 dequant して T トークンに掛ける。
+// x の読み込みを IQ4XS_R 行で共有する (1 行ずつだと T が大きいとき x を L1 から読む量で律速する)。rows は IQ4XS_R の倍数
+#define IQ4XS_R 4
 extern "C" __global__ void mv_iq4xs(const u8* __restrict__ w, const u8* __restrict__ tab, const float* __restrict__ x, float* __restrict__ y, int rows, int T) {
     __shared__ float kv[16];
     if (threadIdx.x < 16) kv[threadIdx.x] = (float)(signed char)tab[GG_IQ4NL + threadIdx.x];
     __syncthreads();
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31, ib = lane >> 2, sh = (lane & 2) * 2;
+    int row0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * IQ4XS_R, lane = threadIdx.x & 31, ib = lane >> 2, sh = (lane & 2) * 2;
     PDL();
-    if (row >= rows) return;
-    const u8* p0 = w + (size_t)row * IQ4XS_ROW;
-    float acc[8] = {};
+    if (row0 >= rows) return;
+    const u8* p0 = w + (size_t)row0 * IQ4XS_ROW;
+    float acc[8][IQ4XS_R] = {};
     #pragma unroll
     for (int g = 0; g < D / 256; g++) {
-        const u8* p = p0 + g * 136;
-        int ls = ((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((gg_a16(p + 2) >> (2 * ib)) & 3) << 4);
-        float dl = h2f((half_t)gg_a16(p)) * (float)(ls - 32);
-        uint2 b = *(const uint2*)(p + 8 + ib * 16 + (lane & 1) * 8);
-        float v[8];
+        float v[IQ4XS_R][8], dl[IQ4XS_R];
         #pragma unroll
-        for (int k = 0; k < 8; k++) v[k] = kv[((k < 4 ? b.x : b.y) >> (8 * (k & 3) + sh)) & 15];
+        for (int r = 0; r < IQ4XS_R; r++) {
+            const u8* p = p0 + (size_t)r * IQ4XS_ROW + g * 136;
+            int ls = ((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((gg_a16(p + 2) >> (2 * ib)) & 3) << 4);
+            dl[r] = h2f((half_t)gg_a16(p)) * (float)(ls - 32);
+            uint2 b = *(const uint2*)(p + 8 + ib * 16 + (lane & 1) * 8);
+            #pragma unroll
+            for (int k = 0; k < 8; k++) v[r][k] = kv[((k < 4 ? b.x : b.y) >> (8 * (k & 3) + sh)) & 15];
+        }
         #pragma unroll
         for (int j = 0; j < 8; j++) {
             if (j >= T) break;
-            acc[j] += dl * gg_dot8(v, x + (size_t)j * D + g * 256 + lane * 8);
+            __align__(16) float xv[8];
+            *(float4*)xv = *(const float4*)(x + (size_t)j * D + g * 256 + lane * 8);
+            *(float4*)(xv + 4) = *(const float4*)(x + (size_t)j * D + g * 256 + lane * 8 + 4);
+            #pragma unroll
+            for (int r = 0; r < IQ4XS_R; r++) acc[j][r] += dl[r] * gg_dot8(v[r], xv);
         }
     }
     #pragma unroll
     for (int j = 0; j < 8; j++) {
         if (j >= T) break;
-        float s = warp_sum(acc[j]);
-        if (lane == 0) y[(size_t)j * rows + row] = s;
+        #pragma unroll
+        for (int r = 0; r < IQ4XS_R; r++) {
+            float s = warp_sum(acc[j][r]);
+            if (lane == 0) y[(size_t)j * rows + row0 + r] = s;
+        }
     }
 }
 
