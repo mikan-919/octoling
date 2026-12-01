@@ -193,6 +193,22 @@ hf download thinkingmachines/Inkling-2-Mini --local-dir models/official
 
 If the directory has `model-00001-of-00001.safetensors`, the official weights are loaded; otherwise a `.gguf` file, and otherwise a `.strata` file. Vision weights are not used.
 
+### QSA Indexer (`QSAW` v1, long-context sparse attention)
+
+With the Qwen Sparse Attention (QSA) indexer weights from [tamanekokoro/Inkling-2-Mini-QSA-Indexer](https://huggingface.co/tamanekokoro/Inkling-2-Mini-QSA-Indexer) (`inkling2-qsa-indexer-v3.bin`, 22.5 MiB, `QSAW` v1), all 8 full-attention virtual layers (`vl = 5, 11, 17, 23, 29, 35, 41, 47`) score 4-token KV blocks and restrict attention to the sink tokens, local window, and top-scoring remote blocks (default budget 4,096 tokens). It works with SQ-10, GGUF, and official weights across `serve`, `chat`, and `bench`.
+
+```sh
+hf download tamanekokoro/Inkling-2-Mini-QSA-Indexer --include "inkling2-qsa-indexer-v3.bin" --local-dir models/qsa
+```
+
+Pass `--qsa-indexer` (or `OCTO_QSA`) pointing to the file or directory, or place the `.bin` file inside the model directory for automatic `QSAW` detection (`OCTO_QSA=0` disables auto-detection). Budgets can be tuned with `--qsa-budget` / `OCTO_QSA_BUDGET` (default 4096), `--qsa-local` / `OCTO_QSA_LOCAL` (default 256), and `--qsa-sink` / `OCTO_QSA_SINK` (default 16).
+
+```sh
+OCTO_CTX=65536 ./target/release/octoling bench models/sq10 @prompt.txt 128 \
+  --qsa-indexer models/qsa/inkling2-qsa-indexer-v3.bin \
+  --qsa-budget 4096 --qsa-local 256 --qsa-sink 16
+```
+
 ## Usage
 
 Running `octoling` with no arguments prints the usage.

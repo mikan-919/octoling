@@ -94,6 +94,8 @@ pub struct Model {
     pub(crate) unembed_iq4xs: Option<&'static [u8]>,
     pub(crate) output_query: &'static [f32],
     pub(crate) layers: Vec<Layer>,
+    /// Qwen Sparse Attention (QSA Indexer)。指定時または重みディレクトリに QSAW v1 があるときに使う
+    pub(crate) qsa: Option<&'static crate::qsa::QsaIndexer>,
 }
 
 #[derive(Default, Clone)]
@@ -101,6 +103,7 @@ struct Slot {
     k: Vec<f32>, // [pos, N_KV*HD]
     v: Vec<f32>,
     hist: [Vec<[f32; 3]>; 4], // k, v, attn 出力, mlp 出力 の直前3トークン分の入力
+    qsa: crate::qsa::QsaCpuLayerState,
 }
 
 pub struct State {
@@ -219,6 +222,24 @@ fn gguf_tensor(g: &'static crate::gguf::Gguf, name: &str, dtype: &str, shape: &[
     }
 }
 
+fn load_qsa(dir: &std::path::Path, qsa_override: Option<&std::path::Path>, cfg: crate::qsa::QsaConfig) -> Option<&'static crate::qsa::QsaIndexer> {
+    if let Some(p) = qsa_override {
+        let q = crate::qsa::QsaIndexer::open(p, cfg).unwrap_or_else(|e| panic!("{e}"));
+        return Some(Box::leak(Box::new(q)));
+    }
+    if let Ok(v) = std::env::var("OCTO_QSA") {
+        let trimmed = v.trim();
+        if trimmed.is_empty() || matches!(trimmed, "0" | "off" | "none" | "false" | "OFF" | "NONE" | "FALSE") {
+            return None;
+        }
+        let q = crate::qsa::QsaIndexer::open(std::path::Path::new(trimmed), cfg).unwrap_or_else(|e| panic!("{e}"));
+        return Some(Box::leak(Box::new(q)));
+    }
+    let found = crate::qsa::find_in_dir(dir)?;
+    let q = crate::qsa::QsaIndexer::open(&found, cfg).unwrap_or_else(|e| panic!("{e}"));
+    Some(Box::leak(Box::new(q)))
+}
+
 impl Model {
     pub fn load(st: SafeTensors) -> Self {
         let st: &'static SafeTensors = Box::leak(Box::new(st));
@@ -268,8 +289,25 @@ impl Model {
         Self::build(&get, &experts, &|_| None, None, None)
     }
 
-    /// dir の公式の重み (safetensors)、GSQ-RCO GGUF、または .strata を読む
+    /// dir の公式の重み (safetensors)、GSQ-RCO GGUF、または .strata を読む。
+    /// `OCTO_QSA` が指定されていればその `QSAW` v1 を、`OCTO_QSA` 未指定なら `dir` 内の `QSAW` v1 を自動検出して読み込む (`OCTO_QSA=0` で無効化)
     pub fn open(dir: &std::path::Path) -> Self {
+        Self::open_with_qsa(dir, None, crate::qsa::QsaConfig::from_env())
+    }
+
+    /// `open` に加えて QSA Indexer のパスと設定を明示指定して開く。
+    /// `qsa_override` が `Some(path)` なら環境変数より優先してそのパスを読む (`None` なら `OCTO_QSA` 環境変数 → `dir` 自動検出の順)。
+    pub fn open_with_qsa(dir: &std::path::Path, qsa_override: Option<&std::path::Path>, qsa_cfg: crate::qsa::QsaConfig) -> Self {
+        let mut m = Self::open_weights(dir);
+        m.qsa = load_qsa(dir, qsa_override, qsa_cfg);
+        m
+    }
+
+    pub fn qsa(&self) -> Option<&'static crate::qsa::QsaIndexer> {
+        self.qsa
+    }
+
+    fn open_weights(dir: &std::path::Path) -> Self {
         let st = dir.join("model-00001-of-00001.safetensors");
         if st.exists() {
             return Self::load(SafeTensors::open(st).expect("重みを開けない"));
@@ -427,6 +465,7 @@ impl Model {
             unembed_iq4xs: None,
             output_query: f32s("model.llm.attn_res.output_query", &[D]),
             layers,
+            qsa: None,
         }
     }
 
@@ -437,7 +476,7 @@ impl Model {
         rmsnorm(&mut x, Some(self.embed_norm));
         let mut blocks: Vec<Vec<f32>> = vec![];
         for il in 0..CORE.0 {
-            x = self.layer(il, il, &mut st.slots[il], pos, x, &mut blocks, None);
+            x = self.layer(il, il, il, &mut st.slots[il], pos, x, &mut blocks, None);
             trace(il, &x);
         }
         let prelude = x.clone();
@@ -452,12 +491,12 @@ impl Model {
             for ip in CORE.0..CORE.1 {
                 let slot = if pass == 0 { ip } else { N_LAYER + (pass - 1) * (CORE.1 - CORE.0) + ip - CORE.0 };
                 let msgs = (pass > 0).then(|| mix(&bank, self.layers[ip].msg_query.as_ref().unwrap()));
-                x = self.layer(ip, ip, &mut st.slots[slot], pos, x, &mut blocks, msgs.as_deref());
+                x = self.layer(ip, ip, slot, &mut st.slots[slot], pos, x, &mut blocks, msgs.as_deref());
                 trace(slot, &x);
             }
         }
         for il in CORE.1..N_LAYER {
-            x = self.layer(il, il, &mut st.slots[il], pos, x, &mut blocks, None);
+            x = self.layer(il, il, il, &mut st.slots[il], pos, x, &mut blocks, None);
             trace(il, &x);
         }
         blocks.push(x);
@@ -473,7 +512,17 @@ impl Model {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer(&self, il: usize, ip: usize, slot: &mut Slot, pos: usize, cur: Vec<f32>, blocks: &mut Vec<Vec<f32>>, msgs: Option<&[Vec<f32>]>) -> Vec<f32> {
+    fn layer(
+        &self,
+        il: usize,
+        ip: usize,
+        slot_idx: usize,
+        slot: &mut Slot,
+        pos: usize,
+        cur: Vec<f32>,
+        blocks: &mut Vec<Vec<f32>>,
+        msgs: Option<&[Vec<f32>]>,
+    ) -> Vec<f32> {
         let l = &self.layers[il];
         let mut inputs = [cur.clone(), cur.clone(), cur.clone()];
         if let Some(q) = l.attn_query {
@@ -535,6 +584,27 @@ impl Model {
 
         let n = pos + 1;
         let first = if l.global { 0 } else { n.saturating_sub(EXTENT) };
+        let qsa_positions: Option<Vec<usize>> = if l.global
+            && let Some(qsa) = self.qsa
+            && let Some(fidx) = qsa.full_idx(slot_idx)
+        {
+            qsa.update_k_cpu(fidx, &mut slot.qsa, pos, xk);
+            qsa.select_blocks_cpu(fidx, &slot.qsa, pos, xq).map(|blks| {
+                let n_full_blk = n / qsa.blk_sz;
+                let mut js = Vec::with_capacity(blks.len() * qsa.blk_sz + (n - n_full_blk * qsa.blk_sz));
+                for b in blks {
+                    for sub in 0..qsa.blk_sz {
+                        js.push(b * qsa.blk_sz + sub);
+                    }
+                }
+                for j in n_full_blk * qsa.blk_sz..n {
+                    js.push(j);
+                }
+                js
+            })
+        } else {
+            None
+        };
         let rel_proj = bf_vec(l.rel_proj);
         let scale = 1.0 / (HD as f32).sqrt();
         let mut o = vec![0.0; N_HEAD * HD];
@@ -545,8 +615,17 @@ impl Model {
             // 距離 d の相対位置バイアス。d >= EXTENT は 0
             // GGUF の attn_rel_bias.weight は [N_REL, EXTENT] (ne0=N_REL) なので d が外側
             let rel: Vec<f32> = (0..EXTENT).map(|d| (0..N_REL).map(|i| rh[i] * rel_proj[d * N_REL + i]).sum()).collect();
-            let s: Vec<f32> = (first..n)
-                .map(|j| {
+            let dense_js;
+            let js: &[usize] = match &qsa_positions {
+                Some(v) => v,
+                None => {
+                    dense_js = (first..n).collect::<Vec<_>>();
+                    &dense_js
+                }
+            };
+            let s: Vec<f32> = js
+                .iter()
+                .map(|&j| {
                     let kj = &slot.k[(j * N_KV + kvh) * HD..][..HD];
                     let d = pos - j;
                     dot(qh, kj) * scale + if d < EXTENT { rel[d] } else { 0.0 }
@@ -555,7 +634,7 @@ impl Model {
             // sink のロジットは sinks[h]、値はゼロベクトル
             let m = s.iter().copied().fold(sinks[h], f32::max);
             let mut denom = (sinks[h] - m).exp();
-            for (j, &sj) in (first..n).zip(&s) {
+            for (&j, &sj) in js.iter().zip(&s) {
                 let p = (sj - m).exp();
                 denom += p;
                 let vj = &slot.v[(j * N_KV + kvh) * HD..][..HD];

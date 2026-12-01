@@ -19,6 +19,7 @@ const HEADER_BYTES: usize = 8 + 8 + 4 + 4 + 8 + 4 + 8; // 44B
 const IO_BUF: usize = 1 << 20;
 const FLAG_HEAD: u32 = 1 << 0;
 const FLAG_DRAFT: u32 = 1 << 1;
+const FLAG_QSA: u32 = 1 << 2;
 /// SSD 読み込みコスト (SWA リング含む ~250MB) を回収できる最小トークン利得
 const DEFAULT_SSD_MIN_GAIN: usize = 64;
 
@@ -433,7 +434,8 @@ fn write_snap_file(path: &Path, sig: u64, snap: &KvSnap) -> std::io::Result<u64>
     let res = (|| -> std::io::Result<u64> {
         let f = File::create(&tmp)?;
         let mut w = BufWriter::with_capacity(IO_BUF, f);
-        let flags = (if snap.head { FLAG_HEAD } else { 0 }) | (if snap.has_draft { FLAG_DRAFT } else { 0 });
+        let has_qsa = !snap.qsa_k.is_empty();
+        let flags = (if snap.head { FLAG_HEAD } else { 0 }) | (if snap.has_draft { FLAG_DRAFT } else { 0 }) | (if has_qsa { FLAG_QSA } else { 0 });
         let n_tokens = snap.tokens.len() as u32;
         let fixed_len = snap.fixed.len() as u64;
         let n_rows = snap.rows.len() as u32;
@@ -455,10 +457,24 @@ fn write_snap_file(path: &Path, sig: u64, snap: &KvSnap) -> std::io::Result<u64>
         for r in &snap.rows {
             w.write_all(r)?;
         }
+        let mut extra = 0u64;
+        if has_qsa {
+            let n_qsa = snap.qsa_k.len() as u32;
+            let qsa_len = snap.qsa_k[0].len() as u64;
+            for q in &snap.qsa_k {
+                debug_assert_eq!(q.len() as u64, qsa_len);
+            }
+            w.write_all(&n_qsa.to_le_bytes())?;
+            w.write_all(&qsa_len.to_le_bytes())?;
+            for q in &snap.qsa_k {
+                w.write_all(q)?;
+            }
+            extra = 12 + n_qsa as u64 * qsa_len;
+        }
         w.flush()?;
         drop(w);
         fs::rename(&tmp, path)?;
-        Ok(HEADER_BYTES as u64 + n_tokens as u64 * 4 + fixed_len + n_rows as u64 * row_len)
+        Ok(HEADER_BYTES as u64 + n_tokens as u64 * 4 + fixed_len + n_rows as u64 * row_len + extra)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -469,10 +485,12 @@ fn write_snap_file(path: &Path, sig: u64, snap: &KvSnap) -> std::io::Result<u64>
 struct ParsedHeader {
     head: bool,
     has_draft: bool,
+    has_qsa: bool,
     n_tokens: usize,
     fixed_len: usize,
     n_rows: usize,
     row_len: usize,
+    base_bytes: u64,
     total_bytes: u64,
 }
 
@@ -485,18 +503,36 @@ fn parse_header_buf(buf: &[u8; HEADER_BYTES], expected_sig: u64, file_len: u64) 
         return None;
     }
     let flags = u32::from_le_bytes(buf[16..20].try_into().ok()?);
+    let has_qsa = flags & FLAG_QSA != 0;
     let n_tokens = u32::from_le_bytes(buf[20..24].try_into().ok()?) as usize;
     let fixed_len = u64::from_le_bytes(buf[24..32].try_into().ok()?) as usize;
     let n_rows = u32::from_le_bytes(buf[32..36].try_into().ok()?) as usize;
     let row_len = u64::from_le_bytes(buf[36..44].try_into().ok()?) as usize;
-    let expected_len = (HEADER_BYTES as u64)
+    let base_bytes = (HEADER_BYTES as u64)
         .checked_add((n_tokens as u64).checked_mul(4)?)?
         .checked_add(fixed_len as u64)?
         .checked_add((n_rows as u64).checked_mul(row_len as u64)?)?;
-    if file_len != expected_len || n_tokens == 0 {
+    if n_tokens == 0 {
         return None;
     }
-    Some(ParsedHeader { head: flags & FLAG_HEAD != 0, has_draft: flags & FLAG_DRAFT != 0, n_tokens, fixed_len, n_rows, row_len, total_bytes: expected_len })
+    if has_qsa {
+        if file_len < base_bytes.checked_add(12)? {
+            return None;
+        }
+    } else if file_len != base_bytes {
+        return None;
+    }
+    Some(ParsedHeader {
+        head: flags & FLAG_HEAD != 0,
+        has_draft: flags & FLAG_DRAFT != 0,
+        has_qsa,
+        n_tokens,
+        fixed_len,
+        n_rows,
+        row_len,
+        base_bytes,
+        total_bytes: file_len,
+    })
 }
 
 fn read_header(path: &Path, expected_sig: u64) -> Option<DiskEntry> {
@@ -530,7 +566,24 @@ fn read_snap_file(path: &Path, expected_sig: u64) -> Option<KvSnap> {
         r.read_exact(&mut row).ok()?;
         rows.push(row);
     }
-    Some(KvSnap { tokens, head: h.head, has_draft: h.has_draft, fixed, rows })
+    let mut qsa_k = Vec::new();
+    if h.has_qsa {
+        let mut qhdr = [0u8; 12];
+        r.read_exact(&mut qhdr).ok()?;
+        let n_qsa = u32::from_le_bytes(qhdr[0..4].try_into().ok()?) as usize;
+        let qsa_len = u64::from_le_bytes(qhdr[4..12].try_into().ok()?) as usize;
+        let expected = h.base_bytes.checked_add(12)?.checked_add((n_qsa as u64).checked_mul(qsa_len as u64)?)?;
+        if file_len != expected {
+            return None;
+        }
+        qsa_k.reserve(n_qsa);
+        for _ in 0..n_qsa {
+            let mut q = vec![0u8; qsa_len];
+            r.read_exact(&mut q).ok()?;
+            qsa_k.push(q);
+        }
+    }
+    Some(KvSnap { tokens, head: h.head, has_draft: h.has_draft, fixed, rows, qsa_k })
 }
 
 #[cfg(test)]
@@ -541,7 +594,7 @@ mod tests {
     fn dummy_snap(tokens: Vec<u32>, fixed_bytes: usize, row_bytes: usize, head: bool, has_draft: bool) -> KvSnap {
         let fixed: Vec<u8> = (0..fixed_bytes).map(|i| (i * 13 + tokens[0] as usize) as u8).collect();
         let rows: Vec<Vec<u8>> = (0..4).map(|r| (0..row_bytes).map(|i| (i * 7 + r + tokens.len()) as u8).collect()).collect();
-        KvSnap { tokens, head, has_draft, fixed, rows }
+        KvSnap { tokens, head, has_draft, fixed, rows, qsa_k: Vec::new() }
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -636,6 +689,24 @@ mod tests {
         drop(p2);
         assert!(!path2.exists(), "Drop 時に一時ファイルが削除される");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrip_snap_with_qsa_k() {
+        let dir = temp_dir("qsa");
+        fs::create_dir_all(&dir).unwrap();
+        let sig = 0x5153_4157_0000_0001;
+        let mut snap = dummy_snap((1..=80).collect(), 256, 64, true, false);
+        snap.qsa_k = (0..8).map(|l| (0..20 * 256).map(|i| ((i * 11 + l * 3) & 0xff) as u8).collect()).collect();
+        let path = dir.join("qsa.kv");
+        let written = write_snap_file(&path, sig, &snap).unwrap();
+        assert_eq!(written, fs::metadata(&path).unwrap().len());
+        let got = read_snap_file(&path, sig).expect("QSA 付きスナップショットを復元できる");
+        assert_eq!(got.tokens, snap.tokens);
+        assert_eq!(got.fixed, snap.fixed);
+        assert_eq!(got.rows, snap.rows);
+        assert_eq!(got.qsa_k, snap.qsa_k);
         let _ = fs::remove_dir_all(&dir);
     }
 }
