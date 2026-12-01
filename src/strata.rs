@@ -142,7 +142,8 @@ impl Pack {
         Ok(Self { sec1: sec(1)?, sec4, trunk, dir })
     }
 
-    /// 名前のテンソル (列は D) が S6_K なら、GPU 向けに並べ直したもの [下位4ビット rows * D/2][上位2ビット rows * D/4][64 要素ごとのスケール D * u / 255 (f32) rows * D/64] を返す
+    /// 名前のテンソル (列は D) が S6_K なら、GPU 向けに 32 行タイル (57024 B/タイル) に並べ直したものを返す。
+    /// 各タイル: [lo 32*1152][hi 32*576][u 36*32 (u8)][d 9*32 (f16)]。f32 に広げず可逆で -18.1 MB
     pub(crate) fn s6(&self, name: &str) -> Option<&'static [u8]> {
         let t = self.trunk.get(name)?;
         if t.fmt != "S6_K" {
@@ -150,21 +151,26 @@ impl Pack {
         }
         let raw = &self.sec1[t.off..t.off + t.bytes];
         let rows = t.shape[0];
-        let mut out = vec![0u8; rows * (D / 2 + D / 4 + D / 64 * 4)];
-        let (lo, rest) = out.split_at_mut(rows * D / 2);
-        let (hi, sc) = rest.split_at_mut(rows * D / 4);
-        let (lo, hi, sc) = (lo.as_mut_ptr() as usize, hi.as_mut_ptr() as usize, sc.as_mut_ptr() as usize);
-        crate::pool::run(rows.div_ceil(256), &|c| {
-            for r in c * 256..(c * 256 + 256).min(rows) {
-                for s in 0..SB_REC {
-                    let b = &raw[(r * SB_REC + s) * sb_bytes(6)..][..sb_bytes(6)];
-                    let d = f16(u16::from_le_bytes([b[0], b[1]]));
-                    // SAFETY: 行ごとに重ならない範囲に書く
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(b[6..].as_ptr(), (lo + r * D / 2 + s * 128) as *mut u8, 128);
-                        std::ptr::copy_nonoverlapping(b[134..].as_ptr(), (hi + r * D / 4 + s * 64) as *mut u8, 64);
-                        for g in 0..4 {
-                            *((sc + (r * D / 64 + s * 4 + g) * 4) as *mut f32) = d * b[2 + g] as f32 / 255.0;
+        assert!(rows.is_multiple_of(32), "S6_K の行数は 32 の倍数");
+        const TILE: usize = 32 * (D / 2 + D / 4 + D / 64 + SB_REC * 2);
+        let ntiles = rows / 32;
+        let mut out = vec![0u8; ntiles * TILE];
+        let base = out.as_mut_ptr() as usize;
+        crate::pool::run(ntiles.div_ceil(8), &|c| {
+            for tile in c * 8..(c * 8 + 8).min(ntiles) {
+                let dst = base + tile * TILE;
+                for lr in 0..32 {
+                    let r = tile * 32 + lr;
+                    for s in 0..SB_REC {
+                        let b = &raw[(r * SB_REC + s) * sb_bytes(6)..][..sb_bytes(6)];
+                        // SAFETY: タイルごとに重ならない範囲に書く
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(b[6..].as_ptr(), (dst + lr * (D / 2) + s * 128) as *mut u8, 128);
+                            std::ptr::copy_nonoverlapping(b[134..].as_ptr(), (dst + 32 * (D / 2) + lr * (D / 4) + s * 64) as *mut u8, 64);
+                            for g in 0..4 {
+                                *((dst + 32 * (D / 2 + D / 4) + (s * 4 + g) * 32 + lr) as *mut u8) = b[2 + g];
+                            }
+                            std::ptr::copy_nonoverlapping(b.as_ptr(), (dst + 32 * (D / 2 + D / 4 + D / 64) + (s * 32 + lr) * 2) as *mut u8, 2);
                         }
                     }
                 }
@@ -261,12 +267,20 @@ pub(crate) struct SkImage {
     pub(crate) ixd: Vec<f32>,
 }
 
-/// 行列1つの平面のバイト数 (lo, hi, scale)
-fn planes(code: u8, recs: usize) -> [usize; 3] {
-    match code {
-        SF4 => [recs * 1152, 0, recs * 144],
-        2 => [recs * 576, 0, recs * 54],
-        _ => [recs * 576, recs * 288, recs * 54],
+/// 行列1つの平面のバイト数 (lo, hi, scale)。down は 1 行 = FF (72 ブロック = 18 グループ, 5 superblock) として D 行に展開する
+fn planes(code: u8, recs: usize, down: bool) -> [usize; 3] {
+    if down {
+        match code {
+            SF4 => [recs * 576, 0, recs * 72],
+            2 => [recs * 288, 0, recs * 28],
+            _ => [recs * 288, recs * 144, recs * 28],
+        }
+    } else {
+        match code {
+            SF4 => [recs * 1152, 0, recs * 144],
+            2 => [recs * 576, 0, recs * 54],
+            _ => [recs * 576, recs * 288, recs * 54],
+        }
     }
 }
 
@@ -276,10 +290,10 @@ fn blk_at(recs: usize, rec: usize, blk: usize) -> usize {
     (blk / 4 * recs + rec) * 4 + blk % 4
 }
 
-/// S_K のレコード (super-block の並び) を、lo (2ビット x 16 の u32)、hi (3ビット目 x 16 の u16)、u [36][レコード] (u8)、
+/// S_K の gate/up レコード (super-block の並び) を、lo (2ビット x 16 の u32)、hi (3ビット目 x 16 の u16)、u [36][レコード] (u8)、
 /// D [9][レコード] (u16) の平面に分ける。lo と hi の並びは blk_at
 fn split_sk(code: u8, raw: &[u8], recs: usize, out: &mut [u8]) {
-    let [lo_n, hi_n, _] = planes(code, recs);
+    let [lo_n, hi_n, _] = planes(code, recs, false);
     let (lo, rest) = out.split_at_mut(lo_n);
     let (hi, sc) = rest.split_at_mut(hi_n);
     let (u, d) = sc.split_at_mut(recs * 36);
@@ -300,14 +314,51 @@ fn split_sk(code: u8, raw: &[u8], recs: usize, out: &mut [u8]) {
     }
 }
 
-/// SF4 の lo [レコード][144] (u64) と sc [レコード][144] (u8) を blk_at の並びにする
-fn split_sf4(raw: &[u8], recs: usize, out: &mut [u8]) {
-    let (lo, sc) = out.split_at_mut(recs * 1152);
+/// S_K の down (元の 2 行 1 レコード x DN_RECS) を 1 行 1 レコード x D 行 (72 ブロック, u [18][D], D [5][D]) に展開する。
+/// 連続行が常に連続アドレスに並ぶため GPU の読み込みが 100% コアレスドになる
+fn split_sk_down(code: u8, raw: &[u8], out: &mut [u8]) {
+    let [lo_n, hi_n, _] = planes(code, D, true);
+    let (lo, rest) = out.split_at_mut(lo_n);
+    let (hi, sc) = rest.split_at_mut(hi_n);
+    let (u, d) = sc.split_at_mut(D * 18);
+    let sb = sb_bytes(code);
+    for (i, b) in raw[..DN_RECS * SB_REC * sb].chunks_exact(sb).enumerate() {
+        let (r2, s) = (i / SB_REC, i % SB_REC);
+        let (row0, row1) = (2 * r2, 2 * r2 + 1);
+        if s < 5 {
+            d[(s * D + row0) * 2..][..2].copy_from_slice(&b[..2]);
+        }
+        if s >= 4 {
+            d[((s - 4) * D + row1) * 2..][..2].copy_from_slice(&b[..2]);
+        }
+        for j in 0..4 {
+            let og = s * 4 + j;
+            if og < 18 {
+                u[og * D + row0] = b[2 + j];
+            } else {
+                u[(og - 18) * D + row1] = b[2 + j];
+            }
+        }
+        for k in 0..16 {
+            let ob = s * 16 + k;
+            let (row, blk) = if ob < 72 { (row0, ob) } else { (row1, ob - 72) };
+            let at = blk_at(D, row, blk);
+            lo[at * 4..][..4].copy_from_slice(&b[6 + k * 4..][..4]);
+            if code == 3 {
+                hi[at * 2..][..2].copy_from_slice(&b[70 + k * 2..][..2]);
+            }
+        }
+    }
+}
+
+/// SF4 の lo [レコード][blks] (u64) と sc [レコード][blks] (u8) を blk_at の並びにする
+fn split_sf4(raw: &[u8], recs: usize, blks: usize, out: &mut [u8]) {
+    let (lo, sc) = out.split_at_mut(recs * blks * 8);
     for rec in 0..recs {
-        for blk in 0..144 {
+        for blk in 0..blks {
             let at = blk_at(recs, rec, blk);
-            lo[at * 8..][..8].copy_from_slice(&raw[(rec * 144 + blk) * 8..][..8]);
-            sc[at] = raw[recs * 1152 + rec * 144 + blk];
+            lo[at * 8..][..8].copy_from_slice(&raw[(rec * blks + blk) * 8..][..8]);
+            sc[at] = raw[recs * blks * 8 + rec * blks + blk];
         }
     }
 }
@@ -360,8 +411,8 @@ impl SkLayer {
                 continue;
             }
             let g = if b.gu == SF4 { b.outer() } else { [1.0; 2] };
-            for (m, (code, recs)) in [(b.gu, GU_RECS), (b.dn, DN_RECS)].into_iter().enumerate() {
-                let [lo, hi, sc] = planes(code, recs);
+            for (m, (code, recs, down)) in [(b.gu, GU_RECS, false), (b.dn, D, true)].into_iter().enumerate() {
+                let [lo, hi, sc] = planes(code, recs, down);
                 tab[e * 2 + m] = [at as u64, (at + lo + hi) as u64, code as u64 | (g[m].to_bits() as u64) << 32];
                 at += (lo + hi + sc).next_multiple_of(16); // moe_skb が 16 バイトずつ読む
             }
@@ -376,14 +427,14 @@ impl SkLayer {
             }
             // SAFETY: expert ごとの範囲は重ならず、bytes は run が返るまで生きている
             let out = unsafe { std::slice::from_raw_parts_mut((base + start) as *mut u8, n) };
-            let g = planes(b.gu, GU_RECS).iter().sum::<usize>().next_multiple_of(16);
+            let g = planes(b.gu, GU_RECS, false).iter().sum::<usize>().next_multiple_of(16);
             let (gu, dn) = out.split_at_mut(g);
             if b.gu == SF4 {
-                split_sf4(&b.body[16..], GU_RECS, gu);
-                split_sf4(&b.body[b.dn_off..], DN_RECS, dn);
+                split_sf4(&b.body[16..], GU_RECS, 144, gu);
+                split_sf4(&b.body[b.dn_off..], D, 72, dn);
             } else {
                 split_sk(b.gu, &b.body[2 * FF..], GU_RECS, gu);
-                split_sk(b.dn, &b.body[b.dn_off..], DN_RECS, dn);
+                split_sk_down(b.dn, &b.body[b.dn_off..], dn);
             }
         });
         let mut ixd = vec![1.0; N_EXP * FF];

@@ -28,6 +28,8 @@ const MASK: usize = 200056;
 const K: usize = 16; // 候補の数
 const R: usize = 256; // selector_rank
 const NB: usize = VOCAB.div_ceil(1024); // sel_top1 の区間の数 (gpu.cu の SEL_CH と同じ)
+const NB_S6: usize = 216; // mv_s6_sel のブロック数 (6 * 36 SM、sel_top2 の上限 256 以下)
+const NB_MAX: usize = if NB > NB_S6 { NB } else { NB_S6 };
 /// 出力層と埋め込み表の行数。語彙は VOCAB までで、残りは埋め草。候補は VOCAB の中から選ぶ (sglang_inkling_dflash2.py の valid_vocab_size)
 const LV: usize = 201024;
 
@@ -89,7 +91,6 @@ pub struct DFlash2 {
     qkv: P,
     att: P,
     o: P,
-    oc: P,
     gu: P,
     act: P,
     hidden: P,
@@ -177,19 +178,18 @@ impl DFlash2 {
             qkv: fz(B * QKV, &mut up),
             att: fz(B * NQ * HD, &mut up),
             o: fz(B * D, &mut up),
-            oc: fz(B * D, &mut up),
             gu: fz(B * 2 * FF, &mut up),
             act: fz(B * FF, &mut up),
             hidden: fz(B * D, &mut up),
-            logits: fz((B - 1) * LV, &mut up),
+            logits: if g.unembed_s6 != 0 { 0 } else { fz((B - 1) * LV, &mut up) },
             cat: fz(B * 4 * D, &mut up),
             ctx: fz(B * D, &mut up),
             kv: fz(B * 2048, &mut up),
             part: fz((WIN + B).div_ceil(DR_SPLIT) * 8 * NQ * (HD + 2), &mut up),
             hp: fz((B - 1) * R, &mut up),
-            pv: fz((B - 1) * NB * K, &mut up),
-            pi: fz((B - 1) * NB * K, &mut up),
-            pz: fz((B - 1) * NB, &mut up),
+            pv: fz((B - 1) * NB_MAX * K, &mut up),
+            pi: fz((B - 1) * NB_MAX * K, &mut up),
+            pz: fz((B - 1) * NB_MAX, &mut up),
             cv: fz((B - 1) * K, &mut up),
             ci: fz((B - 1) * K, &mut up),
             zr: fz(B - 1, &mut up),
@@ -288,17 +288,30 @@ impl DFlash2 {
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         }
         // カーネルの引数は毎回同じなので、1回目に記録して2回目から再生する (WSL2 では起動1回に約 11 µs かかる)
-        match &self.graph {
-            Some(gr) => gr.launch().unwrap(),
-            None => {
-                g.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
-                self.record(g);
-                let gr = g.stream.end_capture(sys::CUgraphInstantiate_flags(0)).unwrap().expect("空のグラフ");
-                gr.launch().unwrap();
-                self.graph = Some(gr);
+        if stamping() {
+            g.stamps.borrow_mut().clear();
+            g.capturing.set(true);
+            g.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
+            g.stamp("begin");
+            self.record(g);
+            let gr = g.stream.end_capture(sys::CUgraphInstantiate_flags(0)).unwrap().expect("空のグラフ");
+            g.capturing.set(false);
+            gr.launch().unwrap();
+            g.wait_done_at(self.dhio.1 + DHIO_DONE);
+            g.report_stamps("dflash2");
+        } else {
+            match &self.graph {
+                Some(gr) => gr.launch().unwrap(),
+                None => {
+                    g.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
+                    self.record(g);
+                    let gr = g.stream.end_capture(sys::CUgraphInstantiate_flags(0)).unwrap().expect("空のグラフ");
+                    gr.launch().unwrap();
+                    self.graph = Some(gr);
+                }
             }
+            g.wait_done_at(self.dhio.1 + DHIO_DONE);
         }
-        g.wait_done_at(self.dhio.1 + DHIO_DONE);
         let r: Vec<u32> = (0..2 * (B - 1)).map(|i| unsafe { std::ptr::read_volatile((self.dhio.1 + DHIO_RES + 4 * i) as *const u32) }).collect();
         let (mut cum, mut ps) = (1f32, 0f32);
         let mut out = vec![];
@@ -321,33 +334,37 @@ impl DFlash2 {
         g.copy(self.x + f4(D), self.mask, (B - 1) * D);
         // 注意の分割は、文脈が最も長いときの数で固定する (空の分割は dr_attn2 ですぐ return し、dr_fin も st から読む分割数だけ読む)
         let ns = (WIN - 1 + B).div_ceil(DR_SPLIT);
-        for l in &self.layers {
-            Self::rms(g, self.x, l.in_ln, self.h, B);
+        Self::rms(g, self.x, self.layers[0].in_ln, self.h, B);
+        for (il, l) in self.layers.iter().enumerate() {
             Self::mv(g, &l.kp_attn, self.h, self.dynk, B);
             Self::conv(g, self.h, self.dynk, l.base_attn, 0, self.hc);
             Self::mv(g, &l.qkv, self.hc, self.qkv, B);
             k!(g, "dr_qk", (NQ + 8, B), 128, 0; self.qkv, l.qn, l.kn, 0i32, G as i32, THETA, st);
-            k!(g, "dr_attn2", (8, ns * 2), 128, 0; self.qkv, l.kc, l.vc, WIN as i32, st, self.part, G as i32, WIN as i32);
+            k!(g, "dr_attn2", (8, ns), 128, 0; self.qkv, l.kc, l.vc, WIN as i32, st, self.part, G as i32, WIN as i32);
             k!(g, "dr_fin", (NQ, B), 128, 0; self.part, ns as i32, self.att, G as i32, st);
             Self::mv(g, &l.wo, self.att, self.o, B);
-            Self::conv(g, self.o, self.dynk, l.base_attn, 1, self.oc);
-            k!(g, "add", (B * D).div_ceil(256), 256, 0; self.x, self.oc, self.x, (B * D) as i32);
-            Self::rms(g, self.x, l.post_ln, self.h, B);
+            k!(g, "dconv_add_rms", B, 256, 0; self.o, self.dynk, l.base_attn, self.x, l.post_ln, self.h);
             Self::mv(g, &l.kp_mlp, self.h, self.dynk, B);
             Self::conv(g, self.h, self.dynk, l.base_mlp, 0, self.hc);
             Self::mv(g, &l.gu, self.hc, self.gu, B);
             k!(g, "silu_mul", (B * FF).div_ceil(256), 256, 0; self.gu, self.act, B as i32, FF as i32);
             Self::mv(g, &l.down, self.act, self.o, B);
-            Self::conv(g, self.o, self.dynk, l.base_mlp, 1, self.oc);
-            k!(g, "add", (B * D).div_ceil(256), 256, 0; self.x, self.oc, self.x, (B * D) as i32);
+            let (next_w, next_y) = if il + 1 < self.layers.len() { (self.layers[il + 1].in_ln, self.h) } else { (self.norm, self.hidden) };
+            k!(g, "dconv_add_rms", B, 256, 0; self.o, self.dynk, l.base_mlp, self.x, next_w, next_y);
         }
-        Self::rms(g, self.x, self.norm, self.hidden, B);
         // 行 0 は使わない
         let h1 = self.hidden + f4(D);
-        g.logits(h1, self.logits, B - 1, 0);
-        Self::mv(g, &self.hproj, h1, self.hp, B - 1);
-        k!(g, "sel_top1", (NB, B - 1), 256, 0; self.logits, LV as i32, VOCAB as i32, self.pv, self.pi, self.pz);
-        k!(g, "sel_top2", B - 1, 256, 0; self.pv, self.pi, self.pz, NB as i32, self.cv, self.ci, self.zr);
+        let nb = if g.unembed_s6 != 0 {
+            k!(g, "mv_s6_sel", NB_S6, 256, 0; g.unembed_s6, h1, LV as i32, VOCAB as i32, self.pv, self.pi, self.pz);
+            Self::mv(g, &self.hproj, h1, self.hp, B - 1);
+            NB_S6
+        } else {
+            g.logits(h1, self.logits, B - 1, 0);
+            Self::mv(g, &self.hproj, h1, self.hp, B - 1);
+            k!(g, "sel_top1", (NB, B - 1), 256, 0; self.logits, LV as i32, VOCAB as i32, self.pv, self.pi, self.pz);
+            NB
+        };
+        k!(g, "sel_top2", B - 1, 256, 0; self.pv, self.pi, self.pz, nb as i32, self.cv, self.ci, self.zr);
         k!(g, "sel_walk", 1, 256, 0; self.cv, self.ci, self.zr, self.hp, self.pred, self.succ, st + 8, (B - 1) as i32, self.res);
         k!(g, "done_host_u32", 1, 32, 0; self.res, self.dhio.0 + DHIO_RES as u64, self.dhio.0 + DHIO_DONE as u64, (2 * (B - 1)) as i32);
     }

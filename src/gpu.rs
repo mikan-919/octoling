@@ -93,8 +93,9 @@ struct GLayer {
     attn_query: P,
     mlp_query: P,
     msg_query: P,
-    wq: M, // [wq; wr; gate_attn; sink]
-    wk: M, // [wk; k_dyn]
+    wq: M,    // [wq; wr; gate_attn; sink] (通常) または [wq; gate_attn] (Q8、wq_bf != 0 のとき)
+    wq_bf: P, // global 層で wq/gate_attn が Q8、wr/sink が BF16 のときの [wr; sink] (408 行 BF16)。0 なら未使用
+    wk: M,    // [wk; k_dyn]
     wv: M, // [wv; v_dyn]
     wo: M,
     q_clip: P,
@@ -175,10 +176,10 @@ fn q8_bf16(parts: &[W], cols: usize) -> Vec<u8> {
 
 #[derive(Clone, Copy)]
 enum GExperts {
-    Fp4([P; 6]),                                                      // w13, s13, a13, w2, s2, a2
-    Sk { tab: P, ixd: P, tq: bool }, // SQ 形式。tab は行列ごとの SkMat、ixd は活性の逆スケール [128][FF]。tq ならトレリスの expert がある
+    Fp4([P; 6]), // w13, s13, a13, w2, s2, a2
+    Sk { tab: P, ixd: P, tq: bool, sf4_ids: P, n_sf4: usize }, // SQ 形式。tab は行列ごとの SkMat、ixd は活性の逆スケール [128][FF]。sf4_ids は SF4 expert の番号表
     Gg { w13: P, w2: P, ty13: u32, ty2: u32, row13: i32, row2: i32 }, // GGUF。量子化バイト列を GPU で直接読む
-    Host,                            // MXFP8 など。CPU と分担する
+    Host,        // MXFP8 など。CPU と分担する
 }
 
 struct GSlot {
@@ -277,13 +278,11 @@ struct Bufs {
 const QX: usize = 3072 + 384 + 3072 + 24;
 /// (T <= SPEC_T) attn_part がキーの範囲を分ける数 (gpu.cu の NSPLIT と同じ)
 const NSPLIT: usize = 16;
-/// router_topk のブロックが受け持つ行の数 (gpu.cu の RRB と同じ)
-const ROUTER_RB: usize = 4;
 
 impl Bufs {
     /// t トークン分をとる。alloc(バイト数) が場所を返す。acc は主記憶の KV 用の途中結果をとるか
-    /// sq (SQ 形式) の prefill では、gate/up の出力 (gu) は使わず、act は f16 なので半分でよい
-    fn new(t: usize, acc: bool, sq: bool, gg: bool, mut alloc: impl FnMut(usize) -> P) -> Self {
+    /// sq (SQ 形式) の prefill では、gate/up の出力 (gu) は使わず、act は f16 なので半分でよい。relb は QSA 疎注意のときのみ必要
+    fn new(t: usize, acc: bool, sq: bool, gg: bool, qsa: bool, mut alloc: impl FnMut(usize) -> P) -> Self {
         let sqp = sq && t > SPEC_T;
         let mut fz = |n: usize| alloc(n * 4);
         Bufs {
@@ -327,7 +326,7 @@ impl Bufs {
             rms: fz(64 * SPEC_T),
             ctrl_ss: fz(D / 64 * 3 * SPEC_T),
             ctrl_done: fz(1),
-            relb: if t > SPEC_T { fz(t * 24 * EXTENT) } else { 0 },
+            relb: if t > SPEC_T && qsa { fz(t * 24 * EXTENT) } else { 0 },
             q8: fz(t * (2 * D) / 4 + t * (2 * D) / 64), // control の down (列 2D) が最大
             aq: if sqp || gg { fz(t * TOP_K * FF / 4 + t * TOP_K * FF / 32) } else { 0 },
         }
@@ -472,6 +471,7 @@ const KERNELS: &[&str] = &[
     "rot_tq",
     "mv_bf16",
     "gemm_bf16",
+    "gemm_bf16_wr",
     "gemm_f16",
     "rmsnorm",
     "mix",
@@ -537,6 +537,7 @@ const KERNELS: &[&str] = &[
     "ctrl_up_q8",
     "ctrl_down_q8_t",
     "ctrl_up_q8_t",
+    "ctrl_norm_t",
     "conv_mix",
     "mv3_bf16",
     "mv3_bf16_t",
@@ -562,17 +563,28 @@ const KERNELS: &[&str] = &[
     "situ_sk",
     "f16_perm",
     "moe_skb",
+    "quant_sk_x",
+    "moe_sk_up_t1",
+    "moe_sk_down_t1",
+    "moe_sk_up_t",
+    "moe_sk_down_t",
     "mv_q8",
     "mv3_q8",
+    "mv3_q8_bf16",
     "mv_q8_t",
     "mv3_q8_t",
+    "mv3_q8_bf16_t",
     "quant_q8",
     "gemm_q8i",
+    "gemm_q8i_qx",
     "gemm_q8i2",
+    "gemm_q8i2_qx",
     "mv_s6",
+    "mv_s6_sel",
     "s6_to_bf16",
     "mv_iq4xs",
     "iq4xs_to_bf16",
+    "dconv_add_rms",
     "gemm_sk_i8",
     "moe_up_gg_19",
     "moe_up_gg_29",
@@ -690,13 +702,22 @@ impl Gpu {
                 let wk: Vec<_> = [Some((l.q8[3], l.wk)), l.k_dyn.map(|w| (None, w))].into_iter().flatten().collect();
                 let wv: Vec<_> = [Some((l.q8[4], l.wv)), l.v_dyn.map(|w| (None, w))].into_iter().flatten().collect();
                 let e = &l.experts;
+                let (wq, wq_bf) = if l.q8[0].is_some() && l.q8[2].is_some() && l.q8[1].is_none() {
+                    // SQ-10 の global 層: wq と gate_attn は Q8_ROW のまま保持し、wr と sink だけ BF16 のまま置く
+                    let q = M { p: up.bytes(&q8_mat(&[(l.q8[0], l.wq), (l.q8[2], l.gate_attn)], D).unwrap()), q8: true };
+                    let bf = bfs(&[l.wr, l.sink], &mut up);
+                    (q, bf)
+                } else {
+                    (mat(&[(l.q8[0], l.wq), (l.q8[1], l.wr), (l.q8[2], l.gate_attn), (None, l.sink)], D, &mut up), 0)
+                };
                 GLayer {
                     global: l.global,
                     norms: f32s(&norms, &mut up),
                     attn_query: l.attn_query.map_or(0, |q| f32s(q, &mut up)),
                     mlp_query: f32s(l.mlp_query, &mut up),
                     msg_query: l.msg_query.as_ref().map_or(0, |q| f32s(q, &mut up)),
-                    wq: mat(&[(l.q8[0], l.wq), (l.q8[1], l.wr), (l.q8[2], l.gate_attn), (None, l.sink)], D, &mut up),
+                    wq,
+                    wq_bf,
                     wk: mat(&wk, D, &mut up),
                     wv: mat(&wv, D, &mut up),
                     wo: mat(&[(l.q8[5], l.wo)], 3072, &mut up),
@@ -710,13 +731,13 @@ impl Gpu {
                     mlp_norm: f32s(&model::bf_vec(l.mlp_norm), &mut up),
                     router: up.bytes(as_bytes(l.router)),
                     router_bias: f32s(l.router_bias, &mut up),
-                    // GGUF では control の重みも Q8 にする
+                    // GGUF と SQ-10 では control の重みも Q8 にする (ctrl_up_q8 で rmsnorm まで融合する)
                     ctrl: l
                         .ctrl
                         .iter()
                         .flatten()
                         .map(|c| {
-                            let mut m = |parts: &[W], cols: usize| match gg_tab != 0 {
+                            let mut m = |parts: &[W], cols: usize| match gg_tab != 0 || cpu.unembed_s6.is_some() {
                                 true => M { p: up.bytes(&q8_bf16(parts, cols)), q8: true },
                                 false => M { p: bfs(parts, &mut up), q8: false },
                             };
@@ -742,7 +763,13 @@ impl Gpu {
                         }
                         let base = up.bytes(&im.bytes);
                         let tab: Vec<[u64; 3]> = im.tab.iter().map(|m| [base + m[0], base + m[1], m[2]]).collect();
-                        GExperts::Sk { tab: up.bytes(as_bytes(&tab)), ixd: f32s(&im.ixd, &mut up), tq: trellis.contains(&true) }
+                        let sf4: Vec<i32> = (0..N_EXP)
+                            .filter(|&ex| !trellis[ex] && ((im.tab[ex * 2][2] & 0xff) == 15 || (im.tab[ex * 2 + 1][2] & 0xff) == 15))
+                            .map(|ex| ex as i32)
+                            .collect();
+                        let n_sf4 = sf4.len();
+                        let sf4_ids = if n_sf4 > 0 { up.bytes(as_bytes(&sf4)) } else { 0 };
+                        GExperts::Sk { tab: up.bytes(as_bytes(&tab)), ixd: f32s(&im.ixd, &mut up), tq: trellis.contains(&true), sf4_ids, n_sf4 }
                     } else if let Some(gg) = &e.gg {
                         let (r13, t13, n13) = gg.raw13();
                         let (r2, t2, n2) = gg.raw2();
@@ -772,7 +799,7 @@ impl Gpu {
         // KV と hist の置き場・本数は VRAM の空きを見てから決めるので、まず共有の seq だけ確保する
         let slot_seq: Vec<[P; 4]> = (0..N_SLOT).map(|_| [1024, 1024, D, D].map(|ch| up.zeros(ch * (SPEC_T + 3) * 4))).collect();
         let has_gg = gg_tab != 0;
-        let small = Bufs::new(SPEC_T, false, false, has_gg, |n| up.zeros(n));
+        let small = Bufs::new(SPEC_T, false, false, has_gg, false, |n| up.zeros(n));
         // SQ 形式は出力層を S6_K のまま計算するので、BF16 の出力層は VRAM に置かない (0.93 GB)
         let unembed_s6 = cpu.unembed_s6.map_or(0, |b| up.bytes(b));
         let unembed_iq4xs = cpu.unembed_iq4xs.map_or(0, |b| up.bytes(b));
@@ -790,7 +817,7 @@ impl Gpu {
         let align = |n: usize| n.div_ceil(256) * 256;
         let mut big_bytes = 0;
         // acc は主記憶の KV 用なので、ここでは多めに見積もる
-        Bufs::new(TMAX, true, cpu.unembed_s6.is_some(), has_gg, |n| {
+        Bufs::new(TMAX, true, cpu.unembed_s6.is_some(), has_gg, cpu.qsa.is_some(), |n| {
             big_bytes += align(n);
             0
         });
@@ -933,7 +960,7 @@ impl Gpu {
         let xbase = up.zeros(n_slots * XSLOT);
         let staging = [xbase, xbase + (GROUP * XSLOT) as u64];
         let mut at = xbase + (2 * GROUP * XSLOT) as u64;
-        let big = Bufs::new(TMAX, host, cpu.unembed_s6.is_some(), has_gg, |n| {
+        let big = Bufs::new(TMAX, host, cpu.unembed_s6.is_some(), has_gg, cpu.qsa.is_some(), |n| {
             let p = at;
             at += align(n) as u64;
             p
@@ -1048,9 +1075,13 @@ impl Gpu {
         // SAFETY: 引数の数と型は gpu.cu の宣言に合わせてある。ポインタはどれも 64bit
         unsafe { sys::cuLaunchKernelEx(&cfg, self.f[name].cu_function(), ptrs.as_mut_ptr(), std::ptr::null_mut()).result() }
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        if name != "stamp" && self.capturing.get() && stamping() {
+        if name != "stamp" && stamping() && self.stamping_on() {
             self.stamp(KERNELS.iter().find(|k| **k == name).unwrap());
         }
+    }
+
+    fn stamping_on(&self) -> bool {
+        self.capturing.get() || std::env::var("OCTO_STAMP").is_ok_and(|v| v == "all")
     }
 
     fn stamp(&self, name: &'static str) {
@@ -1093,11 +1124,11 @@ impl Gpu {
     }
 
     /// 出力層: y[t] = unembed x[t] (語彙 201024 行)。SQ 形式の S6_K と GGUF の IQ4_XS は、そのまま SPEC_T トークンずつ計算する
-    /// (IQ4_XS のみ) best が 0 でなければ、行ごとの最大の logits の (値, 位置) を best [t] (u64、先に 0 にしておく) に書く。y が 0 なら logits は書かない
+    /// (IQ4_XS / S6_K) best が 0 でなければ、行ごとの最大の logits の (値, 位置) を best [t] (u64、先に 0 にしておく) に書く。y が 0 なら logits は書かない
     pub(crate) fn logits(&self, x: P, y: P, t: usize, best: P) {
+        let at = |p: P, off: u64| if p == 0 { 0 } else { p + off };
         if self.unembed_iq4xs != 0 {
             // mv_iq4xs は 1 回に 8 トークンまで。ブロックが 32 行
-            let at = |p: P, off: u64| if p == 0 { 0 } else { p + off };
             for t0 in (0..t).step_by(SPEC_T) {
                 let n = SPEC_T.min(t - t0) as i32;
                 k!(self, "mv_iq4xs", 201024usize / 32, 256, 0; self.unembed_iq4xs, self.gg_tab, x + f4(t0 * D), at(y, f4(t0 * 201024)), 201024i32, n,
@@ -1105,14 +1136,16 @@ impl Gpu {
             }
             return;
         }
+        if self.unembed_s6 != 0 {
+            for t0 in (0..t).step_by(SPEC_T) {
+                let n = SPEC_T.min(t - t0) as i32;
+                k!(self, "mv_s6", 201024usize / 32, 256, 0; self.unembed_s6, x + f4(t0 * D), at(y, f4(t0 * 201024)), 201024i32, n,
+                   VOCAB as i32, at(best, (t0 * 8) as u64));
+            }
+            return;
+        }
         debug_assert_eq!(best, 0);
-        if self.unembed_s6 == 0 {
-            return self.gemm(self.unembed, x, y, 201024, D, t);
-        }
-        for t0 in (0..t).step_by(SPEC_T) {
-            let n = SPEC_T.min(t - t0);
-            k!(self, "mv_s6", 201024 / 32, 256, 0; self.unembed_s6, x + f4(t0 * D), y + f4(t0 * 201024), 201024i32, n as i32);
-        }
+        self.gemm(self.unembed, x, y, 201024, D, t);
     }
 
     /// 出力層の行 v0..v0+n の BF16 の場所。SQ 形式は S6_K を tmp ([n][D] の BF16) に広げて、その場所を返す
@@ -1133,7 +1166,7 @@ impl Gpu {
         if !m.q8 {
             self.gemm(m.p, x, y, rows, cols, t);
         } else if t == 1 {
-            k!(self, "mv_q8", (rows.div_ceil(2) * 16).div_ceil(256), 256, 0; m.p, x, y, rows as i32, cols as i32);
+            k!(self, "mv_q8", (rows.div_ceil(2) * 16).div_ceil(128), 128, 0; m.p, x, y, rows as i32, cols as i32);
         } else if t <= SPEC_T {
             k!(self, "mv_q8_t", rows.div_ceil(32), 256, 0; m.p, x, y, rows as i32, cols as i32, t as i32);
         } else {
@@ -1156,9 +1189,9 @@ impl Gpu {
         assert!(nb < 5, "mix は状態 5 個まで (MIX_NS)");
         let (nw, nws) = norm.unwrap_or((0, 0));
         if t <= SPEC_T {
-            k!(self, "mix", (nq, t), 768, 0; blocks, nb as i32, cur, queries, out, t as i32, nw, nws as i32, rms);
+            k!(self, "mix", (nq, t), 288, 0; blocks, nb as i32, cur, queries, out, t as i32, nw, nws as i32, rms);
         } else {
-            k!(self, "mix_p", (nq, t), 256, 0; blocks, nb as i32, cur, queries, out, t as i32, nw, nws as i32, rms);
+            k!(self, "mix_p", (nq, t), 192, 0; blocks, nb as i32, cur, queries, out, t as i32, nw, nws as i32, rms);
         }
     }
 
@@ -1168,7 +1201,7 @@ impl Gpu {
     /// Q8 (GGUF) で T <= SPEC_T なら、出力に rmsnorm (重み nw、control j で wstride ずれる) までかける。
     /// さらに T = 1 で xq が 0 でなければ、quant_q8 と同じく int8 にした出力を xq, xs に書く
     #[allow(clippy::too_many_arguments)]
-    fn control(&self, cur: P, shared: bool, out: P, msg: P, cs: &[GCtrl], t: usize, cur_rms: P, msg_rms: P, (nw, wstride): (P, usize), (xq, xs): (P, P)) {
+    fn control(&self, cur: P, shared: bool, out: P, msg: P, cs: &[GCtrl], t: usize, cur_rms: P, msg_rms: P, (nw, wstride): (P, usize), (xq, xs, qmode): (P, P, i32)) {
         let b = self.bufs(t);
         let slab = |j: usize| f4(j * t * D);
         let w = |j: usize, f: fn(&GCtrl) -> P| cs.get(j).map_or(0, f);
@@ -1178,12 +1211,13 @@ impl Gpu {
                 let stride = if shared { 0 } else { D as i32 };
                 k!(self, "ctrl_down_q8", (32, cs.len()), 128, 0; cur, stride, msg, w(0, |c| c.down.p), w(1, |c| c.down.p), w(2, |c| c.down.p), b.g, cur_rms, msg_rms);
                 k!(self, "ctrl_up_q8", D / 64, 256, 0;
-                    cur, stride, out, msg, w(0, |c| c.gf.p), w(1, |c| c.gf.p), w(2, |c| c.gf.p), b.g, n, nw, ws, b.ctrl_ss, b.ctrl_done, xq, xs);
+                    cur, stride, out, msg, w(0, |c| c.gf.p), w(1, |c| c.gf.p), w(2, |c| c.gf.p), b.g, n, nw, ws, b.ctrl_ss, b.ctrl_done, xq, xs, qmode);
             } else {
                 let stride = if shared { 0 } else { (t * D) as i32 };
-                k!(self, "ctrl_down_q8_t", (32, cs.len()), 128, 0; cur, stride, msg, w(0, |c| c.down.p), w(1, |c| c.down.p), w(2, |c| c.down.p), b.g, cur_rms, msg_rms, t as i32);
-                k!(self, "ctrl_up_q8_t", D / 64, 256, 0;
-                    cur, stride, out, msg, w(0, |c| c.gf.p), w(1, |c| c.gf.p), w(2, |c| c.gf.p), b.g, n, t as i32, nw, ws, b.ctrl_ss, b.ctrl_done);
+                k!(self, "ctrl_down_q8_t", (24, cs.len()), 128, 0; cur, stride, msg, w(0, |c| c.down.p), w(1, |c| c.down.p), w(2, |c| c.down.p), b.gf, cur_rms, msg_rms, t as i32);
+                k!(self, "ctrl_up_q8_t", D / 64, 128, 0;
+                    cur, stride, out, msg, w(0, |c| c.gf.p), w(1, |c| c.gf.p), w(2, |c| c.gf.p), b.gf, n, t as i32, b.ctrl_ss);
+                k!(self, "ctrl_norm_t", cs.len() * t, 256, 0; out, nw, ws, t as i32, b.ctrl_ss);
             }
             return;
         }
@@ -1235,12 +1269,18 @@ impl Gpu {
         out: P,
         (nw, nws): (P, usize),
         rms: P,
-        (xq, xs): (P, P),
+        (xq, xs, qmode): (P, P, i32),
     ) {
         assert!(nb + (start as usize) < 5, "mix は状態 5 個まで (MIX_NS)");
-        assert!(xq == 0 || nq == 1);
+        assert!(qmode == 0 || nq == 1);
         let b = &self.small;
-        k!(self, "conv_mix", 1, 576, 0; a, cw, hist, seq, b.x, b.blocks, nb as i32, start as i32, tap, queries, nq as i32, out, nw, nws as i32, rms, xq, xs);
+        k!(self, "conv_mix", 1, 576, 0; a, cw, hist, seq, b.x, b.blocks, nb as i32, start as i32, tap, queries, nq as i32, out, nw, nws as i32, rms, xq, xs, qmode);
+    }
+
+    fn moe_sum(&self, t: usize) {
+        let b = self.bufs(t);
+        let blk = if t <= SPEC_T { 64 } else { 256 };
+        k!(self, "moe_sum", (t * (D / 4)).div_ceil(blk), blk, 0; b.yd, b.wts, b.y, t as i32);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1414,6 +1454,9 @@ impl Gpu {
         self.stamps.borrow_mut().clear();
         if t > SPEC_T {
             self.take_big();
+            if stamping() && self.stamping_on() {
+                self.stamp("begin");
+            }
         }
         self.capturing.set(small);
         if small {
@@ -1500,6 +1543,10 @@ impl Gpu {
         assert!(!chunk.is_empty() && chunk.len() <= self.prefill_chunk);
         self.inputs_stream(si, chunk, 0);
         self.run_stream(si, chunk.len(), 0);
+        if stamping() && self.stamping_on() && chunk.len() > SPEC_T {
+            self.stream.synchronize().unwrap();
+            self.report_stamps(&format!("prefill{}", chunk.len()));
+        }
         after(self, chunk.len());
         self.pos[si] += chunk.len();
         if self.io_kind(chunk.len(), 0) == Io::Hio {
@@ -1533,12 +1580,13 @@ impl Gpu {
     }
 
     fn read_multi_argmax(&self, len: usize, mode: u8) -> Vec<u32> {
+        let fused = self.unembed_iq4xs != 0 || self.unembed_s6 != 0;
         if self.io_kind(len, mode) == Io::Vhio {
             self.wait_done_at(self.vhio.1 + VHIO_DONE);
             let r = |i: usize| unsafe { std::ptr::read_volatile((self.vhio.1 + VHIO_RES + 4 * i) as *const u32) };
-            return (0..len).map(|i| if self.unembed_iq4xs != 0 { 0xffff_ffff - r(2 * i) } else { r(i) }).collect();
+            return (0..len).map(|i| if fused { 0xffff_ffff - r(2 * i) } else { r(i) }).collect();
         }
-        if self.unembed_iq4xs != 0 {
+        if fused {
             return self.dtoh::<u64>(self.small.best, len).into_iter().map(|u| 0xffff_ffff - u as u32).collect();
         }
         self.dtoh::<i32>(self.small.amax, len).into_iter().map(|t| t as u32).collect()
@@ -1915,7 +1963,7 @@ impl Gpu {
             unsafe { result::memset_d8_async(b.yd, 0, t * TOP_K * D * 4, self.stream.cu_stream()) }.unwrap();
             k!(self, "moe_up_mx_g", (u * FF * 32).div_ceil(256), 256, 0; xc.base, b.order, b.off, b.h, b.act);
             k!(self, "moe_down_mx_g", (u * D * 32).div_ceil(256), 256, 0; xc.base, b.order, b.off, b.act, b.yd);
-            k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, t as i32);
+            self.moe_sum(t);
         }
         // GPU が計算しているあいだに、残りを CPU で計算する
         let y = self.cpu.moe_batch(l, &h, &ids, &wts, |ex| !on_gpu[ex]);
@@ -2295,7 +2343,7 @@ impl Gpu {
         // GPU が送って計算しているあいだに、残りの組を CPU で計算する
         let y = self.cpu.moe_batch(cl, &h, &ids, &wts, |ex| !on_gpu[ex]);
         self.htod(b.a, &y);
-        k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, t as i32);
+        self.moe_sum(t);
         k!(self, "add", (t * D).div_ceil(256), 256, 0; b.y, b.a, b.y, (t * D) as i32);
     }
 
@@ -2316,9 +2364,10 @@ impl Gpu {
             Io::Dev => {}
         }
         let slab = |i: usize| f4(i * t * D); // [種類][T][D] の i 番目
+        let save_seq = mode == 2;
         let mut nb = 0;
         for il in 0..CORE.0 {
-            self.layer(il, il, il, &mut nb, None, t, si, batch);
+            self.layer(il, il, il, &mut nb, None, t, si, batch, save_seq);
         }
         self.copy(b.prelude, b.x, t * D);
         let prelude_nb = nb;
@@ -2345,11 +2394,11 @@ impl Gpu {
                     self.mix(b.bank, 1, b.bank + slab(1), self.layers[ip].msg_query, 4, b.msgs, t, None, 0);
                     Some(b.msgs)
                 };
-                self.layer(ip, ip, slot, &mut nb, msgs, t, si, batch);
+                self.layer(ip, ip, slot, &mut nb, msgs, t, si, batch, save_seq);
             }
         }
         for il in CORE.1..N_LAYER {
-            self.layer(il, il, il, &mut nb, None, t, si, batch);
+            self.layer(il, il, il, &mut nb, None, t, si, batch, save_seq);
         }
         // 正規化した最後の隠れ状態は、下書きモデルの4つ目の入力でもある
         let normed = b.taps + f4(3 * b.cap * D);
@@ -2359,10 +2408,10 @@ impl Gpu {
         }
         // SAFETY: best は SPEC_T 個の u64 がある (n <= SPEC_T)
         let clear_best = |n: usize| unsafe { result::memset_d8_async(b.best, 0, n * 8, self.stream.cu_stream()) }.unwrap();
-        let iq4 = self.unembed_iq4xs != 0;
+        let fused_best = self.unembed_iq4xs != 0 || self.unembed_s6 != 0;
         // softcap は単調なので、最大の位置は softcap の前の logits で求めてよい
         if mode == 2 || mode == 3 {
-            if iq4 {
+            if fused_best {
                 clear_best(t);
                 self.logits(normed, b.logits_all, t, b.best);
             } else {
@@ -2370,14 +2419,14 @@ impl Gpu {
                 k!(self, "argmax_rows", t, 1024, 0; b.logits_all, 201024i32, VOCAB as i32, b.amax);
             }
             if io == Io::Vhio {
-                let (src, n) = if iq4 { (b.best, 2 * t) } else { (b.amax, t) };
+                let (src, n) = if fused_best { (b.best, 2 * t) } else { (b.amax, t) };
                 k!(self, "done_host_u32", 1, 32, 0; src, self.vhio.0 + VHIO_RES as u64, self.vhio.0 + VHIO_DONE as u64, n as i32);
             }
             return;
         }
         let last = normed + f4((t - 1) * D);
         clear_best(1);
-        if mode == 1 && iq4 {
+        if mode == 1 && fused_best {
             assert_eq!(t, 1);
             self.logits(last, 0, 1, b.best);
         } else {
@@ -2585,7 +2634,7 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     /// msgs はループの 2 周目以降のメッセージ [4][T][D] の場所。batch が true なら複数ストリーム同時 1 トークン生成
-    fn layer(&self, il: usize, ip: usize, slot: usize, nb: &mut usize, msg: Option<P>, t: usize, si: usize, batch: bool) {
+    fn layer(&self, il: usize, ip: usize, slot: usize, nb: &mut usize, msg: Option<P>, t: usize, si: usize, batch: bool, save_seq: bool) {
         let msgs = msg.is_some();
         let (l, s, b) = (&self.layers[il], &self.slots[slot], self.bufs(t));
         let slab = |i: usize| f4(i * t * D);
@@ -2614,14 +2663,23 @@ impl Gpu {
         } else if il == 0 {
             self.copy(b.inp, b.x, t * D);
         }
-        // Q8 の control は rmsnorm までかける (T = 1 の GGUF の FFN 側は quant_q8 も)
+        // Q8 の control は rmsnorm までかける (T = 1 の GGUF は int8 量子化も融合。SQ-10 は 1 ブロック縮約より並列 quant_sk_x の方が速い)
         let ctrl_q8 = msgs && t <= SPEC_T && l.ctrl[0].down.q8;
-        let ctrl_quant = t == 1 && ctrl_q8 && matches!(l.experts, GExperts::Gg { .. });
+        let qmode_t1 = if t == 1 {
+            match l.experts {
+                GExperts::Gg { .. } => 1i32,
+                GExperts::Sk { tq: false, .. } => 2i32,
+                _ => 0i32,
+            }
+        } else {
+            0i32
+        };
+        let ctrl_quant = t == 1 && ctrl_q8 && qmode_t1 == 1;
         let separate = l.global || msgs;
         if msgs {
             // SWA は1本の入力から Q, K, V の3本を作る
             let mr = b.rms + f4((4 + 4 * (ip - CORE.0)) * t);
-            self.control(b.inp, !l.global, b.inp, msg.unwrap(), &l.ctrl[..3], t, b.rms, mr, (l.norms, wstride), (0, 0));
+            self.control(b.inp, !l.global, b.inp, msg.unwrap(), &l.ctrl[..3], t, b.rms, mr, (l.norms, wstride), (0, 0, 0));
         }
         let n_in = if separate { 3 } else { 1 };
         if !fused && !ctrl_q8 {
@@ -2630,7 +2688,30 @@ impl Gpu {
         let (xq, xk, xv) = if separate { (b.inp, b.inp + slab(1), b.inp + slab(2)) } else { (b.inp, b.inp, b.inp) };
 
         let nk = if l.global { 1024 + 32 } else { 1024 };
-        if t == 1 && l.wq.q8 && l.wk.q8 && l.wv.q8 {
+        if l.wq_bf != 0 {
+            let (rq8, rqbf) = (6144usize, 408usize);
+            if t == 1 {
+                let grid = rq8 / 32 + (rqbf + 2 * nk).div_ceil(8);
+                k!(self, "mv3_q8_bf16", grid, 256, 0;
+                    l.wq.p, xq, b.qx, rq8 as i32, l.wq_bf, rqbf as i32, l.wk.p, xk, b.kx, nk as i32, l.wv.p, xv, b.vx, nk as i32);
+            } else if t <= SPEC_T {
+                let bf_warps = rqbf.div_ceil(4) + 2 * nk.div_ceil(4);
+                let grid = rq8.div_ceil(32) + bf_warps.div_ceil(8);
+                k!(self, "mv3_q8_bf16_t", grid, 256, 0;
+                    l.wq.p, xq, b.qx, rq8 as i32, l.wq_bf, rqbf as i32, l.wk.p, xk, b.kx, nk as i32, l.wv.p, xv, b.vx, nk as i32, ti);
+            } else {
+                let (xq8, xs8) = (b.q8, b.q8 + (t * D) as u64);
+                k!(self, "quant_q8", (t, (D / 64).div_ceil(8)), 256, 0; xq, D as i32, xq8, xs8, 0i32);
+                if t >= 64 {
+                    k!(self, "gemm_q8i2_qx", (rq8.div_ceil(128), t.div_ceil(64)), 256, 0; l.wq.p, xq8, xs8, b.qx, rq8 as i32, D as i32, ti);
+                } else {
+                    k!(self, "gemm_q8i_qx", (rq8.div_ceil(64), t.div_ceil(32)), 128, 0; l.wq.p, xq8, xs8, b.qx, rq8 as i32, D as i32, ti);
+                }
+                k!(self, "gemm_bf16_wr", (rqbf.div_ceil(64), t.div_ceil(32)), 128, 0; l.wq_bf, xq, b.qx, rqbf as i32, D as i32, ti);
+                self.gemm_m(l.wk, xk, b.kx, nk, D, t);
+                self.gemm_m(l.wv, xv, b.vx, nk, D, t);
+            }
+        } else if t == 1 && l.wq.q8 && l.wk.q8 && l.wv.q8 {
             k!(self, "mv3_q8", ((QX + 2 * nk).div_ceil(2) * 16).div_ceil(256), 256, 0;
                 l.wq.p, xq, b.qx, QX as i32, l.wk.p, xk, b.kx, nk as i32, l.wv.p, xv, b.vx, nk as i32);
         } else if t == 1 && !l.wq.q8 && !l.wk.q8 && !l.wv.q8 {
@@ -2648,18 +2729,18 @@ impl Gpu {
             self.gemm_m(l.wv, xv, b.vx, nk, D, t);
         }
         let dyn_ = l.global.then_some(1024);
-        // 小さいバッチ (生成と検証) では、外れた下書きを捨てられるよう畳み込みの入力を残す
-        let seq = |k: usize| if t <= SPEC_T { s.seq[k] } else { 0 };
+        // 投機的デコードの検証 (mode == 2) のみ、外れた下書きを捨てられるよう畳み込みの入力を残す
+        let seq = |k: usize| if save_seq && t <= SPEC_T { s.seq[k] } else { 0 };
         let ring = if l.global { 0 } else { self.ring as i32 };
         if t == 1 {
             k!(self, "qkv_conv_post", 64, 128, 0; b.qx, b.kx, b.vx, l.k_conv, l.v_conv, dyn_.map_or(-1, |d| d as i32),
-                hist(0), hist(1), s.seq[0], s.seq[1], l.q_clip, l.rel_clip, b.pos, ring, kc, vc, s.host.is_some() as i32);
+                hist(0), hist(1), seq(0), seq(1), l.q_clip, l.rel_clip, b.pos, ring, kc, vc, s.host.is_some() as i32);
         } else if batch {
             k!(self, "qkv_conv_post_batch", (64, t), 128, 0; b.qx, b.kx, b.vx, l.k_conv, l.v_conv, dyn_.map_or(-1, |d| d as i32),
                 hist(0), hist(1), l.q_clip, l.rel_clip, b.pos, sids, kv_rows, ring, kc, vc);
         } else if t <= SPEC_T && s.host.is_none() {
             k!(self, "qkv_conv_post_t", 64, 128, 0; b.qx, b.kx, b.vx, l.k_conv, l.v_conv, dyn_.map_or(-1, |d| d as i32),
-                hist(0), hist(1), s.seq[0], s.seq[1], l.q_clip, l.rel_clip, b.pos, ring, kc, vc, ti);
+                hist(0), hist(1), seq(0), seq(1), l.q_clip, l.rel_clip, b.pos, ring, kc, vc, ti);
         } else {
             self.conv(b.kx, nk, l.k_conv, dyn_, hist(0), b.kp, 1024, 1024, 128, t, seq(0), 0);
             self.conv(b.vx, nk, l.v_conv, dyn_, hist(1), b.vp, 1024, 1024, 128, t, seq(1), 0);
@@ -2714,18 +2795,17 @@ impl Gpu {
             k!(self, "rel_table", (EXTENT / 128, (t * 24).div_ceil(32)), 256, 0; b.qx, l.rel_proj, b.relb, ti);
             k!(self, "attn_fa_qsa", (8, t.div_ceil(16)), 96, 0; b.qx, kc, vc, b.relb, b.o, b.pos, sel, 0u64, qsa.k_blocks as i32, qsa.k_blocks as i32, 0i32, ti);
         } else {
-            k!(self, "rel_table", (EXTENT / 128, (t * 24).div_ceil(32)), 256, 0; b.qx, l.rel_proj, b.relb, ti);
-            k!(self, "attn_fa", (8, t.div_ceil(32)), 192, 0; b.qx, kc, vc, b.relb, b.o, b.pos, ring, ti);
+            k!(self, "attn_fa", (8, t.div_ceil(32)), 192, 0; b.qx, kc, vc, l.rel_proj, b.o, b.pos, ring, ti);
         }
         self.gemm_m(l.wo, b.o, b.a, D, 3072, t);
         let start = ip.is_multiple_of(BLOCK);
         let mlp_fused = !msgs;
-        // (T = 1) 畳み込みと FFN の入力の mix を1回の起動で。GGUF なら quant_q8 も (control があれば control が書く)
-        let mix_quant = t == 1 && !model::tracing() && !msgs && matches!(l.experts, GExperts::Gg { .. });
+        // (T = 1) 畳み込みと FFN の入力の mix を1回の起動で。GGUF / SQ-10 なら int8 量子化も融合 (control があれば control が書く)
+        let mix_quant = t == 1 && !model::tracing() && !msgs && qmode_t1 != 0;
         if t == 1 && !model::tracing() {
-            let q = if mix_quant { (b.q8, b.q8 + D as u64) } else { (0, 0) };
+            let q = if mix_quant { (b.q8, b.q8 + D as u64, qmode_t1) } else { (0, 0, 0) };
             let nw = if mlp_fused { (l.mlp_norm, 0) } else { (0, 0) };
-            self.conv_mix(b.a, l.attn_conv, hist(2), s.seq[2], *nb, start, 0, l.mlp_query, 1, b.h, nw, if msgs { b.rms + f4(3) } else { 0 }, q);
+            self.conv_mix(b.a, l.attn_conv, hist(2), seq(2), *nb, start, 0, l.mlp_query, 1, b.h, nw, if msgs { b.rms + f4(3) } else { 0 }, q);
             *nb += start as usize;
         } else {
             // 出力は、wo が読み終えた b.o に置く
@@ -2744,7 +2824,7 @@ impl Gpu {
             self.mix(b.blocks, *nb, b.x, l.mlp_query, 1, b.h, t, mlp_fused.then_some((l.mlp_norm, 0)), if msgs && t <= SPEC_T { b.rms + f4(3 * t) } else { 0 });
         }
         if msgs {
-            let q = if ctrl_quant { (b.q8, b.q8 + D as u64) } else { (0, 0) };
+            let q = if ctrl_quant { (b.q8, b.q8 + D as u64, qmode_t1) } else { (0, 0, 0) };
             let mr = b.rms + f4((4 + 4 * (ip - CORE.0) + 3) * t);
             self.control(b.h, false, b.h, msg.unwrap() + slab(3), &l.ctrl[3..], t, b.rms + f4(3 * t), mr, (l.mlp_norm, 0), q);
         }
@@ -2753,10 +2833,10 @@ impl Gpu {
         }
         if !matches!(l.experts, GExperts::Host) {
             if t == 1 {
-                k!(self, "router_topk", 128 / ROUTER_RB, ROUTER_RB * 128, 0; l.router, b.h, b.rl, l.router_bias, b.ids, b.wts, b.done + f4(SPEC_T * 24));
+                k!(self, "router_topk", 36, 256, 0; l.router, b.h, b.rl, l.router_bias, b.ids, b.wts, b.done + f4(SPEC_T * 24), b.gf);
             } else if t <= SPEC_T {
-                let (ord, off) = if matches!(l.experts, GExperts::Gg { .. }) { (b.order, b.off) } else { (0, 0) };
-                k!(self, "router_topk_t", 128 / ROUTER_RB, ROUTER_RB * 128, 0; l.router, b.h, b.rl, l.router_bias, b.ids, b.wts, b.done + f4(SPEC_T * 24), ti, ord, off);
+                let (ord, off) = if matches!(l.experts, GExperts::Gg { .. } | GExperts::Sk { tq: false, .. }) { (b.order, b.off) } else { (0, 0) };
+                k!(self, "router_topk_t", 36, 256, 0; l.router, b.h, b.rl, l.router_bias, b.ids, b.wts, b.done + f4(SPEC_T * 24), ti, ord, off, b.gf);
             } else {
                 self.gemm(l.router, b.h, b.rl, 128, D, t);
                 k!(self, "topk", t, 128, 0; b.rl, l.router_bias, b.ids, b.wts);
@@ -2778,46 +2858,71 @@ impl Gpu {
             Self::gpu_dump(il, &h, &sel, &wts);
         }
         match l.experts {
-            GExperts::Sk { tab, ixd, tq } => {
+            GExperts::Sk { tab, ixd, tq, sf4_ids, n_sf4 } => {
                 // 活性は f16 にして並べ替えておく (置き場は、この後の down が書く yd)。トレリスの expert には回転した活性 hr も作る
                 let hh = b.yd;
                 let hr = if tq { b.yd + (t * D * 2) as u64 } else { hh };
                 let n = (t * TOP_K) as i32;
                 let [sg_d, q_d, sg_ff, q_ff] = self.rot;
-                k!(self, "f16_perm", (t * D).div_ceil(256), 256, 0; b.h, hh, (t * D) as i32);
-                if tq {
-                    k!(self, "rot_tq", t, 256, 0; hh, hr, D as i32, sg_d, q_d, 0u64, 0u64);
-                }
-                // down の入力 act のうち、トレリスの expert の行を回す
-                let rot_act = |s: &Self| {
-                    if tq {
-                        k!(s, "rot_tq", t * TOP_K, 256, 0; b.act, b.act, FF as i32, sg_ff, q_ff, tab, b.ids);
+                if t <= SPEC_T && !tq {
+                    let (xq, xss) = (b.q8, b.q8 + (t * D) as u64);
+                    let (aq, ass) = (b.act, b.act + (t * TOP_K * FF) as u64);
+                    if !ctrl_quant && !mix_quant {
+                        k!(self, "quant_sk_x", (D / 256, t), 128, 0; b.h, xq, xss);
                     }
-                };
-                if t <= SPEC_T {
-                    k!(self, "moe_skb", (t * TOP_K, 2 * FF / 128), 128, 0; tab, 0i32, (2 * FF) as i32, D as i32, hh, b.ids, ti, b.gu);
-                    if tq {
-                        k!(self, "moe_tqb", (t * TOP_K, 2 * FF / 128), 256, 0; tab, 0i32, (2 * FF) as i32, D as i32, hr, b.ids, ti, b.gu);
+                    if t == 1 {
+                        k!(self, "moe_sk_up_t1", (2 * FF / 128, TOP_K), 128, 0; tab, xq, xss, b.ids, ixd, aq, ass);
+                        k!(self, "moe_sk_down_t1", (D / 128, TOP_K), 128, 0; tab, aq, ass, b.ids, b.wts, b.yd, b.done, b.y);
+                    } else {
+                        let ne = (t * TOP_K).min(N_EXP);
+                        k!(self, "moe_sk_up_t", (2 * FF / 128, ne), 128, 0; tab, xq, xss, b.order, b.off, aq, ass, ixd);
+                        k!(self, "moe_sk_down_t", (D / 128, ne), 128, 0; tab, aq, ass, b.order, b.off, b.yd);
+                        self.moe_sum(t);
                     }
-                    k!(self, "situ_sk", (t * TOP_K * FF).div_ceil(256), 256, 0; b.gu, b.act, b.ids, ixd, n);
-                    rot_act(self);
-                    k!(self, "moe_skb", (t * TOP_K, D / 128), 128, 0; tab, 1i32, D as i32, FF as i32, b.act, b.ids, ti, b.yd);
-                    if tq {
-                        k!(self, "moe_tqb", (t * TOP_K, D / 128), 256, 0; tab, 1i32, D as i32, FF as i32, b.act, b.ids, ti, b.yd);
-                    }
-                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
                 } else {
-                    k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
-                    // S_K の expert は gemm_sk_i8、SF4 は gemm_sk_grouped で計算する。gate/up の出力には、カーネルの中で SITU をかけて act (SF4) か aq (S_K) に書く
-                    let (xq, xs) = (b.q8, b.q8 + (t * D) as u64);
-                    let (aq, as_) = (b.aq, b.aq + (t * TOP_K * FF) as u64);
-                    k!(self, "quant_q8", (t, (D / 64).div_ceil(8)), 256, 0; b.h, D as i32, xq, xs, 1i32);
-                    k!(self, "gemm_sk_grouped", (2 * FF / 64, 128 * SKP), 128, 0; tab, 0i32, (2 * FF) as i32, D as i32, hh, hr, TOP_K as i32, b.order, b.off, b.gu, b.act, ixd);
-                    k!(self, "gemm_sk_i8", (2 * FF / 64, 128 * SKI), 128, 0; tab, 0i32, (2 * FF) as i32, D as i32, xq, xs, TOP_K as i32, b.order, b.off, b.gu, aq, as_, ixd);
-                    rot_act(self);
-                    k!(self, "gemm_sk_grouped", (D / 64, 128 * SKP), 128, 0; tab, 1i32, D as i32, FF as i32, b.act, b.act, 1i32, b.order, b.off, b.yd, b.act, ixd);
-                    k!(self, "gemm_sk_i8", (D / 64, 128 * SKI), 128, 0; tab, 1i32, D as i32, FF as i32, aq, as_, 1i32, b.order, b.off, b.yd, aq, as_, ixd);
-                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
+                    let need_grouped = tq || n_sf4 > 0;
+                    if need_grouped {
+                        k!(self, "f16_perm", (t * D).div_ceil(256), 256, 0; b.h, hh, (t * D) as i32);
+                        if tq {
+                            k!(self, "rot_tq", t, 256, 0; hh, hr, D as i32, sg_d, q_d, 0u64, 0u64);
+                        }
+                    }
+                    // down の入力 act のうち、トレリスの expert の行を回す
+                    let rot_act = |s: &Self| {
+                        if tq {
+                            k!(s, "rot_tq", t * TOP_K, 256, 0; b.act, b.act, FF as i32, sg_ff, q_ff, tab, b.ids);
+                        }
+                    };
+                    if t <= SPEC_T {
+                        k!(self, "moe_skb", (t * TOP_K, 2 * FF / 128), 128, 0; tab, 0i32, (2 * FF) as i32, D as i32, hh, b.ids, ti, b.gu);
+                        if tq {
+                            k!(self, "moe_tqb", (t * TOP_K, 2 * FF / 128), 256, 0; tab, 0i32, (2 * FF) as i32, D as i32, hr, b.ids, ti, b.gu);
+                        }
+                        k!(self, "situ_sk", (t * TOP_K * FF).div_ceil(256), 256, 0; b.gu, b.act, b.ids, ixd, n);
+                        rot_act(self);
+                        k!(self, "moe_skb", (t * TOP_K, D / 128), 128, 0; tab, 1i32, D as i32, FF as i32, b.act, b.ids, ti, b.yd);
+                        if tq {
+                            k!(self, "moe_tqb", (t * TOP_K, D / 128), 256, 0; tab, 1i32, D as i32, FF as i32, b.act, b.ids, ti, b.yd);
+                        }
+                        self.moe_sum(t);
+                    } else {
+                        k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
+                        // S_K の expert は gemm_sk_i8、SF4 (または trellis) は gemm_sk_grouped で計算する。SF4 が 0 個の層では f16_perm と gemm_sk_grouped を省く
+                        let (xq, xs) = (b.q8, b.q8 + (t * D) as u64);
+                        let (aq, as_) = (b.aq, b.aq + (t * TOP_K * FF) as u64);
+                        k!(self, "quant_q8", (t, (D / 64).div_ceil(8)), 256, 0; b.h, D as i32, xq, xs, 1i32);
+                        let (ge, elist) = if tq { (128, 0) } else { (n_sf4, sf4_ids) };
+                        if need_grouped {
+                            k!(self, "gemm_sk_grouped", (2 * FF / 64, ge * SKP), 128, 0; tab, 0i32, (2 * FF) as i32, D as i32, hh, hr, TOP_K as i32, b.order, b.off, b.gu, b.act, ixd, elist);
+                        }
+                        k!(self, "gemm_sk_i8", (2 * FF / 64, 128 * SKI), 128, 0; tab, 0i32, (2 * FF) as i32, D as i32, xq, xs, TOP_K as i32, b.order, b.off, b.gu, aq, as_, ixd);
+                        rot_act(self);
+                        if need_grouped {
+                            k!(self, "gemm_sk_grouped", (D / 64, ge * SKP), 128, 0; tab, 1i32, D as i32, FF as i32, b.act, b.act, 1i32, b.order, b.off, b.yd, b.act, ixd, elist);
+                        }
+                        k!(self, "gemm_sk_i8", (D / 64, 128 * SKI), 128, 0; tab, 1i32, D as i32, FF as i32, aq, as_, 1i32, b.order, b.off, b.yd, aq, as_, ixd);
+                        self.moe_sum(t);
+                    }
                 }
             }
             GExperts::Fp4([w13, s13, a13, w2, s2, a2]) => {
@@ -2831,7 +2936,7 @@ impl Gpu {
                         w13, s13, a13, (2 * FF) as i32, D as i32, b.h, TOP_K as i32, b.order, b.off, b.gu);
                     k!(self, "situ_rows", (t * TOP_K * FF).div_ceil(256), 256, 0; b.gu, b.act, n);
                     k!(self, "gemm_nvfp4_grouped", (D / 64, 128), 128, 0; w2, s2, a2, D as i32, FF as i32, b.act, 1i32, b.order, b.off, b.yd);
-                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
+                    self.moe_sum(t);
                 }
             }
             GExperts::Gg { w13, w2, ty13, ty2, row13, row2 } => {
@@ -2867,7 +2972,7 @@ impl Gpu {
                         k!(self, gg_kernel(1, ty2), (D / 32, ne), 256, sm2;
                             w2, tab, row2, b.order, b.off, aq, as_, b.yd);
                     }
-                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
+                    self.moe_sum(t);
                 } else {
                     let sm13 = gg_tab_smem(ty13) + (D + (D / 64) * 4 + 64 * 4) as u32;
                     let sm2 = gg_tab_smem(ty2) + (TOP_K * (FF + FF / 32 * 4)) as u32;
@@ -2919,7 +3024,7 @@ impl Gpu {
                 let nw = if msgs { (0, 0) } else { (n.norms, if n.global { D } else { 0 }) };
                 (n.attn_query, if n.global { 3 } else { 1 }, b.inp, nw, if msgs { b.rms } else { 0 })
             };
-            self.conv_mix(b.y, l.mlp_conv, hist(3), s.seq[3], *nb, false, tap.unwrap_or(0), queries, nq, out, nw, rms, (0, 0));
+            self.conv_mix(b.y, l.mlp_conv, hist(3), seq(3), *nb, false, tap.unwrap_or(0), queries, nq, out, nw, rms, (0, 0, 0));
         } else {
             if batch {
                 k!(self, "conv_batch", (D.div_ceil(64), t), 64, 0; b.y, l.mlp_conv, hist(3), b.a, D as i32, sids, b.x);
