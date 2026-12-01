@@ -1666,8 +1666,12 @@ extern "C" __global__ void mv3_bf16_t(const bf16* w0, const float* x0, float* y0
     else if (wi < n0 + n1 + n2) mv_bf16_rows(w2, x2, y2, r2, D, T, (wi - n0 - n1) * BF_R);
 }
 
+// グリッドの y 番目のブロックが受け持つ expert。使われた expert の数より後ろなら -1
+__device__ __forceinline__ int moe_gg_expert(const int* off, int y) { return y < off[NEXP + 1] ? off[NEXP + 2 + y] : -1; }
+
 // (prefill 用) T*8 個の割り当て (トークン t の k 番目 = t*8+k) を expert 順に並べる。order[off[e]..off[e+1]] が expert e の割り当て。
 // 1ブロック 1024スレッド。expert の中の並びは決まらないが、割り当ての計算はどれも独立なので結果は変わらない
+// off[NEXP + 1] に使われた expert の数、off[NEXP + 2 ..] にその番号を書く (moe_gg_expert で読む)
 extern "C" __global__ void moe_sort(const int* ids, int n, int* order, int* off) {
     PDL();
     __shared__ int cnt[NEXP], at[NEXP];
@@ -1680,6 +1684,10 @@ extern "C" __global__ void moe_sort(const int* ids, int n, int* order, int* off)
         int s = 0;
         for (int e = 0; e < NEXP; e++) off[e] = at[e] = s, s += cnt[e];
         off[NEXP] = s;
+        int k = 0;
+        for (int e = 0; e < NEXP; e++)
+            if (cnt[e]) off[NEXP + 2 + k++] = e;
+        off[NEXP + 1] = k;
     }
     __syncthreads();
     for (int a = tid; a < n; a += blockDim.x) order[atomicAdd(&at[ids[a]], 1)] = a;
@@ -3909,8 +3917,9 @@ template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st
                                                               const int* order, const int* off, const float* x, const signed char* xq, const float* xs, float* act) {
     constexpr int LO = gg_lo(TY), HI = gg_hi(TY), GB = gg_group_bytes(TY), CAP = UPS_CAP;
     PDL();
-    int e = blockIdx.y, beg = off[e], end = off[e + 1];
-    if (beg == end) return; // ブロック全体で同じなので __syncthreads の前に抜けてよい
+    int e = moe_gg_expert(off, blockIdx.y);
+    if (e < 0) return; // ブロック全体で同じなので __syncthreads の前に抜けてよい
+    int beg = off[e], end = off[e + 1];
     const u8* tb = tab;
     if (HI > LO) {
         for (int k = threadIdx.x; k < (HI - LO) / 16; k += blockDim.x) ((uint4*)st)[k] = ((const uint4*)(tab + LO))[k];
@@ -3988,8 +3997,9 @@ extern "C" __global__ void moe_up_gg_sorted(const u8* w13, const u8* tab, unsign
 template <unsigned TY> __device__ __forceinline__ void moe_down_gg_sorted_t(const u8* w2, const u8* tab, int row2, const int* order, const int* off, const float* act, float* yd) {
     constexpr int GB = gg_group_bytes(TY), GROUPS = FF / 256, TAIL = FF - GROUPS * 256, CAP = 8;
     PDL();
-    int e = blockIdx.y, beg = off[e], end = off[e + 1];
-    if (beg == end) return;
+    int e = moe_gg_expert(off, blockIdx.y);
+    if (e < 0) return;
+    int beg = off[e], end = off[e + 1];
     int r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const u8* w = w2 + ((size_t)e * D + r) * row2;
     // 最後の 256 に満たない部分は Q2_0 / IQ4_NL (ブロックが 64 / 32) だけが持つ

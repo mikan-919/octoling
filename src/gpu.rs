@@ -259,7 +259,7 @@ impl Bufs {
             gu: if sqp { 0 } else { fz(t * TOP_K * 2 * FF) },
             yd: fz(t * TOP_K * D),
             order: fz(t * TOP_K),
-            off: fz(129),
+            off: fz(2 * N_EXP + 2), // moe_sort の off と、使われた expert の数と番号
             logits: fz(201024),
             part: fz(SPEC_T * 24 * NSPLIT * 130),
             taps: fz(4 * t * D),
@@ -1981,14 +1981,16 @@ impl Gpu {
                     // 検証と prefill では複数トークンが同じ expert を選ぶ。expert 順にまとめて
                     // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す
                     k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
-                    k!(self, "moe_up_gg_sorted", (FF / 64, N_EXP), 256, 0;
+                    // 使われる expert は多くても t * TOP_K 個。グリッドの y はその数だけにする
+                    let ne = (t * TOP_K).min(N_EXP);
+                    k!(self, "moe_up_gg_sorted", (FF / 64, ne), 256, 0;
                         w13, tab, ty13 as i32, row13, b.order, b.off, b.h, xq, xs, b.act);
                     if t > SPEC_T && !gg_scalar() && (ty2 == 42 || ty2 == 20) {
                         // prefill の down はテンソルコア (f16 の A 断片 + mma_f16) で掛ける
                         k!(self, "moe_down_gg_mma", (D / 64, N_EXP), 128, 0;
                             w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
                     } else {
-                        k!(self, "moe_down_gg_sorted", (D / 4, N_EXP), 128, 0;
+                        k!(self, "moe_down_gg_sorted", (D / 4, ne), 128, 0;
                             w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
                     }
                     k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
