@@ -1170,6 +1170,11 @@ impl Gpu {
         self.unembed_s6 != 0
     }
 
+    /// expert が GGUF の量子化のまま VRAM にある重みか
+    pub fn gguf(&self) -> bool {
+        self.gg_tab != 0
+    }
+
     /// global 層の KV が主記憶にあるか
     pub fn host_kv(&self) -> bool {
         self.slots.iter().any(|s| s.host.is_some())

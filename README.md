@@ -6,7 +6,7 @@
 
 Thinking Machines Lab の言語モデル [Inkling-2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) の文章の部分を、NVIDIA の GPU 1枚で動かす推論エンジンです。Rust と CUDA で書いています。OpenAI 互換の HTTP API、ターミナルでの1回の質問、速さの測定の3つの使い方があります。
 
-重みは3つの形式を読めます。公式の safetensors（NVFP4 と MXFP8）、[Strata](https://github.com/Niko1221/Strata) が配布する量子化済みの SQ-10（`.strata`、約 10.5 GB）、そして ISTA-DASLab が配布する GSQ-RCO 量子化の GGUF（`.gguf`）です。16 GB の GPU では SQ-10 を使うと全体が VRAM に載ります。生成には投機的デコード（小さなモデルが数トークン先を予想し、本体がそれを1回の計算でまとめて確かめる方法。採用するのは本体が確かめたトークンだけ）を使います。下書きモデルは、Inco AI が配布する [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)（`dflash2.safetensors`）か、公式の DSpark（`mtp.safetensors`）です。GGUF では下書きは使いません。
+重みは3つの形式を読めます。公式の safetensors（NVFP4 と MXFP8）、[Strata](https://github.com/Niko1221/Strata) が配布する量子化済みの SQ-10（`.strata`、約 10.5 GB）、そして ISTA-DASLab が配布する GSQ-RCO 量子化の GGUF（`.gguf`）です。16 GB の GPU では SQ-10 を使うと全体が VRAM に載ります。生成には投機的デコード（小さなモデルが数トークン先を予想し、本体がそれを1回の計算でまとめて確かめる方法。採用するのは本体が確かめたトークンだけ）を使います。下書きモデルは、Inco AI が配布する [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)（`dflash2.safetensors`）か、公式の DSpark（`mtp.safetensors`）です。
 
 開発と測定に使ったのは、RTX 5060 Ti 16 GB 1枚、Ryzen 7 7700、Windows 11 上の WSL2（割り当てた主記憶は約 25 GB）です。ほかの環境では確かめていません。
 
@@ -178,7 +178,7 @@ cargo build --release
 
 ## 重みの用意
 
-重みのディレクトリには `tokenizer.json` と、次のいずれかを置きます。下書きモデルは、`dflash2.safetensors` があれば DFlash2 を、無ければ `mtp.safetensors`（DSpark）を読みます（GGUF では下書きを使いません）。以下の例は [Hugging Face の CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)（`hf`）を使います。
+重みのディレクトリには `tokenizer.json` と、次のいずれかを置きます。下書きモデルは、`dflash2.safetensors` があれば DFlash2 を、無ければ `mtp.safetensors`（DSpark）を読みます。以下の例は [Hugging Face の CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)（`hf`）を使います。
 
 ### SQ-10（16 GB の GPU 向け）
 
@@ -204,9 +204,13 @@ ISTA-DASLab が配布する [Inkling-2-Mini-GSQ-RCO-GGUF](https://huggingface.co
 ```sh
 hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --local-dir models/gsq-rco
 hf download thinkingmachines/Inkling-2-Mini tokenizer.json --local-dir models/gsq-rco
+hf download incoai/Inkling-2-Mini-DFlash2 model.safetensors --local-dir models/dflash2
+mv models/dflash2/model.safetensors models/gsq-rco/dflash2.safetensors
 ```
 
-読みられるのは GGUF v3 で、expert が IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。expert の量子化バイト列は VRAM に載せ、計算時に GPU が格子表を使って直接デ量子化します（`chat`・`bench`・`serve` で使えます）。`bench` で `OCTO_CPU=1` なら従来どおり CPU でデ量子化します。格子の値が整数の形式（IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S）の gate/up は、活性を 64 要素ごとに int8 にして dp4a（int8 4 つの積和を 1 命令で行う命令）で掛けます。注意の行列は SQ-10 と同じ行ごとのスケールの int8 に量子化し直して読み、出力層が IQ4_XS ならそのまま読みます。そのため GGUF の値をそのまま使う計算とは logits が少し違います（1,000 位置の教師強制で、正解の負の対数尤度は 2.954 から 2.963）。IQ2_S のビルド（9.3 GB）では、32 トークンの英文の後の生成が約 90 tokens/s、1,420 トークンの prefill が 2.3 秒でした（貪欲法、RTX 5060 Ti 16 GB）。
+DFlash2 を使わない場合は、最後の2行を省きます。
+
+読みられるのは GGUF v3 で、expert が IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。expert の量子化バイト列は VRAM に載せ、計算時に GPU が格子表を使って直接デ量子化します（`chat`・`bench`・`serve` で使えます）。`bench` で `OCTO_CPU=1` なら従来どおり CPU でデ量子化します。格子の値が整数の形式（IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S）の gate/up は、活性を 64 要素ごとに int8 にして dp4a（int8 4 つの積和を 1 命令で行う命令）で掛けます。注意の行列は SQ-10 と同じ行ごとのスケールの int8 に量子化し直して読み、出力層が IQ4_XS ならそのまま読みます。そのため GGUF の値をそのまま使う計算とは logits が少し違います（1,000 位置の教師強制で、正解の負の対数尤度は 2.954 から 2.963）。IQ2_S のビルド（9.3 GB）の生成は、下書きなしで約 100 tokens/s でした。DFlash2 を使うと、「下書きモデルの比較」の節と同じ4つの入力で、コードの依頼 139.7、英語の文章の依頼 105.0、日本語の依頼 91.6、思考ありの依頼 137.7 tokens/s でした（`spec_bench`、貪欲法、各入力の後に 256 トークン、RTX 5060 Ti 16 GB）。1,420 トークンの prefill は 2.3 秒でした。
 
 ### 公式の重み
 

@@ -6,7 +6,7 @@
 
 An inference engine that runs the text part of Thinking Machines Lab's [Inkling-2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on a single NVIDIA GPU. Written in Rust and CUDA. It has three modes: an OpenAI-compatible HTTP API, a one-shot question in the terminal, and a benchmark.
 
-It reads three weight formats: the official safetensors (NVFP4 and MXFP8), SQ-10 (`.strata`, about 10.5 GB) distributed by [Strata](https://github.com/Niko1221/Strata), and GSQ-RCO quantized GGUF (`.gguf`) distributed by ISTA-DASLab. With SQ-10 the whole model fits in VRAM on a 16 GB GPU. Generation uses speculative decoding: a small draft model guesses a few tokens ahead, the main model checks them in one pass, and only the tokens the main model confirms are kept. The draft model is either [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) from Inco AI (`dflash2.safetensors`) or the official DSpark (`mtp.safetensors`). GGUF does not use a draft model.
+It reads three weight formats: the official safetensors (NVFP4 and MXFP8), SQ-10 (`.strata`, about 10.5 GB) distributed by [Strata](https://github.com/Niko1221/Strata), and GSQ-RCO quantized GGUF (`.gguf`) distributed by ISTA-DASLab. With SQ-10 the whole model fits in VRAM on a 16 GB GPU. Generation uses speculative decoding: a small draft model guesses a few tokens ahead, the main model checks them in one pass, and only the tokens the main model confirms are kept. The draft model is either [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) from Inco AI (`dflash2.safetensors`) or the official DSpark (`mtp.safetensors`).
 
 Development and measurements were done on one RTX 5060 Ti 16 GB, a Ryzen 7 7700, and WSL2 on Windows 11 (about 25 GB of RAM assigned). Other environments have not been tested.
 
@@ -151,7 +151,7 @@ cargo build --release
 
 ## Getting the weights
 
-The weight directory holds `tokenizer.json` and one of the formats below. For the draft model, `dflash2.safetensors` (DFlash2) is loaded if present, otherwise `mtp.safetensors` (DSpark). Set `OCTO_DRAFT=dspark` to use DSpark even when `dflash2.safetensors` is present, or `OCTO_DRAFT=0` to use no draft model (GGUF always uses no draft model). The examples use the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) (`hf`).
+The weight directory holds `tokenizer.json` and one of the formats below. For the draft model, `dflash2.safetensors` (DFlash2) is loaded if present, otherwise `mtp.safetensors` (DSpark). Set `OCTO_DRAFT=dspark` to use DSpark even when `dflash2.safetensors` is present, or `OCTO_DRAFT=0` to use no draft model. The examples use the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) (`hf`).
 
 ### SQ-10 (for 16 GB GPUs)
 
@@ -177,9 +177,13 @@ octoling reads only `.strata` v1.1 with SQ-10 experts (S2_K, S3_K, SF4). Other c
 ```sh
 hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --local-dir models/gsq-rco
 hf download thinkingmachines/Inkling-2-Mini tokenizer.json --local-dir models/gsq-rco
+hf download incoai/Inkling-2-Mini-DFlash2 model.safetensors --local-dir models/dflash2
+mv models/dflash2/model.safetensors models/gsq-rco/dflash2.safetensors
 ```
 
-Supported builds are GGUF v3 with experts quantized as IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_0 or IQ4_NL, and other tensors as BF16, F32, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS. Other quantization combinations and `dspark-*.gguf` are not supported. Expert tensors stay quantized in VRAM and the GPU dequantizes them with a shared lookup table while computing (`chat`, `bench` and `serve` work). With `OCTO_CPU=1` in `bench`, dequantization falls back to the CPU. For formats whose grid values are integers (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S), gate/up quantizes the activations to int8 per 64 elements and multiplies with dp4a. Attention matrices are requantized to int8 with a per-row scale (the same as SQ-10), and an IQ4_XS output layer is read as is, so the logits differ slightly from computing with the GGUF values directly (teacher-forced over 1,000 positions, the negative log-likelihood of the correct token went from 2.954 to 2.963). With the IQ2_S build (9.3 GB), generation after a 32-token English prompt runs at about 90 tokens/s and a 1,420-token prefill takes 2.3 s (greedy, RTX 5060 Ti 16 GB).
+Skip the last two lines if you do not use DFlash2.
+
+Supported builds are GGUF v3 with experts quantized as IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_0 or IQ4_NL, and other tensors as BF16, F32, Q8_0, Q4_K, Q5_K, Q6_K or IQ4_XS. Other quantization combinations and `dspark-*.gguf` are not supported. Expert tensors stay quantized in VRAM and the GPU dequantizes them with a shared lookup table while computing (`chat`, `bench` and `serve` work). With `OCTO_CPU=1` in `bench`, dequantization falls back to the CPU. For formats whose grid values are integers (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S), gate/up quantizes the activations to int8 per 64 elements and multiplies with dp4a. Attention matrices are requantized to int8 with a per-row scale (the same as SQ-10), and an IQ4_XS output layer is read as is, so the logits differ slightly from computing with the GGUF values directly (teacher-forced over 1,000 positions, the negative log-likelihood of the correct token went from 2.954 to 2.963). With the IQ2_S build (9.3 GB), generation without a draft model runs at about 100 tokens/s. With DFlash2, the four prompts from the draft model comparison under Performance ran at 139.7 (code request), 105.0 (English essay), 91.6 (Japanese request) and 137.7 (reasoning) tokens/s (`spec_bench`, greedy, 256 tokens after each prompt, RTX 5060 Ti 16 GB). A 1,420-token prefill takes 2.3 s.
 
 ### Official weights
 
