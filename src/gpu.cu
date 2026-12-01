@@ -3569,6 +3569,9 @@ extern "C" __global__ void done_host(const unsigned long long* best, unsigned lo
 
 __device__ __forceinline__ unsigned gg_u16(const u8* p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
 __device__ __forceinline__ unsigned gg_u32(const u8* p) { return gg_u16(p) | (gg_u16(p + 2) << 16); }
+// p が偶数番地と分かっているときの版。1 バイトずつではなく 2 バイトずつ読み、読み込みの命令を減らす
+__device__ __forceinline__ unsigned gg_a16(const u8* p) { return *(const unsigned short*)p; }
+__device__ __forceinline__ unsigned gg_a32(const u8* p) { return gg_a16(p) | (gg_a16(p + 2) << 16); }
 __device__ __forceinline__ unsigned long long gg_grid(const u8* tab, int off, unsigned idx) {
     return *(const unsigned long long*)(tab + off + (size_t)idx * 8);
 }
@@ -3578,8 +3581,8 @@ __device__ __forceinline__ float gg_sign(u8 s, int j) { return (s & (1u << j)) ?
 // 計算と添字は gguf.rs の lane8 (CPU の decode_row と一致することをテスト済み) と同じ。
 __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab, int i, float* v) {
     if (ty == 19) { // IQ1_S
-        float d = h2f((half_t)gg_u16(p));
-        unsigned qh = gg_u16(p + 34 + 2 * (i >> 2));
+        float d = h2f((half_t)gg_a16(p));
+        unsigned qh = gg_a16(p + 34 + 2 * (i >> 2));
         float dl = d * (2.f * (float)((qh >> 12) & 7) + 1.f);
         float delta = (qh & 0x8000) ? -0.125f : 0.125f;
         unsigned idx = (unsigned)p[2 + 4 * (i >> 2) + (i & 3)] | ((((qh >> (3 * (i & 3))) & 7) << 8));
@@ -3589,7 +3592,7 @@ __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab
     } else if (ty == 29) { // IQ1_M
         int sh[4];
         #pragma unroll
-        for (int k = 0; k < 4; k++) sh[k] = gg_u16(p + 48 + 2 * k);
+        for (int k = 0; k < 4; k++) sh[k] = gg_a16(p + 48 + 2 * k);
         unsigned bits = (sh[0] >> 12) | ((sh[1] >> 8) & 0x00f0) | ((sh[2] >> 4) & 0x0f00) | (sh[3] & 0xf000);
         float d = h2f((half_t)bits);
         int ib = i >> 2, l = i & 3;
@@ -3606,9 +3609,9 @@ __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab
         #pragma unroll
         for (int j = 0; j < 8; j++) v[j] = dl * ((float)(int)(signed char)g[j] + delta);
     } else if (ty == 16) { // IQ2_XXS
-        float d = h2f((half_t)gg_u16(p));
+        float d = h2f((half_t)gg_a16(p));
         int ib = i >> 2, l = i & 3;
-        unsigned a0 = gg_u32(p + 2 + 8 * ib), a1 = gg_u32(p + 6 + 8 * ib);
+        unsigned a0 = gg_a32(p + 2 + 8 * ib), a1 = gg_a32(p + 6 + 8 * ib);
         float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
         unsigned aux[2] = {a0, a1};
         const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ2XXS))[((const u8*)aux)[l]];
@@ -3616,17 +3619,17 @@ __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab
         #pragma unroll
         for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
     } else if (ty == 17) { // IQ2_XS
-        float d = h2f((half_t)gg_u16(p));
+        float d = h2f((half_t)gg_a16(p));
         int ib = i >> 2, l = i & 3;
         unsigned sc = p[66 + ib];
         float db = d * (0.5f + (float)((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
-        unsigned sv = gg_u16(p + 2 + 2 * (4 * ib + l));
+        unsigned sv = gg_a16(p + 2 + 2 * (4 * ib + l));
         const u8* g = (const u8*)&((const unsigned long long*)(tab + GG_IQ2XS))[sv & 511];
         u8 sg = tab[GG_KSIGNS + (sv >> 9)];
         #pragma unroll
         for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
     } else if (ty == 22) { // IQ2_S
-        float d = h2f((half_t)gg_u16(p));
+        float d = h2f((half_t)gg_a16(p));
         int ib = i >> 2, l = i & 3;
         unsigned sc = p[74 + ib];
         float db = d * (0.5f + (float)((l < 2) ? (sc & 15) : (sc >> 4))) * 0.25f;
@@ -3636,9 +3639,9 @@ __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab
         #pragma unroll
         for (int j = 0; j < 8; j++) v[j] = db * (float)g[j] * gg_sign(sg, j);
     } else if (ty == 18) { // IQ3_XXS
-        float d = h2f((half_t)gg_u16(p));
+        float d = h2f((half_t)gg_a16(p));
         int sub = i >> 2, l = i & 3;
-        unsigned a = gg_u32(p + 66 + 4 * sub);
+        unsigned a = gg_a32(p + 66 + 4 * sub);
         float db = d * (0.5f + (float)(a >> 28)) * 0.5f;
         const u8* g1 = (const u8*)&((const unsigned int*)(tab + GG_IQ3XXS))[p[2 + 8 * sub + 2 * l]];
         const u8* g2 = (const u8*)&((const unsigned int*)(tab + GG_IQ3XXS))[p[2 + 8 * sub + 2 * l + 1]];
@@ -3646,7 +3649,7 @@ __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab
         #pragma unroll
         for (int j = 0; j < 8; j++) v[j] = db * (float)((j < 4) ? g1[j] : g2[j - 4]) * gg_sign(sg, j);
     } else if (ty == 21) { // IQ3_S
-        float d = h2f((half_t)gg_u16(p));
+        float d = h2f((half_t)gg_a16(p));
         int sub = i >> 2, l = i & 3;
         unsigned h = p[66 + sub];
         int at = 8 * sub + 2 * l;
@@ -3658,22 +3661,26 @@ __device__ __forceinline__ void gg_lane8(unsigned ty, const u8* p, const u8* tab
         float db = d * (1.f + 2.f * (float)((p[106 + (sub >> 1)] >> (4 * (sub & 1))) & 15));
         #pragma unroll
         for (int j = 0; j < 8; j++) v[j] = db * (float)((j < 4) ? g1[j] : g2[j - 4]) * gg_sign(sg, j);
-    } else if (ty == 42) { // Q2_0
-        int blk = i >> 3, j = (i & 7) * 8;
-        float d = h2f((half_t)gg_u16(p + blk * 18));
+    } else if (ty == 42) { // Q2_0。ブロック (18 バイト) と行の先頭は偶数番地なので 2 バイトずつ読む
+        const unsigned short* b = (const unsigned short*)(p + (i >> 3) * 18);
+        float d = h2f((half_t)b[0]);
+        unsigned w = b[1 + (i & 7)]; // 要素 (i & 7) * 8 + k は w のビット 2k から
         #pragma unroll
-        for (int k = 0; k < 8; k++) {
-            unsigned q = (p[blk * 18 + 2 + (j + k) / 4] >> (2 * ((j + k) & 3))) & 3;
-            v[k] = (float)((int)q - 1) * d;
-        }
-    } else if (ty == 20) { // IQ4_NL
-        int blk = i >> 2, q = i & 3;
-        float d = h2f((half_t)gg_u16(p + blk * 18));
+        for (int k = 0; k < 8; k++) v[k] = (float)((int)((w >> (2 * k)) & 3) - 1) * d;
+    } else if (ty == 20) { // IQ4_NL。2 バイトずつ読み、kvalues はレジスタに置いた 16 バイトから __byte_perm で引く
+        const unsigned short* b = (const unsigned short*)(p + (i >> 2) * 18);
+        float d = h2f((half_t)b[0]);
+        const unsigned* kv = (const unsigned*)(tab + GG_IQ4NL);
+        unsigned k0 = kv[0], k1 = kv[1], k2 = kv[2], k3 = kv[3], sh = (i & 2) * 2;
         #pragma unroll
-        for (int k = 0; k < 8; k++) {
-            unsigned b = p[blk * 18 + 2 + (q & 1) * 8 + k];
-            int nib = (q < 2) ? (int)(b & 15) : (int)(b >> 4);
-            v[k] = d * (float)(int)(signed char)tab[GG_IQ4NL + nib];
+        for (int k = 0; k < 8; k += 2) {
+            unsigned w = b[1 + (i & 1) * 4 + k / 2];
+            #pragma unroll
+            for (int h = 0; h < 2; h++) {
+                unsigned nib = (w >> (8 * h + sh)) & 15;
+                unsigned s = (nib & 8) ? __byte_perm(k2, k3, nib & 7) : __byte_perm(k0, k1, nib & 7);
+                v[k + h] = d * (float)(signed char)(s & 255);
+            }
         }
     }
 }
@@ -3764,23 +3771,23 @@ template <unsigned TY> __device__ __forceinline__ void gg_lane8_i8(const u8* p, 
     int ib = i >> 2, l = i & 3;
     unsigned long long g;
     if (TY == 19) { // IQ1_S
-        unsigned qh = gg_u16(p + 34 + 2 * ib);
-        dl = h2f((half_t)gg_u16(p)) * (2.f * (float)((qh >> 12) & 7) + 1.f);
+        unsigned qh = gg_a16(p + 34 + 2 * ib);
+        dl = h2f((half_t)gg_a16(p)) * (2.f * (float)((qh >> 12) & 7) + 1.f);
         delta = (qh & 0x8000) ? -0.125f : 0.125f;
         g = gg_grid(tab, GG_IQ1S, (unsigned)p[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7) << 8));
     } else if (TY == 29) { // IQ1_M。l の偶奇で qh のニブルを選ぶ (分岐させない)
-        unsigned sh0 = gg_u16(p + 48), sh1 = gg_u16(p + 50), sh2 = gg_u16(p + 52), sh3 = gg_u16(p + 54);
+        unsigned sh0 = gg_a16(p + 48), sh1 = gg_a16(p + 50), sh2 = gg_a16(p + 52), sh3 = gg_a16(p + 54);
         unsigned bits = (sh0 >> 12) | ((sh1 >> 8) & 0x00f0) | ((sh2 >> 4) & 0x0f00) | (sh3 & 0xf000);
-        unsigned sv = gg_u16(p + 48 + 2 * (ib >> 1));
+        unsigned sv = gg_a16(p + 48 + 2 * (ib >> 1));
         dl = h2f((half_t)bits) * (2.f * (float)((sv >> (6 * (ib & 1) + 3 * (l >> 1))) & 7) + 1.f);
         unsigned qn = p[32 + 2 * ib + (l >> 1)] >> (4 * (l & 1));
         delta = (qn & 0x08) ? -0.125f : 0.125f;
         g = gg_grid(tab, GG_IQ1S, (unsigned)p[4 * ib + l] | ((qn << 8) & 0x700));
     } else {
         unsigned sg, idx;
-        float d = h2f((half_t)gg_u16(p));
+        float d = h2f((half_t)gg_a16(p));
         if (TY == 16) { // IQ2_XXS
-            unsigned a0 = gg_u32(p + 2 + 8 * ib), a1 = gg_u32(p + 6 + 8 * ib);
+            unsigned a0 = gg_a32(p + 2 + 8 * ib), a1 = gg_a32(p + 6 + 8 * ib);
             dl = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
             idx = (a0 >> (8 * l)) & 255;
             sg = tab[GG_KSIGNS + ((a1 >> (7 * l)) & 127)];
@@ -3788,7 +3795,7 @@ template <unsigned TY> __device__ __forceinline__ void gg_lane8_i8(const u8* p, 
         } else if (TY == 17) { // IQ2_XS
             unsigned sc = p[66 + ib];
             dl = d * (0.5f + (float)((sc >> (4 * (l >> 1))) & 15)) * 0.25f;
-            unsigned sv = gg_u16(p + 2 + 2 * (4 * ib + l));
+            unsigned sv = gg_a16(p + 2 + 2 * (4 * ib + l));
             sg = tab[GG_KSIGNS + (sv >> 9)];
             g = gg_grid(tab, GG_IQ2XS, sv & 511);
         } else { // IQ2_S
@@ -4145,8 +4152,8 @@ extern "C" __global__ void mv_iq4xs(const u8* __restrict__ w, const u8* __restri
     #pragma unroll
     for (int g = 0; g < D / 256; g++) {
         const u8* p = p0 + g * 136;
-        int ls = ((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((gg_u16(p + 2) >> (2 * ib)) & 3) << 4);
-        float dl = h2f((half_t)gg_u16(p)) * (float)(ls - 32);
+        int ls = ((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((gg_a16(p + 2) >> (2 * ib)) & 3) << 4);
+        float dl = h2f((half_t)gg_a16(p)) * (float)(ls - 32);
         uint2 b = *(const uint2*)(p + 8 + ib * 16 + (lane & 1) * 8);
         float v[8];
         #pragma unroll
