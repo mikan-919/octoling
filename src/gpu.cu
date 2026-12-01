@@ -3564,8 +3564,6 @@ extern "C" __global__ void done_host(const unsigned long long* best, unsigned lo
 #define GG_IQ3S 15488
 #define GG_IQ1S 17536
 #define GG_IQ4NL 33920
-// IQ4_NL の kvalues を f16 にした表 (32 バイト、gguf.rs の gpu_tables の末尾)
-#define GG_KV4NL_F16 33936
 
 __device__ __forceinline__ unsigned gg_u16(const u8* p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
 __device__ __forceinline__ unsigned gg_u32(const u8* p) { return gg_u16(p) | (gg_u16(p + 2) << 16); }
@@ -4048,94 +4046,82 @@ extern "C" __global__ void __launch_bounds__(128, 8) moe_down_gg_sorted(const u8
 #undef DOWNS
 }
 
-// ---- テンソルコア経路 (SQ-10 の moe_skb と同じ作り) ----
-// down の重みだけを f16 にして mma_f16 (m16n8k16, f32 累算) に渡す。活性も f16 にする
-// (SQ-10 のデコードと同じ)。IQ1_S の up は A 断片構築が L1 律速になりスカラーより遅いので使わない。
-// 1 ワープが 16 行 x 8 割り当てを受け持つ。
-
-// Q2_0 の (行, k) の要素 k, k+1 を f16 2 つにする。値は (q - 1) * d (q は 0..3)
-__device__ __forceinline__ unsigned gg_q20_pair(const u8* p, int k) {
-    const u8* b = p + (k >> 6) * 18;
-    float d = h2f((half_t)gg_u16(b));
-    unsigned word = gg_u16(b + 2 + ((k & 63) >> 2));
-    unsigned s = 2 * (k & 3);
-    const unsigned long long hv = 0x40003c000000bc00ull; // f16 の -1, 0, 1, 2
-    unsigned lo = (unsigned)((hv >> (16 * ((word >> s) & 3))) & 0xffff);
-    unsigned hi = (unsigned)((hv >> (16 * ((word >> (s + 2)) & 3))) & 0xffff);
-    unsigned d2, r;
-    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d2) : "f"(d), "f"(d));
-    asm("mul.f16x2 %0, %1, %2;" : "=r"(r) : "r"(lo | (hi << 16)), "r"(d2));
-    return r;
-}
-
-// IQ4_NL の (行, k) の要素 k, k+1 を f16 2 つにする。値は d * kvalues[4bit]
-// ブロックは 32 要素 18 バイト (d + 16 バイトの 4bit)。要素 e はバイト 2 + (e & 15) で、
-// e < 16 が下位、16 <= e が上位の 4bit
-__device__ __forceinline__ unsigned gg_q4nl_pair(const u8* p, const u8* tab, int k) {
-    const u8* b = p + (k >> 5) * 18;
-    float d = h2f((half_t)gg_u16(b));
-    unsigned e = (unsigned)k & 31;
-    unsigned byte0 = b[2 + (e & 15)], byte1 = b[2 + ((e + 1) & 15)];
-    unsigned n0 = (e & 16) ? (byte0 >> 4) : (byte0 & 15);
-    unsigned n1 = ((e + 1) & 16) ? (byte1 >> 4) : (byte1 & 15);
-    unsigned lo = gg_u16(tab + GG_KV4NL_F16 + 2 * n0), hi = gg_u16(tab + GG_KV4NL_F16 + 2 * n1);
-    unsigned d2, r;
-    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d2) : "f"(d), "f"(d));
-    asm("mul.f16x2 %0, %1, %2;" : "=r"(r) : "r"(lo | (hi << 16)), "r"(d2));
-    return r;
-}
-
-// down の重み (Q2_0 か IQ4_NL) の行 g と g+8 の k0..k0+15 を A 断片にする
-__device__ __forceinline__ void gg_a_down(unsigned ty, const u8* w, int row_bytes, const u8* tab, int k0, int lane, unsigned a[4]) {
-    int g = lane >> 2, t = lane & 3;
-    const u8* p0 = w + (size_t)g * row_bytes;
-    const u8* p1 = p0 + (size_t)8 * row_bytes;
-    #pragma unroll
-    for (int h = 0; h < 2; h++) {
-        int k = k0 + 2 * t + 8 * h;
-        if (ty == 42) {
-            a[2 * h] = gg_q20_pair(p0, k);
-            a[2 * h + 1] = gg_q20_pair(p1, k);
-        } else {
-            a[2 * h] = gg_q4nl_pair(p0, tab, k);
-            a[2 * h + 1] = gg_q4nl_pair(p1, tab, k);
-        }
-    }
-}
-
-// (GGUF, テンソルコア) down 射影。1 ワープが expert e の 16 行を割り当て 8 個について計算し、
-// yd[割り当て][行] に書く (重みは moe_sum が掛ける)
-extern "C" __global__ void moe_down_gg_mma(const u8* w2, const u8* tab, unsigned ty2, int row2,
-                                           const int* order, const int* off, const float* act, float* yd) {
-    int e = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    int g = lane >> 2, t = lane & 3;
-    int r0 = blockIdx.x * 64 + warp * 16;
-    PDL(); // off は直前の moe_sort が書くので、待ってから読む
+// (GGUF, prefill) expert ごとの行列積 Y[a][r] = sum_k W_e[r][k] X[a / xdiv][k]。重みのタイル (64 行 x K 64) を gg_lane8 で
+// f16 にして共有メモリに置き、その expert の割り当てを最大 64 個まとめて mma_f16 で掛ける。同じタイルを 64 割り当てで使い回すので、
+// デ量子化の回数は割り当て 64 個に 1 回になる。活性も f16 にする。
+// グリッドは (rows / 64, 使われうる expert の数)、128 スレッド。ワープ w が行 16w..16w+15 と 64 列 (8 列のタイル 8 つ) を計算する。
+// inter なら行 r < rows / 2 (gate) を列 2r、残り (up) を列 2(r - rows / 2) + 1 に書く (situ_rows が読む並び)
+#define GGM_N 64
+template <unsigned TY> __device__ __forceinline__ void moe_gg_gemm_t(const u8* w, const u8* tab, int rb, int K, int rows, const int* order, const int* off,
+                                                         const float* x, int xdiv, float* y, int inter, unsigned* Ws, unsigned* Xs, int* as) {
+    constexpr int GB = gg_group_bytes(TY);
+    PDL();
+    int e = moe_gg_expert(off, blockIdx.y);
+    if (e < 0) return;
     int beg = off[e], end = off[e + 1];
-    if (beg == end || (ty2 != 42 && ty2 != 20)) return;
-    const u8* w = w2 + ((size_t)e * D + r0) * row2;
-    for (int c0 = beg; c0 < end; c0 += 8) {
-        int cnt = min(8, end - c0);
-        int col = c0 + g;
-        const float* xr = (g < cnt) ? act + (size_t)order[col] * FF : nullptr;
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-        for (int k0 = 0; k0 < FF; k0 += 16) {
-            unsigned b0 = xr ? h2pack(xr[k0 + 2 * t], xr[k0 + 2 * t + 1]) : 0u;
-            unsigned b1 = xr ? h2pack(xr[k0 + 2 * t + 8], xr[k0 + 2 * t + 9]) : 0u;
-            unsigned a[4];
-            gg_a_down(ty2, w, row2, tab, k0, lane, a);
-            mma_f16(acc, a, b0, b1);
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3, r0 = blockIdx.x * 64;
+    const u8* we = w + ((size_t)e * rows + r0) * rb;
+    for (int c0 = beg; c0 < end; c0 += GGM_N) {
+        __syncthreads(); // 前の組の as を読み終えてから書き換える
+        if (tid < GGM_N) as[tid] = c0 + tid < end ? order[c0 + tid] : -1;
+        float acc[GGM_N / 8][4] = {};
+        for (int k0 = 0; k0 < K; k0 += 64) {
+            __syncthreads();
+            // 重み: 64 行 x 64 要素を 8 要素ずつ (1 スレッド 4 組)。要素 k は 256 要素のグループ k / 256 のレーン (k % 256) / 8
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                int u = tid + q * 128, r = u >> 3, k = k0 + (u & 7) * 8;
+                float v[8];
+                gg_lane8(TY, we + (size_t)r * rb + (k >> 8) * GB, tab, (k & 255) >> 3, v);
+                *(uint4*)(Ws + r * (WST / 2) + (u & 7) * 4) = make_uint4(h2pack(v[0], v[1]), h2pack(v[2], v[3]), h2pack(v[4], v[5]), h2pack(v[6], v[7]));
+            }
+            // 活性: 64 割り当て x 64 要素。1 スレッドが 1 割り当ての 32 要素
+            {
+                int j = tid >> 1, kc = (tid & 1) * 32, a = as[j];
+                #pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    uint4 o = make_uint4(0, 0, 0, 0);
+                    if (a >= 0) {
+                        const float4* p = (const float4*)(x + (size_t)(a / xdiv) * K + k0 + kc + q * 8);
+                        float4 p0 = p[0], p1 = p[1];
+                        o = make_uint4(h2pack(p0.x, p0.y), h2pack(p0.z, p0.w), h2pack(p1.x, p1.y), h2pack(p1.z, p1.w));
+                    }
+                    *(uint4*)(Xs + j * (WST / 2) + kc / 2 + q * 4) = o;
+                }
+            }
+            __syncthreads();
+            int nj = min(GGM_N, end - c0);
+            #pragma unroll
+            for (int ks = 0; ks < 64; ks += 16) {
+                int r = warp * 16 + g, k = ks / 2 + t;
+                unsigned a[4] = {Ws[r * (WST / 2) + k], Ws[(r + 8) * (WST / 2) + k], Ws[r * (WST / 2) + k + 4], Ws[(r + 8) * (WST / 2) + k + 4]};
+                #pragma unroll
+                for (int j = 0; j < GGM_N / 8; j++)
+                    if (j * 8 < nj) mma_f16(acc[j], a, Xs[(j * 8 + g) * (WST / 2) + k], Xs[(j * 8 + g) * (WST / 2) + k + 4]);
+            }
         }
+        // acc[j]: [0], [1] が行 g の列 2t, 2t+1、[2], [3] が行 g + 8
         #pragma unroll
-        for (int c = 0; c < 2; c++) {
-            int cc = 2 * t + c;
-            if (cc < cnt) {
-                size_t o = (size_t)order[c0 + cc] * D + r0 + g;
-                yd[o] = acc[c];
-                yd[o + 8] = acc[2 + c];
+        for (int j = 0; j < GGM_N / 8; j++) {
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int col = j * 8 + 2 * t + (c & 1), r = r0 + warp * 16 + g + (c >> 1) * 8;
+                if (col < GGM_N && as[col] >= 0) {
+                    int o = inter ? (r < rows / 2 ? 2 * r : 2 * (r - rows / 2) + 1) : r;
+                    y[(size_t)as[col] * rows + o] = acc[j][c];
+                }
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) moe_gg_gemm(const u8* w, const u8* tab, unsigned ty, int rb, int K, int rows, const int* order, const int* off,
+                                                              const float* x, int xdiv, float* y, int inter) {
+    __shared__ __align__(16) unsigned Ws[64 * WST / 2], Xs[GGM_N * WST / 2];
+    __shared__ int as[GGM_N];
+#define GEMM(TY) moe_gg_gemm_t<TY>(w, tab, rb, K, rows, order, off, x, xdiv, y, inter, Ws, Xs, as)
+    GG_DISPATCH(ty, GEMM)
+#undef GEMM
 }
 
 // ---- (GGUF) 出力層を IQ4_XS のまま読む ----

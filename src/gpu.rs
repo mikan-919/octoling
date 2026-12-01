@@ -483,7 +483,7 @@ const KERNELS: [&str; 94] = [
     "moe_down_gg",
     "moe_up_gg_sorted",
     "moe_down_gg_sorted",
-    "moe_down_gg_mma",
+    "moe_gg_gemm",
 ];
 
 fn as_bytes<T>(v: &[T]) -> &[u8] {
@@ -1988,13 +1988,17 @@ impl Gpu {
                     k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
                     // 使われる expert は多くても t * TOP_K 個。グリッドの y はその数だけにする
                     let ne = (t * TOP_K).min(N_EXP);
-                    k!(self, "moe_up_gg_sorted", (FF / 64, ne), 256, 0;
-                        w13, tab, ty13 as i32, row13, b.order, b.off, b.h, xq, xs, b.act);
-                    if t > SPEC_T && !gg_scalar() && (ty2 == 42 || ty2 == 20) {
-                        // prefill の down はテンソルコア (f16 の A 断片 + mma_f16) で掛ける
-                        k!(self, "moe_down_gg_mma", (D / 64, N_EXP), 128, 0;
-                            w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                    if t > SPEC_T && !gg_scalar() {
+                        // prefill は重みのタイルを f16 にして、expert の割り当て 64 個ずつテンソルコアで掛ける。
+                        // gate/up は gu に交互に並べて書き、situ_rows で act にする
+                        k!(self, "moe_gg_gemm", (2 * FF / 64, ne), 128, 0;
+                            w13, tab, ty13 as i32, row13, D as i32, (2 * FF) as i32, b.order, b.off, b.h, TOP_K as i32, b.gu, 1i32);
+                        k!(self, "situ_rows", (t * TOP_K * FF).div_ceil(256), 256, 0; b.gu, b.act, n);
+                        k!(self, "moe_gg_gemm", (D / 64, ne), 128, 0;
+                            w2, tab, ty2 as i32, row2, FF as i32, D as i32, b.order, b.off, b.act, 1i32, b.yd, 0i32);
                     } else {
+                        k!(self, "moe_up_gg_sorted", (FF / 64, ne), 256, 0;
+                            w13, tab, ty13 as i32, row13, b.order, b.off, b.h, xq, xs, b.act);
                         k!(self, "moe_down_gg_sorted", (D / 4, ne), 128, 0;
                             w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
                     }
@@ -2053,7 +2057,7 @@ fn stamping() -> bool {
     *ON
 }
 
-/// OCTO_GG_SCALAR を付けると、prefill の GGUF の down をテンソルコアではなく f32 のスカラー積で計算する (比べるため)
+/// OCTO_GG_SCALAR を付けると、prefill の GGUF の expert をテンソルコアではなく検証と同じスカラー積で計算する (比べるため)
 fn gg_scalar() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_GG_SCALAR").is_some());
     *ON

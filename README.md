@@ -210,7 +210,7 @@ mv models/dflash2/model.safetensors models/gsq-rco/dflash2.safetensors
 
 DFlash2 を使わない場合は、最後の2行を省きます。
 
-読みられるのは GGUF v3 で、expert が IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。expert の量子化バイト列は VRAM に載せ、計算時に GPU が格子表を使って直接デ量子化します（`chat`・`bench`・`serve` で使えます）。`bench` で `OCTO_CPU=1` なら従来どおり CPU でデ量子化します。格子の値が整数の形式（IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S）の gate/up は、活性を 64 要素ごとに int8 にして dp4a（int8 4 つの積和を 1 命令で行う命令）で掛けます。注意の行列は SQ-10 と同じ行ごとのスケールの int8 に量子化し直して読み、出力層が IQ4_XS ならそのまま読みます。そのため GGUF の値をそのまま使う計算とは logits が少し違います（1,000 位置の教師強制で、正解の負の対数尤度は 2.954 から 2.963）。IQ2_S のビルド（9.3 GB）の生成は、下書きなしで約 100 tokens/s でした。DFlash2 を使うと、「下書きモデルの比較」の節と同じ4つの入力で、コードの依頼 139.7、英語の文章の依頼 105.0、日本語の依頼 91.6、思考ありの依頼 137.7 tokens/s でした（`spec_bench`、貪欲法、各入力の後に 256 トークン、RTX 5060 Ti 16 GB）。1,420 トークンの prefill は 2.3 秒でした。
+読みられるのは GGUF v3 で、expert が IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S・Q2_0・IQ4_NL のいずれか、それ以外のテンソルが BF16・F32・Q8_0・Q4_K・Q5_K・Q6_K・IQ4_XS のビルドです。ほかの量子化の組み合わせや `dspark-*.gguf` は読めません。expert の量子化バイト列は VRAM に載せ、計算時に GPU が格子表を使って直接デ量子化します（`chat`・`bench`・`serve` で使えます）。`bench` で `OCTO_CPU=1` なら従来どおり CPU でデ量子化します。格子の値が整数の形式（IQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S）の gate/up は、活性を 64 要素ごとに int8 にして dp4a（int8 4 つの積和を 1 命令で行う命令）で掛けます。注意の行列は SQ-10 と同じ行ごとのスケールの int8 に量子化し直して読み、出力層が IQ4_XS ならそのまま読みます。そのため GGUF の値をそのまま使う計算とは logits が少し違います（1,000 位置の教師強制で、正解の負の対数尤度は 2.954 から 2.963）。IQ2_S のビルド（9.3 GB）の生成は、下書きなしで約 100 tokens/s でした。DFlash2 を使うと、「下書きモデルの比較」の節と同じ4つの入力で、コードの依頼 133.8、英語の文章の依頼 100.3、日本語の依頼 94.2、思考ありの依頼 138.5 tokens/s でした（`spec_bench`、貪欲法、各入力の後に 256 トークン、RTX 5060 Ti 16 GB）。1,420 トークンの prefill は 1.1 秒でした。prefill の expert の積は、重みのタイルを f16 にしてテンソルコアで掛けます。
 
 ### 公式の重み
 
@@ -430,6 +430,7 @@ nix develop -c target/release/examples/spec_bench models/sq10 @prompt.txt 256
 | `OCTO_GPU_DUMP` | GPU 版で `OCTO_DUMP` と同じ形式のファイルを書く。通常（CUDA Graph 再生）は `OCTO_GG_CPU=1` が必要。GPU dequant 経路の h を見るときは `OCTO_TRACE=1` を併用する（グラフを切って層ごとに読むので遅い） |
 | `OCTO_CPU_H` | `OCTO_GPU_DUMP` の書き出しついでに、CPU 側の `OCTO_DUMP` ファイルと先頭から比べ、最初の大きな差分とトークンごとの最大差分を出す。expert の id と重みの最初の不一致も出す（GPU dequant 経路では GPU が選んだ id/重みを記録する） |
 | `OCTO_GG_CPU` | GGUF の expert を GPU の dequant カーネルではなく CPU で計算する（切り分け用） |
+| `OCTO_GG_SCALAR` | GGUF の prefill の expert の積を、テンソルコアではなく検証と同じスカラーのカーネルで計算する（比べる用） |
 | `OCTO_CPU_KV_F16` / `OCTO_CPU_KV_BF16` | CPU 版の KV を GPU と同じ丸めにする（`1` で両方、`k` / `v` で片方）。CPU と GPU の logits を同じ精度で比べるのに使う |
 | `OCTO_FORCE` | spec_bench で、本体が選んだトークンをファイルのトークン ID の列に置き換える |
 
