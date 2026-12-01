@@ -5,6 +5,7 @@ pub mod kv_cache;
 pub mod model;
 pub mod nvfp4;
 pub mod pool;
+pub mod qsa;
 pub mod serve;
 pub mod st;
 pub mod strata;

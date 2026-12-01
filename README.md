@@ -220,6 +220,24 @@ hf download thinkingmachines/Inkling-2-Mini --local-dir models/official
 
 ディレクトリに `model-00001-of-00001.safetensors` があれば公式の重みを、無ければ `.gguf` のファイル、それも無ければ `.strata` のファイルを読みます。画像の部分の重みは使いません。
 
+### QSA Indexer（`QSAW` v1、長い文脈の疎注意）
+
+[tamanekokoro/Inkling-2-Mini-QSA-Indexer](https://huggingface.co/tamanekokoro/Inkling-2-Mini-QSA-Indexer) が配布する Qwen Sparse Attention（QSA）用のインデクサ（`inkling2-qsa-indexer-v3.bin`、22.5 MiB、`QSAW` v1 形式）を併用すると、全注意の 8 仮想層（`vl = 5, 11, 17, 23, 29, 35, 41, 47`）で 4 トークンごとのブロックを採点し、先頭の sink・末尾の local と上位の remote ブロックだけ（既定の予算 4,096 トークン）に注意を絞って長い文脈の prefill と生成を高速化できます。SQ-10・GGUF・公式の重みのどれとも組み合わせられます。
+
+```sh
+hf download tamanekokoro/Inkling-2-Mini-QSA-Indexer --include "inkling2-qsa-indexer-v3.bin" --local-dir models/qsa
+```
+
+使う時は `--qsa-indexer` フラグまたは `OCTO_QSA` 環境変数でファイル（または `models/qsa` ディレクトリ）を指定するか、`inkling2-qsa-indexer-v3.bin` を本体モデルと同じディレクトリに置きます（`Model::open` が `QSAW` ヘッダを自動検出します。自動検出を止めたい時は `OCTO_QSA=0`）。`serve`・`chat`・`bench` のどれでも同じオプションが使えます。
+
+```sh
+OCTO_CTX=65536 ./target/release/octoling bench models/sq10 @prompt.txt 128 \
+  --qsa-indexer models/qsa/inkling2-qsa-indexer-v3.bin \
+  --qsa-budget 4096 --qsa-local 256 --qsa-sink 16
+```
+
+予算以下の位置では密注意のまま計算し、予算を超えた位置から疎注意に切り替わります。文脈長が VRAM に収まらない時は global 層の KV を主記憶に置き、疎注意で選ばれたブロックだけを読みます（1M 文脈まで対応）。
+
 ## 使い方
 
 `octoling` を引数なしで実行すると、使い方が出ます。
@@ -329,6 +347,10 @@ generated 128 tokens: 98.3 tok/s
 |---|---|---|
 | `OCTO_CTX` | 文脈長の上限（トークン）。global 層（文脈の全体を見る注意の層）の KV は VRAM に余裕がある限り GPU に置く。8,192 を超えると FP8 になり（`OCTO_KV`）、16 GB の GPU で 131,072 まで入る。VRAM が足りない場合だけ主記憶に置き、注意を CPU で計算して下書きモデルも使わない（1 トークンに 32 KB） | 8192 |
 | `OCTO_KV` | global 層の KV キャッシュの形式。`bf16` か `fp8`（E4M3。1 トークンに 16 KB で、bf16 の半分）。`f16` は旧名として受け付ける（bf16 と同じ 2 バイト）。KV を主記憶に置くときは常に bf16 | `OCTO_CTX` が 8,192 を超えると `fp8`、それ以外は `bf16` |
+| `OCTO_QSA` | QSA Indexer（`QSAW` v1）のファイルまたはディレクトリへのパス。`0` で自動検出を無効化（CLI フラグ `--qsa-indexer` が優先） | 重みディレクトリ内の `QSAW` v1 を自動検出 |
+| `OCTO_QSA_BUDGET` | QSA 疎注意のトークン予算（`--qsa-budget` が優先） | 4096 |
+| `OCTO_QSA_LOCAL` | QSA で末尾に必ず残す local トークン数（`--qsa-local` が優先） | 256 |
+| `OCTO_QSA_SINK` | QSA で先頭に必ず残す sink トークン数（`--qsa-sink` が優先） | 16 |
 | `OCTO_DRAFT` | `0` で下書きモデルを使わない。`dspark` で、`dflash2.safetensors` があっても DSpark を使う。公式の重みでは `1` の時だけ使う（確かめる計算が遅く、下書きの分を取り返せないことが多いため） | SQ-10 は使う |
 | `OCTO_TAU` | 下書きを止めるしきい値。下書きの第1候補の確率の積がこれを下回ったら、そこで下書きを止める。実際のしきい値は、それまでの当たり方で 0.5〜2 倍に補正する | 0.35 |
 | `OCTO_KV_GB` | serve が主記憶に残す文脈の合計の上限（GB） | 4 |
@@ -376,6 +398,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 | `src/gpu/host_attn.rs` | 主記憶の KV に対する注意（CPU） |
 | `src/model.rs` | CPU だけの順伝播（GPU 版と比べる基準） |
 | `src/gguf.rs` | GSQ-RCO `.gguf` の読み込みとデ量子化 |
+| `src/qsa.rs` | `QSAW` v1（QSA Indexer）の読み込みと CPU 参照実装 |
 | `src/strata.rs` | `.strata` の読み込み |
 | `src/tq.rs` | `experts.tq`（トレリス量子化の expert）の読み込み |
 | `src/st.rs`・`src/nvfp4.rs`・`src/kernels.rs` | safetensors の読み込み、NVFP4 の展開、AVX-512 の内積 |
@@ -441,6 +464,7 @@ nix develop -c target/release/examples/spec_bench models/sq10 @prompt.txt 256
 
 - 順伝播の仕様は [llama.cpp](https://github.com/ggml-org/llama.cpp) の `src/models/inkling2.cpp` と `inkling2-loop.cpp` に合わせました。
 - `.strata` の形式は [Strata](https://github.com/Niko1221/Strata)（MIT）の `strata_reader.cpp`・`ink_manifest.h`・`sk_codecs.cpp` に合わせました。
+- QSA Indexer（`QSAW` v1）の形式とブロック採点の計算は [Tamanekokko/Strata](https://github.com/Tamanekokko/Strata)（MIT）の `tools/qsa/train_qsa_modal_v3.py`・`inkling2_engine.cu` および [tamanekokoro/Inkling-2-Mini-QSA-Indexer](https://huggingface.co/tamanekokoro/Inkling-2-Mini-QSA-Indexer) に合わせました。
 - 下書きモデル DSpark の構造は [Xolotl](https://github.com/Indras-Mirror/Xolotl)（MIT）の `src/program/inkling_dspark.cpp` と、llama.cpp の `src/models/dspark.cpp` に合わせました。
 - 下書きモデル DFlash2 の計算は [z-lab/dflash](https://github.com/z-lab/dflash) の `dflash/model.py`、[SGLang](https://github.com/sgl-project/sglang) の `srt/models/dflash.py`、[incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)（Apache-2.0）の `sglang_inkling_dflash2.py` に合わせました。方式の説明は [Inco AI のブログ](https://inco.ai/blog/dflash2/) にあります。
 

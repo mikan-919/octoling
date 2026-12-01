@@ -40,6 +40,8 @@ __device__ __forceinline__ float h2f(half_t h) {
     return f;
 }
 
+__device__ __forceinline__ float2 h2f2(unsigned u) { return make_float2(h2f((half_t)u), h2f((half_t)(u >> 16))); }
+
 // KV キャッシュの丸め。f2bf / bf / pack2 は下の GEMM 用の定義と同じものを使う
 __device__ __forceinline__ kv_t f2kv(float f) { return f2bf(f); }
 __device__ __forceinline__ float kv2f(kv_t h) { return bf(h); }
@@ -271,10 +273,11 @@ __device__ __forceinline__ void store_y(float acc[4][4], int r0, F put) {
     }
 }
 
-// Y[t][r] = sum_c W[r][c] X[t][c]。W は BF16 の [rows, cols]、cols は 64 の倍数。グリッドは (rows/64, T/32)、128スレッド。
+// Y[t][r] = sum_c W[r][c] X[t][c]。W は BF16 (F16W=false) または FP16 (F16W=true) の [rows, cols]、cols は 64 の倍数。グリッドは (rows/64, T/32)、128スレッド。
 // 重みと活性を f16 にしてテンソルコア (f32 累積) で掛ける。BF16 の重みは f16 の正規数の範囲なら誤差なく移る。
 // ブロックは 64行 x 32列 (トークン) を受け持ち、K は 64 ずつ共有メモリに載せる。次の K の分は、今の分の積和の前にレジスタへ読んでおく
-extern "C" __global__ void gemm_bf16(const bf16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int T) {
+template <bool F16W>
+__device__ __forceinline__ void gemm_w16_impl(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int T) {
     PDL();
     __shared__ __align__(16) unsigned Ws[64 * WST / 2], Xs[2][32 * WST / 2];
     int r0 = blockIdx.x * 64, t0 = blockIdx.y * 32, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -296,20 +299,25 @@ extern "C" __global__ void gemm_bf16(const bf16* __restrict__ w, const float* __
     for (int k0 = 0; k0 < cols; k0 += 64) {
         __syncthreads();
         #pragma unroll
-        for (int q = 0; q < 4; q++) *(uint4*)(Ws + wr * (WST / 2) + wc / 2 + q * 4) = make_uint4(bf2h(wv[q].x), bf2h(wv[q].y), bf2h(wv[q].z), bf2h(wv[q].w));
-        #pragma unroll
-        for (int q = 0; q < 4; q += 2)
-            {
-                const float* f = (const float*)&xv[q];
-                unsigned hi[4], lo[4];
-                #pragma unroll
-                for (int i = 0; i < 4; i++) {
-                    hi[i] = h2pack(f[2 * i], f[2 * i + 1]);
-                    lo[i] = h2pack(f[2 * i] - h2f(hi[i] & 0xffff), f[2 * i + 1] - h2f(hi[i] >> 16));
-                }
-                *(uint4*)(Xs[0] + xj * (WST / 2) + xc / 2 + q * 2) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
-                *(uint4*)(Xs[1] + xj * (WST / 2) + xc / 2 + q * 2) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        for (int q = 0; q < 4; q++) {
+            if constexpr (F16W) {
+                *(uint4*)(Ws + wr * (WST / 2) + wc / 2 + q * 4) = wv[q];
+            } else {
+                *(uint4*)(Ws + wr * (WST / 2) + wc / 2 + q * 4) = make_uint4(bf2h(wv[q].x), bf2h(wv[q].y), bf2h(wv[q].z), bf2h(wv[q].w));
             }
+        }
+        #pragma unroll
+        for (int q = 0; q < 4; q += 2) {
+            const float* f = (const float*)&xv[q];
+            unsigned hi[4], lo[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                hi[i] = h2pack(f[2 * i], f[2 * i + 1]);
+                lo[i] = h2pack(f[2 * i] - h2f(hi[i] & 0xffff), f[2 * i + 1] - h2f(hi[i] >> 16));
+            }
+            *(uint4*)(Xs[0] + xj * (WST / 2) + xc / 2 + q * 2) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+            *(uint4*)(Xs[1] + xj * (WST / 2) + xc / 2 + q * 2) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        }
         __syncthreads();
         if (k0 + 64 < cols) fetch(k0 + 64);
         #pragma unroll
@@ -325,6 +333,14 @@ extern "C" __global__ void gemm_bf16(const bf16* __restrict__ w, const float* __
     store_y(acc, r0, [&](int r, int c, float v) {
         if (r < rows && t0 + c < T) y[(size_t)(t0 + c) * rows + r] = v;
     });
+}
+
+extern "C" __global__ void gemm_bf16(const bf16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int T) {
+    gemm_w16_impl<false>(w, x, y, rows, cols, T);
+}
+
+extern "C" __global__ void gemm_f16(const half_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int T) {
+    gemm_w16_impl<true>(w, x, y, rows, cols, T);
 }
 
 // ---- Q8 の行列 (SQ 形式の本体): [rows] の f32 スケールのあとに int8 [rows][cols] ----
@@ -1061,9 +1077,9 @@ __device__ __forceinline__ size_t kv_row(int j, int ring) { return (size_t)(ring
 __device__ void attn_combine(const float* qx, const float* part, float* out, int h, int tt, int nsp);
 
 // 最後に終わった分割のブロックが、その 3 ヘッドの部分結果を合わせて ob [T][3072] に書く。done は KV ヘッドごとの終わった分割の数 [T][24] (最後のブロックが 0 に戻す)
-template <bool BATCH>
+template <bool BATCH, bool QSA>
 __device__ __forceinline__ void attn_part_impl(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp,
-                                               const int* sids, int kv_rows, int ring, float* ob, unsigned* done) {
+                                               const int* sids, int kv_rows, int ring, float* ob, unsigned* done, const int* sel, int k_blk, int T_arg) {
     PDL();
     __shared__ float sc[3][SUB];
     __shared__ float osum[4][3][HD];
@@ -1071,10 +1087,20 @@ __device__ __forceinline__ void attn_part_impl(const float* qx, const kv_t* kc, 
     const float* q0 = qx + (size_t)tt * QX;
     int pos = BATCH ? posp[tt] : (*posp + tt), first = ring ? max(0, pos + 1 - EXTENT) : 0, n = pos + 1;
     size_t kv_base = BATCH ? (size_t)sids[tt] * kv_rows * 1024 : 0;
+    int n_end = BATCH ? n : (*posp + T_arg);
+    int n_full_blk = n_end >> 2;
+    bool sparse = QSA && !ring && (n_full_blk > k_blk);
+    int n_tail = sparse ? (n_end - n_full_blk * 4) : 0;
+    const int* sel_row = sparse ? (sel + (size_t)(BATCH ? tt : 0) * k_blk) : nullptr;
     // 分割の数はキー KPS_P 個に 1 つ (最大 NSPLIT)。使わない分割のブロックはすぐ終わる
-    int n_keys = n - first, nsp = min(NSPLIT, max(1, (n_keys + KPS_P - 1) / KPS_P));
+    int n_keys = sparse ? (k_blk * 4 + n_tail) : (n - first);
+    int nsp = min(NSPLIT, max(1, (n_keys + KPS_P - 1) / KPS_P));
     if (split >= nsp) return;
-    int chunk = (n_keys + nsp - 1) / nsp, j0 = first + split * chunk, j1 = min(n, j0 + chunk);
+    int chunk = (n_keys + nsp - 1) / nsp, i0 = split * chunk, i1 = min(n_keys, i0 + chunk);
+    auto pos_of = [&](int idx) -> int {
+        if (!sparse) return first + idx;
+        return idx < k_blk * 4 ? sel_row[idx >> 2] * 4 + (idx & 3) : n_full_blk * 4 + (idx - k_blk * 4);
+    };
     int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     // レーンは次元 4 * lane..+3 と、相対位置の成分 lane (< NREL) を持つ
     float4 q[3];
@@ -1086,18 +1112,25 @@ __device__ __forceinline__ void attn_part_impl(const float* qx, const kv_t* kc, 
         rl[h] = lane < NREL ? q0[R_OFF + head * NREL + lane] : 0.f;
     }
     float m[3] = {-INFINITY, -INFINITY, -INFINITY}, z[3] = {}, o[3][4] = {};
-    for (int s0 = j0; s0 < j1; s0 += SUB) {
-        int s1 = min(j1, s0 + SUB);
+    for (int s0 = i0; s0 < i1; s0 += SUB) {
+        int s1 = min(i1, s0 + SUB);
         // スコア: ワープがキーを 1 つずつ受け持つ。q.k / sqrt(HD) と相対位置バイアスを、ワープの和で一度に求める
         #pragma unroll 4
-        for (int j = s0 + warp; j < s1; j += 4) {
-            float4 k = kv4(kc, kv_base + kv_row(j, ring) + kvh * HD + lane * 4, ring);
+        for (int idx = s0 + warp; idx < s1; idx += 4) {
+            int j = pos_of(idx);
             int d = pos - j;
+            if (sparse && d < 0) {
+                if (lane == 0)
+                    #pragma unroll
+                    for (int h = 0; h < 3; h++) sc[h][idx - s0] = -INFINITY;
+                continue;
+            }
+            float4 k = kv4(kc, kv_base + kv_row(j, ring) + kvh * HD + lane * 4, ring);
             float rp = lane < NREL && d < EXTENT ? rel_proj[d * NREL + lane] : 0.f;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 float p = warp_sum((q[h].x * k.x + q[h].y * k.y + q[h].z * k.z + q[h].w * k.w) * rsqrtf((float)HD) + rl[h] * rp);
-                if (lane == 0) sc[h][j - s0] = p;
+                if (lane == 0) sc[h][idx - s0] = p;
             }
         }
         __syncthreads();
@@ -1105,8 +1138,13 @@ __device__ __forceinline__ void attn_part_impl(const float* qx, const kv_t* kc, 
         for (int h = 0; h < 3; h++) {
             float bm = -INFINITY;
             for (int i = t; i < s1 - s0; i += blockDim.x) bm = fmaxf(bm, sc[h][i]);
-            float mn = fmaxf(m[h], block_max(bm)), f = m[h] == -INFINITY ? 0.f : expf(m[h] - mn), zs = 0.f;
-            for (int i = t; i < s1 - s0; i += blockDim.x) zs += sc[h][i] = expf(sc[h][i] - mn);
+            float mn = fmaxf(m[h], block_max(bm));
+            float f = (m[h] == -INFINITY || mn == -INFINITY) ? 0.f : expf(m[h] - mn), zs = 0.f;
+            for (int i = t; i < s1 - s0; i += blockDim.x) {
+                float ev = sc[h][i] == -INFINITY ? 0.f : expf(sc[h][i] - mn);
+                sc[h][i] = ev;
+                zs += ev;
+            }
             z[h] = z[h] * f + block_sum(zs);
             #pragma unroll
             for (int c = 0; c < 4; c++) o[h][c] *= f;
@@ -1115,7 +1153,9 @@ __device__ __forceinline__ void attn_part_impl(const float* qx, const kv_t* kc, 
         // 値: ワープがキーを分け、レーンが 4 次元ずつ積和する
         #pragma unroll 8
         for (int i = warp; i < s1 - s0; i += 4) {
-            float4 v = kv4(vc, kv_base + kv_row(s0 + i, ring) + kvh * HD + lane * 4, ring);
+            int j = pos_of(s0 + i);
+            if (sparse && j > pos) continue;
+            float4 v = kv4(vc, kv_base + kv_row(j, ring) + kvh * HD + lane * 4, ring);
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 float p = sc[h][i];
@@ -1161,13 +1201,25 @@ __device__ __forceinline__ void attn_part_impl(const float* qx, const kv_t* kc, 
 
 extern "C" __global__ void attn_part(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp, int ring,
                                      float* ob, unsigned* done) {
-    attn_part_impl<false>(qx, kc, vc, rel_proj, part, posp, nullptr, 0, ring, ob, done);
+    attn_part_impl<false, false>(qx, kc, vc, rel_proj, part, posp, nullptr, 0, ring, ob, done, nullptr, 0, 1);
 }
 
 // (複数ストリーム同時生成用) 各行 tt が別々のストリーム sids[tt] の KV キャッシュ (位置 posp[tt]) を読む
 extern "C" __global__ void attn_part_batch(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp,
                                            const int* sids, int kv_rows, int ring, float* ob, unsigned* done) {
-    attn_part_impl<true>(qx, kc, vc, rel_proj, part, posp, sids, kv_rows, ring, ob, done);
+    attn_part_impl<true, false>(qx, kc, vc, rel_proj, part, posp, sids, kv_rows, ring, ob, done, nullptr, 0, 1);
+}
+
+// (QSA 疎注意、T <= 8 単一ストリーム) sel[0..k_blk] の選択ブロック + 末尾 0..3 トークンのみに注意する (予算以下なら自動的に密注意)
+extern "C" __global__ void attn_part_qsa(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp, int ring,
+                                         float* ob, unsigned* done, const int* sel, int k_blk, int T) {
+    attn_part_impl<false, true>(qx, kc, vc, rel_proj, part, posp, nullptr, 0, ring, ob, done, sel, k_blk, T);
+}
+
+// (QSA 疎注意、複数ストリーム同時生成) ストリームごとに sel[tt * k_blk ..] の選択ブロック + 末尾のみに注意する
+extern "C" __global__ void attn_part_batch_qsa(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp,
+                                               const int* sids, int kv_rows, int ring, float* ob, unsigned* done, const int* sel, int k_blk) {
+    attn_part_impl<true, true>(qx, kc, vc, rel_proj, part, posp, sids, kv_rows, ring, ob, done, sel, k_blk, 1);
 }
 
 // (2 <= T <= 8、VRAM の KV) 検証の注意をテンソルコア (bf16 入力、f32 累積) で計算する。attn_part はトークンとヘッドごとにブロックを分け、
@@ -1179,18 +1231,28 @@ extern "C" __global__ void attn_part_batch(const float* qx, const kv_t* kc, cons
 // 相対位置のバイアスは、キーの組ごとに [行][キー] の表を共有メモリに作って足す
 #define TK 16
 #define TST (HD + 8) // 共有メモリの行の長さ (bf16)
-extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp,
-                                                          int ring, float* ob, unsigned* done, int T) {
+template <bool QSA>
+__device__ __forceinline__ void attn_tc_impl(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp,
+                                             int ring, float* ob, unsigned* done, int T, const int* sel, int k_blk) {
     PDL();
     __shared__ __align__(16) kv_t Ks[2][TK * TST], Vs[2][TK * TST];
     __shared__ float rs[24][NREL], bias[2][24][TK];
     __shared__ float mbuf[2][32][68]; // キーの組 1 の状態 (o 64、m 2、z 2) をレーンごとに置き、組 0 が合わせる
+    __shared__ int Js[2][TK];
     __shared__ bool last;
     int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3, mt = warp & 1, grp = warp >> 1, kvh = blockIdx.x, split = blockIdx.y;
     int pos0 = *posp, first = ring ? max(0, pos0 + 1 - EXTENT) : 0, jend = pos0 + T;
-    int n_keys = jend - first, nsp = min(NSPLIT, max(1, (n_keys + KPS_TC - 1) / KPS_TC));
+    int n_full_blk = jend >> 2;
+    bool sparse = QSA && !ring && (n_full_blk > k_blk);
+    int n_tail = sparse ? (jend - n_full_blk * 4) : 0;
+    int n_keys = sparse ? (k_blk * 4 + n_tail) : (jend - first);
+    int nsp = min(NSPLIT, max(1, (n_keys + KPS_TC - 1) / KPS_TC));
     if (split >= nsp) return;
-    int chunk = (n_keys + nsp - 1) / nsp, j0 = first + split * chunk, j1 = min(jend, j0 + chunk);
+    int chunk = (n_keys + nsp - 1) / nsp, i0 = split * chunk, i1 = min(n_keys, i0 + chunk);
+    auto pos_of = [&](int idx) -> int {
+        if (!sparse) return first + idx;
+        return idx < k_blk * 4 ? sel[idx >> 2] * 4 + (idx & 3) : n_full_blk * 4 + (idx - k_blk * 4);
+    };
     // レーンの行は、タイル 0 ならヘッド 0, 1 のトークン g、タイル 1 ならヘッド 2 のトークン g (もう1行は埋め草)
     int hrow[2] = {mt ? 2 : 0, mt ? -1 : 1};
     bool rok[2] = {g < T, g < T && !mt};
@@ -1212,19 +1274,20 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
     float m[2] = {-INFINITY, -INFINITY}, z[2] = {}, o[16][4] = {};
     // キーの塊 (2組 x TK 個) は、前の塊の積和の前にレジスタへ読んでおく。スレッドは 16 バイト単位 tid + 128q (q < 4) を受け持つ
     uint4 kr[4], vr[4];
-    auto fetch = [&](int jt) {
+    auto fetch = [&](int it) {
         #pragma unroll
         for (int q = 0; q < 4; q++) {
-            int i = tid + 128 * q, gi = i / (TK * HD / 8), k = i % (TK * HD / 8) / (HD / 8), c = i % (HD / 8) * 8, j = jt + gi * TK + k;
+            int i = tid + 128 * q, gi = i / (TK * HD / 8), k = i % (TK * HD / 8) / (HD / 8), c = i % (HD / 8) * 8, idx = it + gi * TK + k;
             kr[q] = vr[q] = make_uint4(0, 0, 0, 0);
-            if (j < j1) {
+            if (idx < i1) {
+                int j = pos_of(idx);
                 kr[q] = kv8(kc, kv_row(j, ring) + kvh * HD + c, ring);
                 vr[q] = kv8(vc, kv_row(j, ring) + kvh * HD + c, ring);
             }
         }
     };
-    if (j0 < j1) fetch(j0);
-    for (int jt = j0; jt < j1; jt += 2 * TK) {
+    if (i0 < i1) fetch(i0);
+    for (int it = i0; it < i1; it += 2 * TK) {
         __syncthreads();
         #pragma unroll
         for (int q = 0; q < 4; q++) {
@@ -1232,9 +1295,15 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
             *(uint4*)&Ks[gi][k * TST + c] = kr[q];
             *(uint4*)&Vs[gi][k * TST + c] = vr[q];
         }
+        if (tid < 2 * TK) {
+            int gi = tid / TK, k = tid % TK, idx = it + tid;
+            Js[gi][k] = idx < i1 ? pos_of(idx) : -1;
+        }
         // 相対位置のバイアス [組][行][キー]。距離が EXTENT 以上なら 0
         for (int e = tid; e < 2 * 24 * TK; e += blockDim.x) {
-            int gi = e / (24 * TK), row = e % (24 * TK) / TK, k = e % TK, d = pos0 + row % 8 - (jt + gi * TK + k);
+            int gi = e / (24 * TK), row = e % (24 * TK) / TK, k = e % TK, idx = it + gi * TK + k;
+            int j = idx < i1 ? pos_of(idx) : -1;
+            int d = j >= 0 ? (pos0 + row % 8 - j) : -1;
             float b = 0.f;
             if (d >= 0 && d < EXTENT)
                 #pragma unroll
@@ -1242,8 +1311,7 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
             bias[gi][row][k] = b;
         }
         __syncthreads();
-        if (jt + 2 * TK < j1) fetch(jt + 2 * TK);
-        int jg = jt + grp * TK;
+        if (it + 2 * TK < i1) fetch(it + 2 * TK);
         float s[TK / 8][4] = {};
         #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
@@ -1258,8 +1326,8 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
         for (int nt = 0; nt < TK / 8; nt++)
             #pragma unroll
             for (int c = 0; c < 4; c++) {
-                int r = c >> 1, k = nt * 8 + 2 * t + (c & 1), j = jg + k, d = pos0 + g - j;
-                bool ok = rok[r] && j < j1 && d >= 0 && (!ring || d < EXTENT);
+                int r = c >> 1, k = nt * 8 + 2 * t + (c & 1), j = Js[grp][k], d = j >= 0 ? (pos0 + g - j) : -1;
+                bool ok = rok[r] && j >= 0 && d >= 0 && (!ring || d < EXTENT);
                 float v = ok ? s[nt][c] + bias[grp][ok ? 8 * hrow[r] + g : 0][k] : -INFINITY;
                 s[nt][c] = v;
                 mx[r] = fmaxf(mx[r], v);
@@ -1359,6 +1427,16 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const
     for (int tt = 0; tt < T; tt++)
         #pragma unroll
         for (int h = 0; h < 3; h++) attn_combine(qx, part, ob, kvh * 3 + h, tt, nsp);
+}
+
+extern "C" __global__ void __launch_bounds__(128) attn_tc(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp,
+                                                          int ring, float* ob, unsigned* done, int T) {
+    attn_tc_impl<false>(qx, kc, vc, rel_proj, part, posp, ring, ob, done, T, nullptr, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(128) attn_tc_qsa(const float* qx, const kv_t* kc, const kv_t* vc, const float* rel_proj, float* part, const int* posp,
+                                                              int ring, float* ob, unsigned* done, int T, const int* sel, int k_blk) {
+    attn_tc_impl<true>(qx, kc, vc, rel_proj, part, posp, ring, ob, done, T, sel, k_blk);
 }
 
 // (prefill) 注意の共通部分。グリッドは (KV ヘッド 8, T/AQ)、128スレッド。スレッドはトークン tid/AP の、KV を共有する 3 ヘッドの次元 (tid%AP)*AD から AD 個を受け持つ。
@@ -1659,6 +1737,164 @@ extern "C" __global__ void attn_fa(const float* qx, const kv_t* kc, const kv_t* 
             #pragma unroll
             for (int dn = 0; dn < 16; dn += 2) {
                 // V [キー][次元] を転置して読む: 行列 0,1 は次元 8dn のキー 0..7, 8..15、行列 2,3 は次元 8(dn+1)
+                const kv_t* a = &Vs[(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * FST + (dn + (lane >> 4)) * 8];
+                unsigned b0, b1, b2, b3, addr = (unsigned)__cvta_generic_to_shared(a);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                mma_bf16(o[dn], pa, b0, b1);
+                mma_bf16(o[dn + 1], pa, b2, b3);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        z[r] += __shfl_xor_sync(0xffffffffu, z[r], 1);
+        z[r] += __shfl_xor_sync(0xffffffffu, z[r], 2);
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        if (!qok[r]) continue;
+        const float* gate = qx + (size_t)tq[r] * QX + GATE_OFF + head * HD;
+        float* dst = out + (size_t)tq[r] * 3072 + head * HD;
+        #pragma unroll
+        for (int dn = 0; dn < 16; dn++) {
+            int dim = dn * 8 + 2 * t;
+            dst[dim] = o[dn][2 * r] / z[r] * sigmoidf(gate[dim]);
+            dst[dim + 1] = o[dn][2 * r + 1] / z[r] * sigmoidf(gate[dim + 1]);
+        }
+    }
+}
+
+// (prefill、QSA 疎注意の global 層) 16 トークングループごとに選択されたブロック (+ 末尾 0..3 トークン) にのみテンソルコアで注意する。
+// グリッドは (KV ヘッド 8, グループ数)、96 スレッド (3 ワープ = GQA の 3 ヘッド)。
+// blk_pos == nullptr なら VRAM の KV を直接読み、blk_pos != nullptr なら主記憶から圧縮転送した staging バッファ (sel は staging 内ブロック番号、blk_pos[u] が元のブロック番号) を読む。
+extern "C" __global__ void attn_fa_qsa(const float* qx, const kv_t* kc, const kv_t* vc, const float* relb, float* out, const int* posp,
+                                       const int* sel, const int* blk_pos, int k_blk, int sel_stride, int g0, int total_T) {
+    PDL();
+    __shared__ __align__(16) kv_t Ks[FK * FST], Vs[FK * FST];
+    __shared__ int Js[FK];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g_lane = lane >> 2, t = lane & 3;
+    int kvh = blockIdx.x, head = kvh * 3 + warp;
+    int g = g0 + blockIdx.y, t0 = g * 16, nq = min(16, total_T - t0);
+    int pos = *posp, p_last = pos + t0 + nq - 1;
+    int n_full_blk = (p_last + 1) >> 2;
+    bool compact = blk_pos != nullptr;
+    bool sparse = compact || (n_full_blk > k_blk);
+    int total_k = compact ? (min((p_last + 4) >> 2, sel_stride) * 4) : (sparse ? (k_blk * 4 + (p_last + 1 - n_full_blk * 4)) : (p_last + 1));
+    const int* sel_g = sel + (size_t)blockIdx.y * sel_stride;
+    int tq[2] = {t0 + g_lane, t0 + g_lane + 8};
+    bool qok[2] = {tq[0] < total_T, tq[1] < total_T};
+    unsigned qa[8][4];
+    const float sc = rsqrtf((float)HD);
+    #pragma unroll
+    for (int ks = 0; ks < 8; ks++) {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int r = i & 1, dim = ks * 16 + (i >> 1) * 8 + 2 * t;
+            float2 v = qok[r] ? *(const float2*)(qx + (size_t)tq[r] * QX + head * HD + dim) : make_float2(0.f, 0.f);
+            qa[ks][i] = pack2(v.x * sc, v.y * sc);
+        }
+    }
+    float sink = qx[(size_t)min(tq[0], total_T - 1) * QX + SINK_OFF + head];
+    float sink1 = qx[(size_t)min(tq[1], total_T - 1) * QX + SINK_OFF + head];
+    float m[2] = {sink, sink1}, z[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f}, o[16][4] = {};
+    const float* rb[2] = {relb + ((size_t)min(tq[0], total_T - 1) * 24 + head) * EXTENT, relb + ((size_t)min(tq[1], total_T - 1) * 24 + head) * EXTENT};
+    constexpr int FQ = (FK * HD / 8 + 95) / 96;
+    uint4 kr[FQ], vr[FQ];
+    int jr[FQ];
+    auto fetch = [&](int k0) {
+        #pragma unroll
+        for (int q = 0; q < FQ; q++) {
+            int i = tid + 96 * q, k = i / (HD / 8), c = i % (HD / 8) * 8, idx = k0 + k;
+            kr[q] = vr[q] = make_uint4(0, 0, 0, 0);
+            jr[q] = -1;
+            if (i < FK * HD / 8 && idx < total_k) {
+                int j_st = -1, j_orig = -1;
+                if (compact) {
+                    int u = sel_g[idx >> 2];
+                    if (u >= 0) {
+                        j_st = u * 4 + (idx & 3);
+                        j_orig = blk_pos[u] * 4 + (idx & 3);
+                    }
+                } else if (sparse) {
+                    if (idx < k_blk * 4) {
+                        j_st = j_orig = sel_g[idx >> 2] * 4 + (idx & 3);
+                    } else {
+                        j_st = j_orig = n_full_blk * 4 + (idx - k_blk * 4);
+                    }
+                } else {
+                    j_st = j_orig = idx;
+                }
+                if (j_st >= 0) {
+                    kr[q] = kv8(kc, (size_t)j_st * 1024 + kvh * HD + c, 0);
+                    vr[q] = kv8(vc, (size_t)j_st * 1024 + kvh * HD + c, 0);
+                    jr[q] = j_orig;
+                }
+            }
+        }
+    };
+    if (total_k > 0) fetch(0);
+    for (int k0 = 0; k0 < total_k; k0 += FK) {
+        __syncthreads();
+        #pragma unroll
+        for (int q = 0; q < FQ; q++) {
+            int i = tid + 96 * q, k = i / (HD / 8), c = i % (HD / 8) * 8;
+            if (i < FK * HD / 8) {
+                *(uint4*)&Ks[k * FST + c] = kr[q];
+                *(uint4*)&Vs[k * FST + c] = vr[q];
+                if (c == 0) Js[k] = jr[q];
+            }
+        }
+        __syncthreads();
+        if (k0 + FK < total_k) fetch(k0 + FK);
+        float s[FK / 8][4] = {};
+        #pragma unroll
+        for (int ks = 0; ks < 8; ks++) {
+            #pragma unroll
+            for (int nt = 0; nt < FK / 8; nt += 2) {
+                unsigned b[4];
+                ldb((const unsigned*)Ks, FST, nt * 8, ks * 16, b);
+                mma_bf16(s[nt], qa[ks], b[0], b[1]);
+                mma_bf16(s[nt + 1], qa[ks], b[2], b[3]);
+            }
+        }
+        float mx[2] = {-INFINITY, -INFINITY};
+        #pragma unroll
+        for (int nt = 0; nt < FK / 8; nt++) {
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int r = c >> 1, kk = nt * 8 + 2 * t + (c & 1), j = Js[kk], d = j >= 0 ? (pos + tq[r] - j) : -1;
+                bool ok = qok[r] && j >= 0 && d >= 0;
+                float v = ok ? s[nt][c] + (d < EXTENT ? rb[r][d] : 0.f) : -INFINITY;
+                s[nt][c] = v;
+                mx[r] = fmaxf(mx[r], v);
+            }
+        }
+        float f[2];
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+            float mn = fmaxf(m[r], mx[r]);
+            f[r] = __expf(m[r] - mn);
+            m[r] = mn;
+            z[r] *= f[r];
+        }
+        #pragma unroll
+        for (int nt = 0; nt < FK / 8; nt++) {
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                float p = s[nt][c] == -INFINITY ? 0.f : __expf(s[nt][c] - m[c >> 1]);
+                s[nt][c] = p;
+                z[c >> 1] += p;
+            }
+        }
+        #pragma unroll
+        for (int dn = 0; dn < 16; dn++) o[dn][0] *= f[0], o[dn][1] *= f[0], o[dn][2] *= f[1], o[dn][3] *= f[1];
+        #pragma unroll
+        for (int kk = 0; kk < FK / 16; kk++) {
+            unsigned pa[4] = {pack2(s[2 * kk][0], s[2 * kk][1]), pack2(s[2 * kk][2], s[2 * kk][3]), pack2(s[2 * kk + 1][0], s[2 * kk + 1][1]), pack2(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+            #pragma unroll
+            for (int dn = 0; dn < 16; dn += 2) {
                 const kv_t* a = &Vs[(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * FST + (dn + (lane >> 4)) * 8];
                 unsigned b0, b1, b2, b3, addr = (unsigned)__cvta_generic_to_shared(a);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
@@ -3424,6 +3660,23 @@ extern "C" __global__ void attn_to_host(const float* qx, float* out, unsigned* f
     PDL();
     for (int i = threadIdx.x; i < R_OFF + 384; i += blockDim.x) out[i] = qx[i];
     if (threadIdx.x < 24) out[R_OFF + 384 + threadIdx.x] = qx[SINK_OFF + threadIdx.x];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*)flag = 1;
+}
+
+// QSA 有効時の主記憶 KV 注意用: q, r, sink に加えて、予算超えなら選択ブロック sel[0..k_blk] も主記憶へ渡す
+extern "C" __global__ void attn_to_host_qsa(const float* qx, float* out, unsigned* flag, const int* sel, int k_blk, const int* posp, int* nsel_out, int* sel_out) {
+    PDL();
+    for (int i = threadIdx.x; i < R_OFF + 384; i += blockDim.x) out[i] = qx[i];
+    if (threadIdx.x < 24) out[R_OFF + 384 + threadIdx.x] = qx[SINK_OFF + threadIdx.x];
+    int n_full = (*posp + 1) >> 2;
+    if (n_full > k_blk) {
+        for (int i = threadIdx.x; i < k_blk; i += blockDim.x) sel_out[i] = sel[i];
+        if (threadIdx.x == 0) *nsel_out = k_blk;
+    } else {
+        if (threadIdx.x == 0) *nsel_out = 0;
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*)flag = 1;
@@ -5345,4 +5598,410 @@ extern "C" __global__ void iq4xs_to_bf16(const u8* w, const u8* tab, int r0, bf1
         int nib = (p[8 + ib * 16 + j] >> ((e & 16) ? 4 : 0)) & 15;
         out[(size_t)blockIdx.x * D + k] = f2bf(h2f((half_t)gg_u16(p)) * (float)(ls - 32) * (float)(signed char)tab[GG_IQ4NL + nib]);
     }
+}
+
+// ---- QSA (Qwen Sparse Attention) Indexer ----
+
+__device__ __forceinline__ void qsa_rope_128(float& v0, float& v1, int i, int pos, float theta) {
+    if (theta <= 0.f) return;
+    float angle = (float)pos * powf(theta, -(float)i * (1.f / 64.f));
+    float s, c;
+    __sincosf(angle, &s, &c);
+    float a = v0 * c - v1 * s;
+    float b = v1 * c + v0 * s;
+    v0 = a;
+    v1 = b;
+}
+
+__device__ __forceinline__ void qsa_emit_k_blk(const float* r0, const float* r1, const float* r2, const float* r3, const half_t* wk, const float* k_norm_w,
+                                               half_t* k_comp, int blk, float rope_theta) {
+    __shared__ float sx[128];
+    __shared__ float sred[4];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint2* w4 = (const uint2*)(wk + (size_t)tid * D);
+    const float4 *p0 = (const float4*)r0, *p1 = (const float4*)r1, *p2 = (const float4*)r2, *p3 = (const float4*)r3;
+    float acc = 0.f;
+    for (int i = 0; i < D / 4; i++) {
+        float4 a = p0[i], b = p1[i], c = p2[i], d = p3[i];
+        uint2 wv = w4[i];
+        float2 fw0 = h2f2(wv.x), fw1 = h2f2(wv.y);
+        acc += 0.25f * ((a.x + b.x + c.x + d.x) * fw0.x + (a.y + b.y + c.y + d.y) * fw0.y +
+                        (a.z + b.z + c.z + d.z) * fw1.x + (a.w + b.w + c.w + d.w) * fw1.y);
+    }
+    float sq = warp_sum(acc * acc);
+    if (lane == 0) sred[warp] = sq;
+    __syncthreads();
+    if (tid == 0) sred[0] = rsqrtf((sred[0] + sred[1] + sred[2] + sred[3]) * (1.f / 128.f) + 1e-6f);
+    __syncthreads();
+    sx[tid] = acc * sred[0] * k_norm_w[tid];
+    __syncthreads();
+    if (tid < 64) {
+        float v0 = sx[tid], v1 = sx[tid + 64];
+        qsa_rope_128(v0, v1, tid, blk * 4, rope_theta);
+        half_t* dst = k_comp + (size_t)blk * 128;
+        dst[tid] = f2h(v0);
+        dst[tid + 64] = f2h(v1);
+    }
+}
+
+// (T <= SPEC_T、単一ストリーム) k_tail の更新と 4 トークンごとの圧縮キー書き出し。k_seq != nullptr なら rewind 用に履歴を残す。グリッド (1, 1)、128 スレッド
+extern "C" __global__ void qsa_k_update_small(const float* xk, float* k_tail, float* k_seq, const half_t* wk, const float* k_norm_w,
+                                              half_t* k_comp, const int* posp, int T, float rope_theta) {
+    PDL();
+    int tid = threadIdx.x;
+    int pos0 = *posp, head = pos0 & 3;
+    if (!k_seq && T == 1) {
+        float4* dst = (float4*)(k_tail + (size_t)head * D);
+        const float4* src = (const float4*)xk;
+        for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+        __syncthreads();
+        if (head != 3) return;
+        qsa_emit_k_blk(k_tail, k_tail + D, k_tail + 2 * D, k_tail + 3 * D, wk, k_norm_w, k_comp, pos0 >> 2, rope_theta);
+        return;
+    }
+    int total = head + T;
+    for (int r = 0; r < head; r++) {
+        float4* dst = (float4*)(k_seq + (size_t)r * D);
+        const float4* src = (const float4*)(k_tail + (size_t)r * D);
+        for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+    }
+    for (int t = 0; t < T; t++) {
+        float4* dst = (float4*)(k_seq + (size_t)(head + t) * D);
+        const float4* src = (const float4*)(xk + (size_t)t * D);
+        for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+    }
+    __syncthreads();
+    int n_emit = total >> 2;
+    for (int e = 0; e < n_emit; e++) {
+        const float* base = k_seq + (size_t)(e * 4) * D;
+        qsa_emit_k_blk(base, base + D, base + 2 * D, base + 3 * D, wk, k_norm_w, k_comp, (pos0 >> 2) + e, rope_theta);
+        __syncthreads();
+    }
+    int new_head = total & 3, off = n_emit * 4;
+    for (int r = 0; r < new_head; r++) {
+        float4* dst = (float4*)(k_tail + (size_t)r * D);
+        const float4* src = (const float4*)(k_seq + (size_t)(off + r) * D);
+        for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+    }
+}
+
+// (複数ストリーム同時生成) 各行 tt のストリーム sids[tt] の k_tail 更新と圧縮キー書き出し。グリッド (1, T)、128 スレッド
+extern "C" __global__ void qsa_k_update_batch(const float* xk, float* k_tail_base, const half_t* wk, const float* k_norm_w,
+                                              half_t* k_comp_base, const int* posp, const int* sids, int max_blocks, float rope_theta) {
+    PDL();
+    int tt = blockIdx.y, tid = threadIdx.x;
+    int s = sids[tt], pos = posp[tt], sub = pos & 3;
+    float* k_tail = k_tail_base + (size_t)s * 4 * D;
+    float4* dst = (float4*)(k_tail + (size_t)sub * D);
+    const float4* src = (const float4*)(xk + (size_t)tt * D);
+    for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+    __syncthreads();
+    if (sub != 3) return;
+    half_t* k_comp = k_comp_base + (size_t)s * max_blocks * 128;
+    qsa_emit_k_blk(k_tail, k_tail + D, k_tail + 2 * D, k_tail + 3 * D, wk, k_norm_w, k_comp, pos >> 2, rope_theta);
+}
+
+// (投機的デコードの巻き戻し) k_seq から位置 pos0 + keep に合わせた k_tail [0..new_head] を戻す。tab は層ごとの (k_seq, k_tail)。グリッド (D/256, n_full)、256 スレッド
+extern "C" __global__ void qsa_rewind(const unsigned long long* tab, int head, int keep) {
+    PDL();
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    int new_head = (head + keep) & 3;
+    int off = head + keep - new_head;
+    const float* k_seq = (const float*)tab[blockIdx.y * 2];
+    float* k_tail = (float*)tab[blockIdx.y * 2 + 1];
+    for (int r = 0; r < new_head; r++) k_tail[(size_t)r * D + i] = k_seq[(size_t)(off + r) * D + i];
+}
+
+// (prefill) 4 トークンごとの平均を k_mean [n_blk][D] に書く。グリッド (n_blk)、256 スレッド
+extern "C" __global__ void qsa_mean4(const float* x, float* out, int n_blk) {
+    PDL();
+    int b = blockIdx.x;
+    if (b >= n_blk) return;
+    const float* x0 = x + (size_t)(b * 4 + 0) * D;
+    const float* x1 = x + (size_t)(b * 4 + 1) * D;
+    const float* x2 = x + (size_t)(b * 4 + 2) * D;
+    const float* x3 = x + (size_t)(b * 4 + 3) * D;
+    float* dst = out + (size_t)b * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) dst[i] = 0.25f * (x0[i] + x1[i] + x2[i] + x3[i]);
+}
+
+// (prefill) gemm_f16 後の k_raw [n_blk][128] に RMSNorm + optional RoPE をかけて k_comp [b0..][128] (FP16) に書く。グリッド (n_blk)、128 スレッド
+extern "C" __global__ void qsa_k_norm_rope(const float* k_raw, const float* k_norm_w, half_t* k_comp, int b0, int n_blk, float rope_theta) {
+    PDL();
+    __shared__ float sx[128];
+    __shared__ float sred[4];
+    int bi = blockIdx.x;
+    if (bi >= n_blk) return;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float x = k_raw[(size_t)bi * 128 + tid];
+    float sq = warp_sum(x * x);
+    if (lane == 0) sred[warp] = sq;
+    __syncthreads();
+    if (tid == 0) sred[0] = rsqrtf((sred[0] + sred[1] + sred[2] + sred[3]) * (1.f / 128.f) + 1e-6f);
+    __syncthreads();
+    sx[tid] = x * sred[0] * k_norm_w[tid];
+    __syncthreads();
+    if (tid < 64) {
+        float v0 = sx[tid], v1 = sx[tid + 64];
+        qsa_rope_128(v0, v1, tid, (b0 + bi) * 4, rope_theta);
+        half_t* dst = k_comp + (size_t)(b0 + bi) * 128;
+        dst[tid] = f2h(v0);
+        dst[tid + 64] = f2h(v1);
+    }
+}
+
+// (T <= SPEC_T) Q 射影 + RMSNorm + optional RoPE。予算以下なら即終了する。グリッド (4, T)、128 スレッド
+extern "C" __global__ void qsa_q_proj_small(const float* xq, const half_t* wq, const float* q_norm_w, float* q_out,
+                                            const int* posp, int T, int k_blk, int batch, float rope_theta) {
+    PDL();
+    __shared__ float sx[128];
+    __shared__ float sred[4];
+    int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int pos = batch ? posp[t] : (*posp + t);
+    int n_blk = batch ? ((pos + 1) >> 2) : ((*posp + T) >> 2);
+    if (n_blk <= k_blk) return;
+    const float4* x4 = (const float4*)(xq + (size_t)t * D);
+    const uint2* w4 = (const uint2*)(wq + (size_t)(h * 128 + tid) * D);
+    float acc = 0.f;
+    for (int i = 0; i < D / 4; i++) {
+        float4 xv = x4[i];
+        uint2 wv = w4[i];
+        float2 fw0 = h2f2(wv.x), fw1 = h2f2(wv.y);
+        acc += xv.x * fw0.x + xv.y * fw0.y + xv.z * fw1.x + xv.w * fw1.y;
+    }
+    float sq = warp_sum(acc * acc);
+    if (lane == 0) sred[warp] = sq;
+    __syncthreads();
+    if (tid == 0) sred[0] = rsqrtf((sred[0] + sred[1] + sred[2] + sred[3]) * (1.f / 128.f) + 1e-6f);
+    __syncthreads();
+    sx[tid] = acc * sred[0] * q_norm_w[tid];
+    __syncthreads();
+    if (tid < 64) {
+        float v0 = sx[tid], v1 = sx[tid + 64];
+        qsa_rope_128(v0, v1, tid, pos, rope_theta);
+        float* dst = q_out + ((size_t)t * 4 + h) * 128;
+        dst[tid] = v0;
+        dst[tid + 64] = v1;
+    }
+}
+
+// (prefill) gemm_f16 後の q_raw [T, 4, 128] に RMSNorm + optional RoPE をかけて q_out [T, 4, 128] に書く。グリッド (T, 4)、128 スレッド
+extern "C" __global__ void qsa_q_norm_rope(const float* q_raw, const float* q_norm_w, float* q_out, const int* posp, int T, float rope_theta) {
+    PDL();
+    __shared__ float sx[128];
+    __shared__ float sred[4];
+    int t = blockIdx.x, h = blockIdx.y;
+    if (t >= T) return;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    size_t base = ((size_t)t * 4 + h) * 128;
+    float x = q_raw[base + tid];
+    float sq = warp_sum(x * x);
+    if (lane == 0) sred[warp] = sq;
+    __syncthreads();
+    if (tid == 0) sred[0] = rsqrtf((sred[0] + sred[1] + sred[2] + sred[3]) * (1.f / 128.f) + 1e-6f);
+    __syncthreads();
+    sx[tid] = x * sred[0] * q_norm_w[tid];
+    __syncthreads();
+    if (tid < 64) {
+        float v0 = sx[tid], v1 = sx[tid + 64];
+        qsa_rope_128(v0, v1, tid, *posp + t, rope_theta);
+        q_out[base + tid] = v0;
+        q_out[base + tid + 64] = v1;
+    }
+}
+
+// 16 クエリグループごとのブロックスコア計算。グリッド-ストライドなので CUDA Graph でも任意の文脈長で動く。グリッド (bx, n_g)、128 スレッド
+extern "C" __global__ void qsa_score_groups(const float* q_idx, const half_t* k_comp, const float* w_head, float* scores,
+                                            const int* posp, int T, int g0, int score_stride, int k_blk, int sink_blk, int local_blk) {
+    PDL();
+    int g_rel = blockIdx.y, g = g0 + g_rel;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int p0 = *posp, t0 = g * 16, t_last = min(t0 + 15, T - 1);
+    int n_blk = (p0 + t_last + 1) >> 2;
+    if (n_blk <= k_blk) return;
+
+    float wh0 = w_head[0], wh1 = w_head[1], wh2 = w_head[2], wh3 = w_head[3];
+    const float inv_sqrt_128 = 0.08838834764831845f;
+    int q_ts[5], n_qt = 0;
+    if (T == 1) {
+        q_ts[n_qt++] = 0;
+    } else {
+        for (int dt = 0; dt < 16; dt += 4)
+            if (t0 + dt < T) q_ts[n_qt++] = t0 + dt;
+        if (n_qt == 0 || q_ts[n_qt - 1] != t_last) q_ts[n_qt++] = t_last;
+    }
+    float* sc_row = scores + (size_t)g_rel * score_stride;
+    for (int b = blockIdx.x * 4 + warp; b < n_blk; b += gridDim.x * 4) {
+        if (b < sink_blk || b >= n_blk - local_blk) {
+            if (lane == 0) sc_row[b] = 1e30f;
+            continue;
+        }
+        uint2 uk = *(const uint2*)(k_comp + (size_t)b * 128 + lane * 4);
+        float2 fk0 = h2f2(uk.x), fk1 = h2f2(uk.y);
+        float best_sc = 0.f;
+        for (int qi = 0; qi < n_qt; qi++) {
+            const float* qb = q_idx + (size_t)q_ts[qi] * 512 + lane * 4;
+            float4 q0 = *(const float4*)(qb + 0);
+            float4 q1 = *(const float4*)(qb + 128);
+            float4 q2 = *(const float4*)(qb + 256);
+            float4 q3 = *(const float4*)(qb + 384);
+            float d0 = warp_sum(q0.x * fk0.x + q0.y * fk0.y + q0.z * fk1.x + q0.w * fk1.y);
+            float d1 = warp_sum(q1.x * fk0.x + q1.y * fk0.y + q1.z * fk1.x + q1.w * fk1.y);
+            float d2 = warp_sum(q2.x * fk0.x + q2.y * fk0.y + q2.z * fk1.x + q2.w * fk1.y);
+            float d3 = warp_sum(q3.x * fk0.x + q3.y * fk0.y + q3.z * fk1.x + q3.w * fk1.y);
+            float sc = (wh0 * fmaxf(0.f, d0) + wh1 * fmaxf(0.f, d1) + wh2 * fmaxf(0.f, d2) + wh3 * fmaxf(0.f, d3)) * inv_sqrt_128;
+            best_sc = fmaxf(best_sc, sc);
+        }
+        if (lane == 0) sc_row[b] = best_sc;
+    }
+}
+
+// (複数ストリーム同時生成) 各行 tt のストリーム sids[tt] のブロックスコア計算。グリッド (bx, T)、128 スレッド
+extern "C" __global__ void qsa_score_batch(const float* q_idx, const half_t* k_comp_base, const float* w_head, float* scores,
+                                           const int* posp, const int* sids, int max_blocks, int score_stride, int k_blk, int sink_blk, int local_blk) {
+    PDL();
+    int tt = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int s = sids[tt], pos = posp[tt];
+    int n_blk = (pos + 1) >> 2;
+    if (n_blk <= k_blk) return;
+
+    const half_t* k_comp = k_comp_base + (size_t)s * max_blocks * 128;
+    const float* qb = q_idx + (size_t)tt * 512 + lane * 4;
+    float4 q0 = *(const float4*)(qb + 0);
+    float4 q1 = *(const float4*)(qb + 128);
+    float4 q2 = *(const float4*)(qb + 256);
+    float4 q3 = *(const float4*)(qb + 384);
+    float wh0 = w_head[0], wh1 = w_head[1], wh2 = w_head[2], wh3 = w_head[3];
+    const float inv_sqrt_128 = 0.08838834764831845f;
+    float* sc_row = scores + (size_t)tt * score_stride;
+    for (int b = blockIdx.x * 4 + warp; b < n_blk; b += gridDim.x * 4) {
+        if (b < sink_blk || b >= n_blk - local_blk) {
+            if (lane == 0) sc_row[b] = 1e30f;
+            continue;
+        }
+        uint2 uk = *(const uint2*)(k_comp + (size_t)b * 128 + lane * 4);
+        float2 fk0 = h2f2(uk.x), fk1 = h2f2(uk.y);
+        float d0 = warp_sum(q0.x * fk0.x + q0.y * fk0.y + q0.z * fk1.x + q0.w * fk1.y);
+        float d1 = warp_sum(q1.x * fk0.x + q1.y * fk0.y + q1.z * fk1.x + q1.w * fk1.y);
+        float d2 = warp_sum(q2.x * fk0.x + q2.y * fk0.y + q2.z * fk1.x + q2.w * fk1.y);
+        float d3 = warp_sum(q3.x * fk0.x + q3.y * fk0.y + q3.z * fk1.x + q3.w * fk1.y);
+        float sc = (wh0 * fmaxf(0.f, d0) + wh1 * fmaxf(0.f, d1) + wh2 * fmaxf(0.f, d2) + wh3 * fmaxf(0.f, d3)) * inv_sqrt_128;
+        if (lane == 0) sc_row[b] = sc;
+    }
+}
+
+__device__ __forceinline__ void qsa_topk_impl(const float* sc, int* out, int n_blk, int K) {
+    __shared__ unsigned s_hist[256];
+    __shared__ unsigned s_hi, s_thresh, s_above_hi, s_ngt;
+    __shared__ unsigned s_wgt[9], s_weq[9];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (n_blk <= K) return;
+
+    // Pass 1: 非負 float の上位 16 ビットのうち上位 8 ビットのヒストグラム
+    s_hist[tid] = 0;
+    __syncthreads();
+    for (int b = tid; b < n_blk; b += 256) {
+        float v = fminf(1e30f, fmaxf(0.f, sc[b]));
+        unsigned key = __float_as_uint(v) >> 16;
+        atomicAdd(&s_hist[key >> 8], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned acc = 0, hi = 0;
+        for (int i = 255; i >= 0; i--) {
+            if (acc + s_hist[i] >= (unsigned)K) {
+                hi = (unsigned)i;
+                break;
+            }
+            acc += s_hist[i];
+        }
+        s_hi = hi;
+        s_above_hi = acc;
+    }
+    __syncthreads();
+    unsigned hi_bin = s_hi, rem_k = (unsigned)K - s_above_hi;
+
+    // Pass 2: hi_bin 内の下位 8 ビットのヒストグラム
+    s_hist[tid] = 0;
+    __syncthreads();
+    for (int b = tid; b < n_blk; b += 256) {
+        float v = fminf(1e30f, fmaxf(0.f, sc[b]));
+        unsigned key = __float_as_uint(v) >> 16;
+        if ((key >> 8) == hi_bin) atomicAdd(&s_hist[key & 255u], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned acc = 0, lo = 0;
+        for (int i = 255; i >= 0; i--) {
+            if (acc + s_hist[i] >= rem_k) {
+                lo = (unsigned)i;
+                break;
+            }
+            acc += s_hist[i];
+        }
+        s_thresh = (hi_bin << 8) | lo;
+        s_ngt = s_above_hi + acc;
+    }
+    __syncthreads();
+    unsigned thresh = s_thresh, n_gt = s_ngt, rem_eq = (unsigned)K - n_gt;
+    unsigned lane_mask = (1u << lane) - 1u;
+
+    // Pass 3: 256 ブロック単位の決定的な 1 パス収集 (atomic 不要、ブロック番号の昇順で出力)
+    unsigned base_gt = 0, base_eq = 0;
+    for (int b0 = 0; b0 < n_blk; b0 += 256) {
+        int b = b0 + tid;
+        unsigned key = 0;
+        if (b < n_blk) {
+            float v = fminf(1e30f, fmaxf(0.f, sc[b]));
+            key = __float_as_uint(v) >> 16;
+        }
+        bool gt = (b < n_blk) && (key > thresh);
+        bool eq = (b < n_blk) && (key == thresh);
+        unsigned m_gt = __ballot_sync(0xffffffffu, gt);
+        unsigned m_eq = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) {
+            s_wgt[warp] = __popc(m_gt);
+            s_weq[warp] = __popc(m_eq);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned ag = 0, ae = 0;
+            for (int w = 0; w < 8; w++) {
+                unsigned cg = s_wgt[w], ce = s_weq[w];
+                s_wgt[w] = ag;
+                s_weq[w] = ae;
+                ag += cg;
+                ae += ce;
+            }
+            s_wgt[8] = ag;
+            s_weq[8] = ae;
+        }
+        __syncthreads();
+        if (gt) out[base_gt + s_wgt[warp] + __popc(m_gt & lane_mask)] = b;
+        if (eq) {
+            unsigned idx = base_eq + s_weq[warp] + __popc(m_eq & lane_mask);
+            if (idx < rem_eq) out[n_gt + idx] = b;
+        }
+        base_gt += s_wgt[8];
+        base_eq += s_weq[8];
+        __syncthreads();
+    }
+}
+
+// 2 パス Radix-256 Top-K 選択。グリッド (n_g)、256 スレッド
+extern "C" __global__ void qsa_select_topk(const float* scores, int* sel_blocks, const int* posp, int T, int g0, int score_stride, int K) {
+    PDL();
+    int g_rel = blockIdx.x, g = g0 + g_rel;
+    int p0 = *posp, t_last = min(g * 16 + 15, T - 1);
+    int n_blk = (p0 + t_last + 1) >> 2;
+    qsa_topk_impl(scores + (size_t)g_rel * score_stride, sel_blocks + (size_t)g * K, n_blk, K);
+}
+
+// (複数ストリーム同時生成) ストリームごとの Top-K 選択。グリッド (T)、256 スレッド
+extern "C" __global__ void qsa_select_topk_batch(const float* scores, int* sel_blocks, const int* posp, int score_stride, int K) {
+    PDL();
+    int tt = blockIdx.x;
+    int n_blk = (posp[tt] + 1) >> 2;
+    qsa_topk_impl(scores + (size_t)tt * score_stride, sel_blocks + (size_t)tt * K, n_blk, K);
 }

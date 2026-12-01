@@ -1,28 +1,70 @@
 use octoling::gpu::Gpu;
 use octoling::model::{Model, State};
+use octoling::qsa::QsaConfig;
 use octoling::serve::{Engine, Msg, Params, Piece, effort, serve};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const USAGE: &str = "使い方:
-  octoling serve <重みのディレクトリ> [待ち受けアドレス (既定 127.0.0.1:8080)]
+  octoling [オプション] serve <重みのディレクトリ> [待ち受けアドレス (既定 127.0.0.1:8080)]
       OpenAI 互換の API (POST /v1/chat/completions, GET /v1/models)。同時ストリーム数は OCTO_STREAMS (既定 4、最大 8)、KV オフロードは OCTO_KV_GB / OCTO_KV_DISK_GB / OCTO_KV_DIR / OCTO_SWAP_TOKENS で調整できる
-  octoling chat <重みのディレクトリ> <メッセージ> [reasoning_effort (既定 high)]
+  octoling [オプション] chat <重みのディレクトリ> <メッセージ> [reasoning_effort (既定 high)]
       1回だけ質問し、答えを流して表示する。思考は灰色で出す
-  octoling bench <重みのディレクトリ> <トークンID,トークンID,...> [生成するトークン数]
+  octoling [オプション] bench <重みのディレクトリ> <トークンID,トークンID,...> [生成するトークン数]
       prefill と貪欲法の生成の速さを測る。@ファイル名 でファイルから読む。; で区切ると複数のプロンプトを続けて測る (読み込みは1回、OCTO_REPEAT 回繰り返す)。OCTO_STEP=1 で1トークンずつ、OCTO_CPU=1 で CPU だけで処理する
+オプション (QSA Indexer):
+  --qsa-indexer <パス>   QSAW v1 ファイルまたはディレクトリのパス (環境変数 OCTO_QSA でも指定可。重みディレクトリ内の QSAW は自動検出、OCTO_QSA=0 で無効化)
+  --qsa-budget <数>      疎注意のトークン予算 (既定 4096、OCTO_QSA_BUDGET)
+  --qsa-local <数>       末尾に必ず残す local トークン数 (既定 256、OCTO_QSA_LOCAL)
+  --qsa-sink <数>        先頭に必ず残す sink トークン数 (既定 16、OCTO_QSA_SINK)
 重みのディレクトリには tokenizer.json と、公式の model-00001-of-00001.safetensors、GSQ-RCO の .gguf、または Strata の SQ-10 (.strata) を置く
-文脈長の上限は OCTO_CTX (既定 8192)。それより長くすると global 層の KV を主記憶に置く (1 トークン 32 KB)";
+文脈長の上限は OCTO_CTX (既定 8192)。それより長くすると VRAM に空きがないとき global 層の KV を主記憶に置く (1 トークン 32 KB)";
+
+fn parse_args(raw: Vec<String>) -> (Vec<String>, Option<PathBuf>, QsaConfig) {
+    let mut pos = Vec::with_capacity(raw.len());
+    let mut qsa_path = None;
+    let mut qsa_cfg = QsaConfig::from_env();
+    let mut it = raw.into_iter();
+    if let Some(prog) = it.next() {
+        pos.push(prog);
+    }
+    while let Some(arg) = it.next() {
+        let next_val = |it: &mut std::vec::IntoIter<String>, flag: &str| -> String { it.next().unwrap_or_else(|| panic!("{flag} に値が必要")) };
+        if let Some(v) = arg.strip_prefix("--qsa-indexer=") {
+            qsa_path = Some(PathBuf::from(v));
+        } else if arg == "--qsa-indexer" {
+            qsa_path = Some(PathBuf::from(next_val(&mut it, "--qsa-indexer")));
+        } else if let Some(v) = arg.strip_prefix("--qsa-budget=") {
+            qsa_cfg.budget_tokens = v.parse().unwrap_or_else(|_| panic!("--qsa-budget は非負整数 ({v})"));
+        } else if arg == "--qsa-budget" {
+            let v = next_val(&mut it, "--qsa-budget");
+            qsa_cfg.budget_tokens = v.parse().unwrap_or_else(|_| panic!("--qsa-budget は非負整数 ({v})"));
+        } else if let Some(v) = arg.strip_prefix("--qsa-local=") {
+            qsa_cfg.local_tokens = v.parse().unwrap_or_else(|_| panic!("--qsa-local は非負整数 ({v})"));
+        } else if arg == "--qsa-local" {
+            let v = next_val(&mut it, "--qsa-local");
+            qsa_cfg.local_tokens = v.parse().unwrap_or_else(|_| panic!("--qsa-local は非負整数 ({v})"));
+        } else if let Some(v) = arg.strip_prefix("--qsa-sink=") {
+            qsa_cfg.sink_tokens = v.parse().unwrap_or_else(|_| panic!("--qsa-sink は非負整数 ({v})"));
+        } else if arg == "--qsa-sink" {
+            let v = next_val(&mut it, "--qsa-sink");
+            qsa_cfg.sink_tokens = v.parse().unwrap_or_else(|_| panic!("--qsa-sink は非負整数 ({v})"));
+        } else {
+            pos.push(arg);
+        }
+    }
+    (pos, qsa_path, qsa_cfg)
+}
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let (args, qsa_path, qsa_cfg) = parse_args(std::env::args().collect());
     if args.len() < 3 {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
     let dir = Path::new(&args[2]);
-    let model = Model::open(dir);
+    let model = Model::open_with_qsa(dir, qsa_path.as_deref(), qsa_cfg);
     match args[1].as_str() {
         "serve" => {
             let mut engine = Engine::new(Gpu::new_streams(model, n_ctx(), n_streams()), dir);

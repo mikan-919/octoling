@@ -115,15 +115,16 @@ struct GLayer {
 #[derive(Clone, Default)]
 pub struct KvSnap {
     pub tokens: Vec<u32>,
-    pub head: bool,                // tools と system までの記録。会話が変わっても使うので、続きの記録に置き換えない
-    pub has_draft: bool,           // fixed の末尾に下書きモデルの文脈が含まれているか
-    pub(crate) fixed: Vec<u8>,     // SWA 層のリング、畳み込みの状態、(has_draft なら) 下書きモデルの文脈
-    pub(crate) rows: Vec<Vec<u8>>, // global 層の K, V (1 位置 kv_bytes バイト)
+    pub head: bool,                 // tools と system までの記録。会話が変わっても使うので、続きの記録に置き換えない
+    pub has_draft: bool,            // fixed の末尾に下書きモデルの文脈が含まれているか
+    pub(crate) fixed: Vec<u8>,      // SWA 層のリング、畳み込みの状態、QSA の k_tail、(has_draft なら) 下書きモデルの文脈
+    pub(crate) rows: Vec<Vec<u8>>,  // global 層の K, V (1 位置 kv_bytes バイト)
+    pub(crate) qsa_k: Vec<Vec<u8>>, // QSA 有効時の圧縮キー k_comp (1 ブロック 256 バイト、層ごと)
 }
 
 impl KvSnap {
     pub fn bytes(&self) -> usize {
-        self.fixed.len() + self.rows.iter().map(Vec::len).sum::<usize>()
+        self.fixed.len() + self.rows.iter().map(Vec::len).sum::<usize>() + self.qsa_k.iter().map(Vec::len).sum::<usize>()
     }
 }
 
@@ -186,6 +187,43 @@ struct GSlot {
     host: Option<[usize; 2]>, // KV が主記憶にあれば、その K と V の主記憶側のアドレス
     hist: [P; 4],             // k, v, attn 出力, mlp 出力
     seq: [P; 4],              // 検証のバッチの [直前の入力3つ; 入力 SPEC_T 個]。外れた下書きを捨てるとき hist を戻す
+}
+
+/// prefill の QSA スコアリングを一度に処理するグループ数 (16 トークン x 16 = 256 トークン単位)。
+/// 1M 文脈でもスコア作業領域を 16.8 MB に抑える
+const QSA_G_WAVE: usize = 16;
+
+struct GQsaLayer {
+    wq: P,       // [512, D] FP16
+    wk: P,       // [128, D] FP16
+    q_norm_w: P, // [128] F32
+    k_norm_w: P, // [128] F32
+    w_head: P,   // [4] F32
+    k_comp: P,   // [n_streams][max_blocks][128] FP16
+    k_tail: P,   // [n_streams][4][D] F32
+    k_seq: P,    // [3 + SPEC_T][D] F32 (投機的デコードの rewind 用)
+}
+
+struct GQsa {
+    layers: Vec<GQsaLayer>,
+    slot_fidx: [Option<usize>; N_SLOT],
+    rewind_tabs: Vec<P>, // ストリームごとの qsa_rewind 用 (k_seq, k_tail) 表
+    max_blocks: usize,
+    k_blocks: usize,
+    sink_blocks: usize,
+    local_blocks: usize,
+    rope_theta: f32,
+    s_qidx: P,   // [SPEC_T][512] F32
+    s_scores: P, // [s_g][max_blocks] F32
+    s_sel: P,    // [SPEC_T][k_blocks] i32
+    b_kmean: P,  // [TMAX / 4 + 1][D] F32
+    b_kraw: P,   // [TMAX / 4 + 1][128] F32
+    b_qraw: P,   // [TMAX][512] F32
+    b_qidx: P,   // [TMAX][512] F32
+    b_scores: P, // [QSA_G_WAVE][max_blocks] F32
+    b_sel: P,    // [TMAX.div_ceil(16)][k_blocks] i32
+    h_sel_local: P,
+    h_blk_pos: P,
 }
 
 // cap トークン分の作業領域。並びは gpu.cu の先頭に書いたとおり [種類][T][要素]。
@@ -340,8 +378,10 @@ pub struct Gpu {
     // 生成の入力 (x, 位置) と結果 (旗, 最大の位置, logits) を受け渡す主記憶。HIO_* の並び。転送エンジンを使わないので、枠への大きい転送の後ろで待たされない
     hio: (P, usize),
     vhio: (P, usize),
-    // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに HA バイト。KV が VRAM に載るなら使わない
+    // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに ha_stride バイト。KV が VRAM に載るなら使わない
     ha: (P, usize),
+    ha_stride: usize,
+    qsa: Option<GQsa>,
     host_seq: RefCell<Vec<HostEv>>, // 1トークンのグラフが CPU を待つ順番
     moe_seq: RefCell<Vec<usize>>,   // グラフを切った順番の MoE の層番号 (GPU カーネルの無い形式だけ)
     token_done: CudaEvent,          // 生成の1トークン分の CUDA Graph の終わり
@@ -381,12 +421,14 @@ const HX_ROUTE: usize = 8 * D;
 const HX_FH: usize = 8 * D + 128; // h を書いた (GPU が立てる)
 const HX_FR: usize = 8 * D + 192; // route を書いた (CPU が立てる)
 const HX_FY: usize = 8 * D + 256; // y を書いた (CPU が立てる)
-// 主記憶の KV への注意の受け渡し。[q 3072, r 384, sink 24] の f32、結果 [3072] の f32、旗
+// 主記憶の KV への注意の受け渡し。[q 3072, r 384, sink 24] の f32、結果 [3072] の f32、旗、QSA 選択ブロック
 const HA: usize = 32768;
 const HA_Q: usize = 0;
 const HA_O: usize = 16384;
-const HA_FQ: usize = 28672; // q, r, sink を書いた (GPU が立てる)
+const HA_FQ: usize = 28672; // q, r, sink (と QSA sel) を書いた (GPU が立てる)
 const HA_FO: usize = 28736; // 結果を書いた (CPU が立てる)
+const HA_NSEL: usize = 28800; // QSA 選択ブロック数 (i32、0 なら密注意)
+const HA_SEL: usize = 32768; // QSA 選択ブロック配列 ([k_blocks] i32)
 // 生成の入出力の受け渡しの場所の並び (バイト)
 const HIO_X: usize = 0;
 const HIO_POS: usize = 4 * D;
@@ -430,6 +472,7 @@ const KERNELS: &[&str] = &[
     "rot_tq",
     "mv_bf16",
     "gemm_bf16",
+    "gemm_f16",
     "rmsnorm",
     "mix",
     "mix_p",
@@ -440,8 +483,12 @@ const KERNELS: &[&str] = &[
     "qkv_post",
     "attn_part",
     "attn_part_batch",
+    "attn_part_qsa",
+    "attn_part_batch_qsa",
     "attn_tc",
+    "attn_tc_qsa",
     "attn_fa",
+    "attn_fa_qsa",
     "rel_table",
     "add",
     "softcap",
@@ -507,6 +554,7 @@ const KERNELS: &[&str] = &[
     "from_host_n",
     "done_host_u32",
     "attn_to_host",
+    "attn_to_host_qsa",
     "attn_from_host",
     "moe_up_mx_g",
     "moe_down_mx_g",
@@ -564,6 +612,17 @@ const KERNELS: &[&str] = &[
     "moe_down_gg_sorted_20",
     "situ_q8_32",
     "moe_gg_gemm_i8",
+    "qsa_k_update_small",
+    "qsa_k_update_batch",
+    "qsa_rewind",
+    "qsa_mean4",
+    "qsa_k_norm_rope",
+    "qsa_q_proj_small",
+    "qsa_q_norm_rope",
+    "qsa_score_groups",
+    "qsa_score_batch",
+    "qsa_select_topk",
+    "qsa_select_topk_batch",
 ];
 
 fn as_bytes<T>(v: &[T]) -> &[u8] {
@@ -738,6 +797,19 @@ impl Gpu {
         let reserved = (2 * GROUP * XSLOT + big_bytes).div_ceil(XSLOT);
 
         // KV の置き場と同時ストリーム数を決める。複数ストリームは VRAM に入る範囲で確保し、入らなければ減らす。
+        let qsa_max_blocks = n_ctx.div_ceil(4) + 1;
+        let qsa_per_stream = cpu.qsa.map_or(0, |q| q.n_full * (qsa_max_blocks * 256 + 4 * D * 4));
+        let qsa_fixed_bytes = cpu.qsa.map_or(0, |q| {
+            let kb = q.cfg.k_blocks(q.blk_sz);
+            let sg = if req_streams > 1 { SPEC_T } else { 1 };
+            let weights = q.n_full * ((512 + 128) * D * 2 + (128 + 128 + 4) * 4);
+            let scratch = (sg + QSA_G_WAVE) * qsa_max_blocks * 4
+                + (SPEC_T + TMAX.div_ceil(16)) * kb * 4
+                + (TMAX / 4 + 1) * (D + 128) * 4
+                + (SPEC_T + 2 * TMAX) * 512 * 4
+                + q.n_full * (3 + SPEC_T) * D * 4;
+            weights + scratch
+        });
         let want_bytes = if want_kvq == 1 { 1024 } else { 2048 };
         let (free, _) = result::mem_get_info().unwrap();
         let has_mx_or_gg = cpu.layers.iter().any(|l| l.experts.mx || l.experts.gg.is_some());
@@ -745,8 +817,8 @@ impl Gpu {
             let swa_slots = (0..N_SLOT).filter(|&s| !GLOBAL_LAYERS.contains(&phys(s))).count();
             let ring_multi = EXTENT + PREFILL_MULTI;
             let hist_per_stream = N_SLOT * (1024 + 1024 + D + D) * 3 * 4;
-            let per_stream = kv_gpu_bytes(n_ctx, want_bytes) + swa_slots * ring_multi * 2 * 2048 + hist_per_stream;
-            let avail = free.saturating_sub(reserved * XSLOT + VRAM_MARGIN + KV_HEADROOM);
+            let per_stream = kv_gpu_bytes(n_ctx, want_bytes) + swa_slots * ring_multi * 2 * 2048 + hist_per_stream + qsa_per_stream;
+            let avail = free.saturating_sub(reserved * XSLOT + qsa_fixed_bytes + VRAM_MARGIN + KV_HEADROOM);
             let fit = (avail / per_stream).clamp(1, req_streams);
             if fit < req_streams {
                 eprintln!("VRAM の空き ({:.2} GB) に合わせて同時ストリーム数を {req_streams} → {fit} に下げた", free as f64 / 1e9);
@@ -757,11 +829,12 @@ impl Gpu {
         };
         let prefill_chunk = if n_streams > 1 { PREFILL_MULTI } else { TMAX };
         let ring = if n_streams > 1 { EXTENT + PREFILL_MULTI } else { RING };
-        let host = n_streams == 1 && need_host_kv(n_ctx, has_mx_or_gg, free, want_bytes, reserved * XSLOT);
+        let allow_host = has_mx_or_gg || cpu.qsa.is_some();
+        let host = n_streams == 1 && need_host_kv(n_ctx, allow_host, free, want_bytes, reserved * XSLOT + qsa_fixed_bytes + qsa_per_stream);
         if host {
             eprintln!(
                 "VRAM が足りないので global 層の KV は主記憶に置く (GPU なら {:.2} GB 必要、空き {:.2} GB)",
-                (kv_gpu_bytes(n_ctx, want_bytes) + reserved * XSLOT + VRAM_MARGIN + KV_HEADROOM) as f64 / 1e9,
+                (kv_gpu_bytes(n_ctx, want_bytes) + reserved * XSLOT + qsa_fixed_bytes + qsa_per_stream + VRAM_MARGIN + KV_HEADROOM) as f64 / 1e9,
                 free as f64 / 1e9
             );
         }
@@ -789,6 +862,65 @@ impl Gpu {
                 GSlot { kc, vc, host, hist: slot_hist[s], seq: slot_seq[s] }
             })
             .collect();
+        let qsa = cpu.qsa.map(|q| {
+            let k_blocks = q.cfg.k_blocks(q.blk_sz);
+            let sink_blocks = q.cfg.sink_blocks(q.blk_sz);
+            let local_blocks = q.cfg.local_blocks(q.blk_sz);
+            let (free_q, _) = result::mem_get_info().unwrap();
+            let k_comp_bytes = n_streams * qsa_max_blocks * 128 * 2;
+            let k_comp_host = host && free_q < q.n_full * k_comp_bytes + reserved * XSLOT + qsa_fixed_bytes + VRAM_MARGIN;
+            let qlayers: Vec<GQsaLayer> = q
+                .layers
+                .iter()
+                .map(|l| GQsaLayer {
+                    wq: up.bytes(as_bytes(&l.wq)),
+                    wk: up.bytes(as_bytes(&l.wk)),
+                    q_norm_w: up.bytes(as_bytes(&l.q_norm_w)),
+                    k_norm_w: up.bytes(as_bytes(&l.k_norm_w)),
+                    w_head: up.bytes(as_bytes(&l.w_head)),
+                    k_comp: if k_comp_host { mapped(k_comp_bytes).0 } else { up.zeros(k_comp_bytes) },
+                    k_tail: up.zeros(n_streams * 4 * D * 4),
+                    k_seq: up.zeros((3 + SPEC_T) * D * 4),
+                })
+                .collect();
+            let mut slot_fidx = [None; N_SLOT];
+            for (s, dst) in slot_fidx.iter_mut().enumerate() {
+                *dst = q.full_idx(s);
+            }
+            let qrewind_tabs: Vec<P> = (0..n_streams)
+                .map(|si| {
+                    let tab: Vec<u64> = qlayers.iter().flat_map(|l| [l.k_seq, l.k_tail + (si * 4 * D * 4) as u64]).collect();
+                    up.bytes(as_bytes(&tab))
+                })
+                .collect();
+            let s_g = if n_streams > 1 { SPEC_T } else { 1 };
+            let kb_blks = GROUP * XSLOT / (4 * 2 * 2048);
+            GQsa {
+                layers: qlayers,
+                slot_fidx,
+                rewind_tabs: qrewind_tabs,
+                max_blocks: qsa_max_blocks,
+                k_blocks,
+                sink_blocks,
+                local_blocks,
+                rope_theta: q.rope_theta,
+                s_qidx: up.zeros(SPEC_T * 512 * 4),
+                s_scores: up.zeros(s_g * qsa_max_blocks * 4),
+                s_sel: up.zeros(SPEC_T * k_blocks * 4),
+                b_kmean: up.zeros((TMAX / 4 + 1) * D * 4),
+                b_kraw: up.zeros((TMAX / 4 + 1) * 128 * 4),
+                b_qraw: up.zeros(TMAX * 512 * 4),
+                b_qidx: up.zeros(TMAX * 512 * 4),
+                b_scores: up.zeros(QSA_G_WAVE * qsa_max_blocks * 4),
+                b_sel: up.zeros(TMAX.div_ceil(16) * k_blocks * 4),
+                h_sel_local: if host { up.zeros(TMAX.div_ceil(16) * (k_blocks + 1) * 4) } else { 0 },
+                h_blk_pos: if host { up.zeros(kb_blks * 4) } else { 0 },
+            }
+        });
+        let ha_stride = match &qsa {
+            Some(q) => (HA_SEL + q.k_blocks * 4).div_ceil(4096) * 4096,
+            None => HA,
+        };
         // MXFP8 の層がなければ (SQ 形式) 枠は要らず、prefill の作業領域の分だけとる
         let (free, _) = result::mem_get_info().unwrap();
         let n_slots = if cpu.layers.iter().any(|l| l.experts.mx) {
@@ -823,8 +955,12 @@ impl Gpu {
         let (free, _) = result::mem_get_info().unwrap();
         let kv_where = if host { "主記憶 (bf16)".to_string() } else { format!("GPU ({})", ["bf16", "FP8"][kvq as usize]) };
         let multi = if n_streams > 1 { format!("、同時ストリーム最大 {n_streams} 本") } else { String::new() };
+        let qsa_msg = match &qsa {
+            Some(q) => format!("、QSA 予算 {} (local {}, sink {})", q.k_blocks * 4, q.local_blocks * 4, q.sink_blocks * 4),
+            None => String::new(),
+        };
         eprintln!(
-            "GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {kv_where}{multi})。残り {:.2} GB",
+            "GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {kv_where}{multi}{qsa_msg})。残り {:.2} GB",
             up.total as f64 / 1e9,
             free as f64 / 1e9
         );
@@ -849,7 +985,9 @@ impl Gpu {
             hx: mapped(N_LAYER * HX),
             hio: mapped(HIO_LOGITS + VOCAB * 4),
             vhio: mapped(VHIO_SIZE),
-            ha: if host { mapped(N_SLOT * HA) } else { (0, 0) },
+            ha: if host { mapped(N_SLOT * ha_stride) } else { (0, 0) },
+            ha_stride,
+            qsa,
             host_seq: RefCell::new(vec![]),
             moe_seq: RefCell::new(vec![]),
             token_done: ev(),
@@ -1462,7 +1600,11 @@ impl Gpu {
     /// 直前の verify_stream(si, ...) の t トークンのうち、先頭 keep 個だけを残す
     pub fn rewind_stream(&mut self, si: usize, keep: usize, t: usize) {
         if keep < t {
+            let pos0 = self.pos[si] - t;
             k!(self, "conv_rewind", (D.div_ceil(256), self.slots.len() * 4), 256, 0; self.rewind_tabs[si], keep as i32);
+            if let Some(q) = &self.qsa {
+                k!(self, "qsa_rewind", (D.div_ceil(256), q.layers.len()), 256, 0; q.rewind_tabs[si], (pos0 & 3) as i32, keep as i32);
+            }
             self.pos[si] -= t - keep;
         }
     }
@@ -1518,6 +1660,13 @@ impl Gpu {
                 unsafe { result::memset_d8_async(h, 0, ch * 3 * 4, self.stream.cu_stream()) }.unwrap();
             }
         }
+        if let Some(q) = &self.qsa {
+            for l in &q.layers {
+                let kt = l.k_tail + (si * 4 * D * 4) as u64;
+                // SAFETY: k_tail はストリームごとに 4 * D 個の f32 で確保してある
+                unsafe { result::memset_d8_async(kt, 0, 4 * D * 4, self.stream.cu_stream()) }.unwrap();
+            }
+        }
         self.stream.synchronize().unwrap();
         self.pos[si] = 0;
     }
@@ -1559,7 +1708,8 @@ impl Gpu {
             Some(d @ Drafter::DSpark(_)) => (1, d.kv_regions().iter().map(|r| r.1 as u64).sum()),
             Some(d @ Drafter::DFlash2(_)) => (2, d.kv_regions().iter().map(|r| r.1 as u64).sum()),
         };
-        for v in [self.ring as u64, self.kv_bytes as u64, rows.len() as u64, fixed_gpu, self.sq() as u64, self.gguf() as u64, draft_kind, draft_bytes] {
+        let qsa_fp = self.cpu.qsa.map_or(0u64, crate::qsa::QsaIndexer::fingerprint);
+        for v in [self.ring as u64, self.kv_bytes as u64, rows.len() as u64, fixed_gpu, self.sq() as u64, self.gguf() as u64, draft_kind, draft_bytes, qsa_fp] {
             mix(&mut h, &v.to_le_bytes());
         }
         let sample = |w: W| {
@@ -1585,6 +1735,11 @@ impl Gpu {
                 fixed.extend([(kc, self.ring * 2048), (vc, self.ring * 2048)]);
             }
             fixed.extend((0..4).zip([1024, 1024, D, D]).map(|(k, ch)| (self.slot_hist(i, si, k), ch * 3 * 4)));
+        }
+        if let Some(q) = &self.qsa {
+            for l in &q.layers {
+                fixed.push((l.k_tail + (si * 4 * D * 4) as u64, 4 * D * 4));
+            }
         }
         fixed.extend(d.into_iter().flat_map(Drafter::kv_regions));
         (rows, fixed)
@@ -1630,6 +1785,20 @@ impl Gpu {
             self.kv_read(p, &mut s.fixed[at..at + n]);
             at += n;
         }
+        if let Some(q) = &self.qsa {
+            let from_blk = s.tokens.len() / 4;
+            let to_blk = self.pos[si] / 4;
+            s.qsa_k.resize_with(q.layers.len(), Vec::new);
+            for (v, l) in s.qsa_k.iter_mut().zip(&q.layers) {
+                v.resize(to_blk * 256, 0);
+                if to_blk > from_blk {
+                    let base = l.k_comp + (si * q.max_blocks * 256) as u64;
+                    self.kv_read(base + (from_blk * 256) as u64, &mut v[from_blk * 256..to_blk * 256]);
+                }
+            }
+        } else {
+            s.qsa_k.clear();
+        }
         s.has_draft = d.is_some();
         s.tokens.clear();
         s.tokens.extend_from_slice(tokens);
@@ -1651,6 +1820,16 @@ impl Gpu {
         for &(p, n) in &fixed {
             self.kv_write(p, &s.fixed[at..at + n]);
             at += n;
+        }
+        if let Some(q) = &self.qsa {
+            let keep_blk = keep / 4;
+            let to_blk = s.tokens.len() / 4;
+            for (v, l) in s.qsa_k.iter().zip(&q.layers) {
+                if to_blk > keep_blk {
+                    let base = l.k_comp + (si * q.max_blocks * 256) as u64;
+                    self.kv_write(base + (keep_blk * 256) as u64, &v[keep_blk * 256..to_blk * 256]);
+                }
+            }
         }
         self.pos[si] = s.tokens.len();
         if restore_draft && let Some(d) = d {
@@ -1831,12 +2010,14 @@ impl Gpu {
         }
     }
 
-    /// (生成、主記憶に KV がある global 層) GPU が書いた q, r, sink を待ち、KV 全体への注意を CPU で計算して返す
+    /// (生成、主記憶に KV がある global 層) GPU が書いた q, r, sink を待ち、KV への注意を CPU で計算して返す。
+    /// QSA 有効かつ予算超えのときは選択ブロック (+ 末尾トークン) のみを参照する
     fn host_attn(&self, slot: usize) {
-        let at = self.ha.1 + slot * HA;
+        let at = self.ha.1 + slot * self.ha_stride;
         let flag = (at + HA_FQ) as *mut u32;
         let [kh, vh] = self.slots[slot].host.unwrap();
         let rel = model::bf_vec(self.cpu.layers[phys(slot)].rel_proj);
+        let qsa_on = self.qsa.as_ref().is_some_and(|q| q.slot_fidx[slot].is_some());
         let t0 = Instant::now();
         // SAFETY: ha は主記憶の受け渡しの場所。GPU は旗が立つまで結果を読まない。KV は pos + 1 行まで書かれている
         unsafe {
@@ -1848,7 +2029,13 @@ impl Gpu {
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             let qr = std::slice::from_raw_parts((at + HA_Q) as *const f32, 3480);
             let out = std::slice::from_raw_parts_mut((at + HA_O) as *mut f32, 3072);
-            host_attn::attend(&qr[..3072], &qr[3072..3456], &qr[3456..], kh as *const u16, vh as *const u16, self.pos[0] + 1, &rel, out);
+            let nsel = if qsa_on { std::ptr::read_volatile((at + HA_NSEL) as *const i32) } else { 0 };
+            if nsel > 0 {
+                let sel = std::slice::from_raw_parts((at + HA_SEL) as *const i32, nsel as usize);
+                host_attn::attend_sparse(&qr[..3072], &qr[3072..3456], &qr[3456..], kh as *const u16, vh as *const u16, self.pos[0] + 1, &rel, sel, out);
+            } else {
+                host_attn::attend(&qr[..3072], &qr[3072..3456], &qr[3456..], kh as *const u16, vh as *const u16, self.pos[0] + 1, &rel, out);
+            }
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             std::ptr::write_volatile((at + HA_FO) as *mut u32, 1);
         }
@@ -2224,6 +2411,178 @@ impl Gpu {
         k!(self, "attn_fin", (24, t), 128, 0; b.qx, b.acc, b.o);
     }
 
+    /// (prefill、主記憶の KV + QSA 疎注意) 16 トークングループごとに選択されたブロックの和集合だけを
+    /// staging[0] にまとめて転送し、テンソルコアの `attn_fa_qsa` で計算する
+    fn attn_host_qsa(&self, host: [usize; 2], l: &GLayer, qsa: &GQsa, t: usize) {
+        const KB_BLKS: usize = GROUP * XSLOT / (4 * 2 * 2048);
+        if qsa.k_blocks + 1 > KB_BLKS {
+            self.attn_host(host, l, t);
+            return;
+        }
+        let b = &self.big;
+        let end = self.pos[0] + t;
+        let n_groups = t.div_ceil(16);
+        let sel_stride = qsa.k_blocks + 1;
+        k!(self, "rel_table", (EXTENT / 128, (t * 24).div_ceil(32)), 256, 0; b.qx, l.rel_proj, b.relb, t as i32);
+        let sel_host: Vec<i32> = self.dtoh(qsa.b_sel, n_groups * qsa.k_blocks);
+
+        let flush = |g0: usize, g1: usize, u_blks: &[i32], sel_local: &[i32]| {
+            let n_u = u_blks.len();
+            let k_bytes = n_u * 4 * 2048;
+            let [kh, vh] = host;
+            let pin = self.kv_pin;
+            // 各ユニークブロックの 4 行を主記憶の KV からページ固定バッファへ並列に集める (範囲外は 0)
+            crate::pool::run(n_u, &|u| {
+                let blk = u_blks[u] as usize;
+                // SAFETY: kh, vh は end * 2048 バイト読める。pin は 2 * k_bytes <= PIN バイトある。u ごとに書く先は重ならない
+                unsafe {
+                    for sub in 0..4 {
+                        let pos = blk * 4 + sub;
+                        let dst_k = (pin + (u * 4 + sub) * 2048) as *mut u8;
+                        let dst_v = (pin + k_bytes + (u * 4 + sub) * 2048) as *mut u8;
+                        if pos < end {
+                            std::ptr::copy_nonoverlapping((kh + pos * 2048) as *const u8, dst_k, 2048);
+                            std::ptr::copy_nonoverlapping((vh + pos * 2048) as *const u8, dst_v, 2048);
+                        } else {
+                            std::ptr::write_bytes(dst_k, 0, 2048);
+                            std::ptr::write_bytes(dst_v, 0, 2048);
+                        }
+                    }
+                }
+            });
+            // SAFETY: pin は 2 * k_bytes <= PIN バイト、staging[0] は GROUP * XSLOT >= 2 * k_bytes バイトある
+            unsafe {
+                let src = std::slice::from_raw_parts(pin as *const u8, 2 * k_bytes);
+                result::memcpy_htod_async(self.staging[0], src, self.stream.cu_stream()).unwrap();
+            }
+            self.htod(qsa.h_sel_local, sel_local);
+            self.htod(qsa.h_blk_pos, u_blks);
+            let kc_st = self.staging[0];
+            let vc_st = self.staging[0] + k_bytes as u64;
+            k!(self, "attn_fa_qsa", (8, g1 - g0), 96, 0;
+                b.qx, kc_st, vc_st, b.relb, b.o, b.pos, qsa.h_sel_local, qsa.h_blk_pos,
+                qsa.k_blocks as i32, sel_stride as i32, g0 as i32, t as i32);
+            self.stream.synchronize().unwrap();
+        };
+
+        let mut g0 = 0usize;
+        let mut map: HashMap<i32, i32> = HashMap::new();
+        let mut u_blks: Vec<i32> = Vec::new();
+        let mut sel_local: Vec<i32> = Vec::new();
+        let mut req: Vec<i32> = Vec::with_capacity(sel_stride);
+        for g in 0..n_groups {
+            let p_last = self.pos[0] + ((g + 1) * 16).min(t) - 1;
+            let n_full_blk = (p_last + 1) >> 2;
+            let has_tail = ((p_last + 1) & 3) != 0;
+            req.clear();
+            if n_full_blk <= qsa.k_blocks {
+                req.extend(0..n_full_blk as i32);
+            } else {
+                req.extend_from_slice(&sel_host[g * qsa.k_blocks..(g + 1) * qsa.k_blocks]);
+            }
+            if has_tail {
+                req.push(n_full_blk as i32);
+            }
+            let add_cnt = req.iter().filter(|&&blk| !map.contains_key(&blk)).count();
+            if g > g0 && u_blks.len() + add_cnt > KB_BLKS {
+                flush(g0, g, &u_blks, &sel_local);
+                g0 = g;
+                map.clear();
+                u_blks.clear();
+                sel_local.clear();
+            }
+            for &blk in &req {
+                let u = *map.entry(blk).or_insert_with(|| {
+                    let idx = u_blks.len() as i32;
+                    u_blks.push(blk);
+                    idx
+                });
+                sel_local.push(u);
+            }
+            sel_local.resize((g - g0 + 1) * sel_stride, -1);
+        }
+        if g0 < n_groups {
+            flush(g0, n_groups, &u_blks, &sel_local);
+        }
+    }
+
+    /// QSA Indexer のキー更新・スコアリング・Top-K 選択を実行する。
+    /// 戻り値 `(sel_ptr, use_qsa_attn)`。
+    /// `t <= SPEC_T` は CUDA Graph 互換のため常に `_qsa` カーネルを起動し、カーネル内で予算判定する。
+    fn run_qsa(&self, qsa: &GQsa, fidx: usize, xq: P, xk: P, t: usize, si: usize, batch: bool) -> (P, bool) {
+        let b = self.bufs(t);
+        let lq = &qsa.layers[fidx];
+        let sids = b.pos + f4(SPEC_T);
+        let bx = qsa.max_blocks.div_ceil(4).clamp(1, 256);
+        if batch {
+            k!(self, "qsa_k_update_batch", (1, t), 128, 0;
+                xk, lq.k_tail, lq.wk, lq.k_norm_w, lq.k_comp, b.pos, sids, qsa.max_blocks as i32, qsa.rope_theta);
+            k!(self, "qsa_q_proj_small", (4, t), 128, 0;
+                xq, lq.wq, lq.q_norm_w, qsa.s_qidx, b.pos, t as i32, qsa.k_blocks as i32, 1i32, qsa.rope_theta);
+            k!(self, "qsa_score_batch", (bx, t), 128, 0;
+                qsa.s_qidx, lq.k_comp, lq.w_head, qsa.s_scores, b.pos, sids,
+                qsa.max_blocks as i32, qsa.max_blocks as i32, qsa.k_blocks as i32, qsa.sink_blocks as i32, qsa.local_blocks as i32);
+            k!(self, "qsa_select_topk_batch", t, 256, 0; qsa.s_scores, qsa.s_sel, b.pos, qsa.max_blocks as i32, qsa.k_blocks as i32);
+            return (qsa.s_sel, true);
+        }
+        let k_tail = lq.k_tail + (si * 4 * D * 4) as u64;
+        let k_comp = lq.k_comp + (si * qsa.max_blocks * 128 * 2) as u64;
+        if t <= SPEC_T {
+            k!(self, "qsa_k_update_small", 1, 128, 0; xk, k_tail, lq.k_seq, lq.wk, lq.k_norm_w, k_comp, b.pos, t as i32, qsa.rope_theta);
+            k!(self, "qsa_q_proj_small", (4, t), 128, 0;
+                xq, lq.wq, lq.q_norm_w, qsa.s_qidx, b.pos, t as i32, qsa.k_blocks as i32, 0i32, qsa.rope_theta);
+            k!(self, "qsa_score_groups", (bx, 1), 128, 0;
+                qsa.s_qidx, k_comp, lq.w_head, qsa.s_scores, b.pos, t as i32, 0i32,
+                qsa.max_blocks as i32, qsa.k_blocks as i32, qsa.sink_blocks as i32, qsa.local_blocks as i32);
+            k!(self, "qsa_select_topk", 1, 256, 0; qsa.s_scores, qsa.s_sel, b.pos, t as i32, 0i32, qsa.max_blocks as i32, qsa.k_blocks as i32);
+            return (qsa.s_sel, true);
+        }
+        // prefill (t > SPEC_T): 任意の p0 アライメントに対応して k_tail と k_comp を更新する
+        let p0 = self.pos[si];
+        let head = p0 & 3;
+        let mut idx = 0usize;
+        if head > 0 {
+            let take = t.min(4 - head);
+            self.copy(k_tail + f4(head * D), xk, take * D);
+            idx += take;
+            if head + take == 4 {
+                k!(self, "qsa_mean4", 1, 256, 0; k_tail, qsa.b_kmean, 1i32);
+                k!(self, "gemm_f16", (128 / 64, 1), 128, 0; lq.wk, qsa.b_kmean, qsa.b_kraw, 128i32, D as i32, 1i32);
+                k!(self, "qsa_k_norm_rope", 1, 128, 0; qsa.b_kraw, lq.k_norm_w, k_comp, (p0 >> 2) as i32, 1i32, qsa.rope_theta);
+            }
+        }
+        let rem_t = t - idx;
+        let n_tb = rem_t >> 2;
+        if n_tb > 0 {
+            let b0 = (p0 + idx) >> 2;
+            k!(self, "qsa_mean4", n_tb, 256, 0; xk + f4(idx * D), qsa.b_kmean, n_tb as i32);
+            k!(self, "gemm_f16", (128 / 64, n_tb.div_ceil(32)), 128, 0; lq.wk, qsa.b_kmean, qsa.b_kraw, 128i32, D as i32, n_tb as i32);
+            k!(self, "qsa_k_norm_rope", n_tb, 128, 0; qsa.b_kraw, lq.k_norm_w, k_comp, b0 as i32, n_tb as i32, qsa.rope_theta);
+            idx += n_tb * 4;
+        }
+        let tail_rem = t - idx;
+        if tail_rem > 0 {
+            self.copy(k_tail, xk + f4(idx * D), tail_rem * D);
+        }
+        let n_blk_max = (p0 + t) >> 2;
+        if n_blk_max <= qsa.k_blocks {
+            return (0, false);
+        }
+        k!(self, "gemm_f16", (512 / 64, t.div_ceil(32)), 128, 0; lq.wq, xq, qsa.b_qraw, 512i32, D as i32, t as i32);
+        k!(self, "qsa_q_norm_rope", (t, 4), 128, 0; qsa.b_qraw, lq.q_norm_w, qsa.b_qidx, b.pos, t as i32, qsa.rope_theta);
+        let n_groups = t.div_ceil(16);
+        let bx_pp = n_blk_max.div_ceil(4).clamp(1, 256);
+        for g0 in (0..n_groups).step_by(QSA_G_WAVE) {
+            let ng = QSA_G_WAVE.min(n_groups - g0);
+            k!(self, "qsa_score_groups", (bx_pp, ng), 128, 0;
+                qsa.b_qidx, k_comp, lq.w_head, qsa.b_scores, b.pos, t as i32, g0 as i32,
+                qsa.max_blocks as i32, qsa.k_blocks as i32, qsa.sink_blocks as i32, qsa.local_blocks as i32);
+            k!(self, "qsa_select_topk", ng, 256, 0;
+                qsa.b_scores, qsa.b_sel, b.pos, t as i32, g0 as i32, qsa.max_blocks as i32, qsa.k_blocks as i32);
+        }
+        (qsa.b_sel, true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// msgs はループの 2 周目以降のメッセージ [4][T][D] の場所。batch が true なら複数ストリーム同時 1 トークン生成
     fn layer(&self, il: usize, ip: usize, slot: usize, nb: &mut usize, msg: Option<P>, t: usize, si: usize, batch: bool) {
@@ -2306,22 +2665,54 @@ impl Gpu {
             self.conv(b.vx, nk, l.v_conv, dyn_, hist(1), b.vp, 1024, 1024, 128, t, seq(1), 0);
             k!(self, "qkv_post", (64, t), 128, 0; b.qx, b.kp, b.vp, l.q_clip, l.rel_clip, b.pos, ring, kc, vc);
         }
+        let qsa_sel = if l.global
+            && let Some(qsa) = &self.qsa
+            && let Some(fidx) = qsa.slot_fidx[slot]
+        {
+            let (sel, sparse) = self.run_qsa(qsa, fidx, xq, xk, t, si, batch);
+            sparse.then_some((qsa, sel))
+        } else {
+            None
+        };
         if t == 1 && s.host.is_some() && self.capturing.get() {
             // 主記憶の KV は CPU が読んで注意を計算する (serve_host)
-            let at = |off: usize| self.ha.0 + (slot * HA + off) as u64;
+            let at = |off: usize| self.ha.0 + (slot * self.ha_stride + off) as u64;
             self.host_seq.borrow_mut().push(HostEv::Attn(slot));
-            k!(self, "attn_to_host", 1, 256, 0; b.qx, at(HA_Q), at(HA_FQ));
+            if let Some((qsa, sel)) = qsa_sel {
+                k!(self, "attn_to_host_qsa", 1, 256, 0; b.qx, at(HA_Q), at(HA_FQ), sel, qsa.k_blocks as i32, b.pos, at(HA_NSEL), at(HA_SEL));
+            } else {
+                k!(self, "attn_to_host", 1, 256, 0; b.qx, at(HA_Q), at(HA_FQ));
+            }
             k!(self, "wait_host", 1, 32, 0; at(HA_FO), 0u64, 0u64, 0i32);
             k!(self, "attn_from_host", 12, 256, 0; b.qx, at(HA_O), b.o);
         } else if batch {
-            k!(self, "attn_part_batch", (8, NSPLIT * t), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, sids, kv_rows, ring, b.o, b.done);
+            if let Some((qsa, sel)) = qsa_sel {
+                k!(self, "attn_part_batch_qsa", (8, NSPLIT * t), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, sids, kv_rows, ring, b.o, b.done, sel, qsa.k_blocks as i32);
+            } else {
+                k!(self, "attn_part_batch", (8, NSPLIT * t), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, sids, kv_rows, ring, b.o, b.done);
+            }
         } else if t > 1 && t <= SPEC_T && s.host.is_none() {
             // 検証は、T トークン x 3 ヘッドの行をまとめてテンソルコアで計算する (KV を1回だけ読む)
-            k!(self, "attn_tc", (8, NSPLIT), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done, ti);
+            if let Some((qsa, sel)) = qsa_sel {
+                k!(self, "attn_tc_qsa", (8, NSPLIT), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done, ti, sel, qsa.k_blocks as i32);
+            } else {
+                k!(self, "attn_tc", (8, NSPLIT), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done, ti);
+            }
         } else if t <= SPEC_T {
-            k!(self, "attn_part", (8, NSPLIT * t), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done);
+            if let Some((qsa, sel)) = qsa_sel {
+                k!(self, "attn_part_qsa", (8, NSPLIT * t), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done, sel, qsa.k_blocks as i32, ti);
+            } else {
+                k!(self, "attn_part", (8, NSPLIT * t), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done);
+            }
         } else if let Some(host) = s.host {
-            self.attn_host(host, l, t);
+            if let Some((qsa, _)) = qsa_sel {
+                self.attn_host_qsa(host, l, qsa, t);
+            } else {
+                self.attn_host(host, l, t);
+            }
+        } else if let Some((qsa, sel)) = qsa_sel {
+            k!(self, "rel_table", (EXTENT / 128, (t * 24).div_ceil(32)), 256, 0; b.qx, l.rel_proj, b.relb, ti);
+            k!(self, "attn_fa_qsa", (8, t.div_ceil(16)), 96, 0; b.qx, kc, vc, b.relb, b.o, b.pos, sel, 0u64, qsa.k_blocks as i32, qsa.k_blocks as i32, 0i32, ti);
         } else {
             k!(self, "rel_table", (EXTENT / 128, (t * 24).div_ceil(32)), 256, 0; b.qx, l.rel_proj, b.relb, ti);
             k!(self, "attn_fa", (8, t.div_ceil(32)), 192, 0; b.qx, kc, vc, b.relb, b.o, b.pos, ring, ti);
@@ -3191,6 +3582,505 @@ mod tests {
                 stream.synchronize().unwrap();
                 assert_eq!(got_ob, ref_ob, "attn_part_batch mismatch (kvq={kvq}, ring={ring})");
             }
+        }
+    }
+
+    #[test]
+    fn qsa_indexer_gpu_matches_cpu() {
+        use crate::qsa::{BLK_SZ, D_IDX, H_IDX, MAGIC, QsaConfig, QsaCpuLayerState, QsaIndexer, VERSION, f16_to_f32, f32_to_f16};
+        let Ok(Ok(ctx)) = std::panic::catch_unwind(|| CudaContext::new(0)) else {
+            return;
+        };
+        ctx.bind_to_thread().unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let ptx = compile_ptx_with_opts(include_str!("gpu.cu").replace("CTRL_SCALE", "1.0f"), cuda_opts(0)).unwrap();
+        let module = ctx.load_module(ptx).unwrap();
+        let mut up = Uploader::new(&stream);
+        let launch_k = |name: &str, gx: usize, gy: usize, block: usize, args_raw: &mut [u64]| {
+            let mut ptrs: Vec<*mut c_void> = args_raw.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+            let cfg = sys::CUlaunchConfig {
+                gridDimX: gx as u32,
+                gridDimY: gy as u32,
+                gridDimZ: 1,
+                blockDimX: block as u32,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: stream.cu_stream(),
+                attrs: std::ptr::null_mut(),
+                numAttrs: 0,
+            };
+            let f = module.load_function(name).unwrap();
+            unsafe { sys::cuLaunchKernelEx(&cfg, f.cu_function(), ptrs.as_mut_ptr(), std::ptr::null_mut()).result() }.unwrap();
+        };
+
+        let mut seed = 0xfeed_face_cafe_0001u64;
+        let mut rf = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 33) as i32) as f32 / (1u32 << 30) as f32) - 1.0
+        };
+        let mut raw = Vec::new();
+        for v in [MAGIC, VERSION, 1u32, D as u32, H_IDX as u32, D_IDX as u32, BLK_SZ as u32, 0.0f32.to_bits()] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&5i32.to_le_bytes());
+        for _ in 0..(H_IDX * D_IDX * D) {
+            raw.extend_from_slice(&f32_to_f16(rf() * 0.2).to_le_bytes());
+        }
+        for _ in 0..(D_IDX * D) {
+            raw.extend_from_slice(&f32_to_f16(rf() * 0.2).to_le_bytes());
+        }
+        for _ in 0..D_IDX {
+            raw.extend_from_slice(&(1.0 + 0.1 * rf()).to_le_bytes());
+        }
+        for _ in 0..D_IDX {
+            raw.extend_from_slice(&(1.0 + 0.1 * rf()).to_le_bytes());
+        }
+        for h in 0..H_IDX {
+            raw.extend_from_slice(&(0.6 + 0.2 * h as f32).to_le_bytes());
+        }
+        let cfg = QsaConfig { budget_tokens: 80, local_tokens: 16, sink_tokens: 8 }; // K=20, local=4, sink=2
+        let qsa = QsaIndexer::from_bytes(&raw, cfg).unwrap();
+        let l0 = &qsa.layers[0];
+        let k_blk = cfg.k_blocks(BLK_SZ);
+        let sink_blk = cfg.sink_blocks(BLK_SZ);
+        let local_blk = cfg.local_blocks(BLK_SZ);
+        let n_tok = 122usize; // 30 blocks + 2 tail tokens
+        let max_blocks = 40usize;
+        let xks: Vec<f32> = (0..n_tok * D).map(|_| rf() * 0.5).collect();
+        let xq_last: Vec<f32> = (0..D).map(|_| rf() * 0.5).collect();
+
+        // CPU 参照
+        let mut cpu_st = QsaCpuLayerState::default();
+        for pos in 0..n_tok {
+            qsa.update_k_cpu(0, &mut cpu_st, pos, &xks[pos * D..(pos + 1) * D]);
+        }
+        let cpu_scores = qsa.score_blocks_cpu(0, &cpu_st.k_comp, n_tok - 1, &xq_last);
+
+        // GPU: 最初の 5 トークンを T=1 ずつ、次の 111 トークン (p0=5..116) を prefill 経路 (非整列!)、
+        // 残りの 6 トークン (p0=116..122) の前にダミー 5 トークンを verify -> keep=2 で rewind してから最後 4 トークンを進める
+        let wq_d = up.bytes(as_bytes(&l0.wq));
+        let wk_d = up.bytes(as_bytes(&l0.wk));
+        let qn_d = up.bytes(as_bytes(&l0.q_norm_w));
+        let kn_d = up.bytes(as_bytes(&l0.k_norm_w));
+        let wh_d = up.bytes(as_bytes(&l0.w_head));
+        let k_comp_d = up.zeros(max_blocks * 128 * 2);
+        let k_tail_d = up.zeros(4 * D * 4);
+        let k_seq_d = up.zeros((3 + SPEC_T) * D * 4);
+        let tab_d = up.bytes(as_bytes(&[k_seq_d, k_tail_d]));
+        let xks_d = up.bytes(as_bytes(&xks));
+        let xq_d = up.bytes(as_bytes(&xq_last));
+        let pos_d = up.zeros(4);
+        let kmean_d = up.zeros(40 * D * 4);
+        let kraw_d = up.zeros(40 * 128 * 4);
+        let qidx_d = up.zeros(512 * 4);
+        let scores_d = up.zeros(max_blocks * 4);
+        let sel_d = up.zeros(k_blk * 4);
+
+        // 1) T=1 で pos=0..5
+        for pos in 0..5usize {
+            let p = pos as i32;
+            unsafe { result::memcpy_htod_async(pos_d, as_bytes(&[p]), stream.cu_stream()) }.unwrap();
+            launch_k("qsa_k_update_small", 1, 1, 128, &mut [xks_d + f4(pos * D), k_tail_d, k_seq_d, wk_d, kn_d, k_comp_d, pos_d, 1i32.bits(), 0.0f32.bits()]);
+        }
+        // 2) Prefill 経路で p0=5, t=111 (5..116, head=1, n_tb=27, tail=0 -> 116)
+        // さらに 116 -> 117 を 1 トークン追加して head=1 にする
+        {
+            let p0 = 5usize;
+            let t = 112usize; // 5..117 -> head=1, take=3 (blk 1), rem=109 -> n_tb=27 (blk 2..29), tail=1 (pos 116)
+            let head = p0 & 3;
+            let take = 4 - head;
+            unsafe { result::memcpy_dtod_async(k_tail_d + f4(head * D), xks_d + f4(p0 * D), take * D * 4, stream.cu_stream()) }.unwrap();
+            launch_k("qsa_mean4", 1, 1, 256, &mut [k_tail_d, kmean_d, 1i32.bits()]);
+            launch_k("gemm_f16", 128 / 64, 1, 128, &mut [wk_d, kmean_d, kraw_d, 128i32.bits(), (D as i32).bits(), 1i32.bits()]);
+            launch_k("qsa_k_norm_rope", 1, 1, 128, &mut [kraw_d, kn_d, k_comp_d, ((p0 >> 2) as i32).bits(), 1i32.bits(), 0.0f32.bits()]);
+            let idx = take;
+            let n_tb = (t - idx) >> 2;
+            let b0 = (p0 + idx) >> 2;
+            launch_k("qsa_mean4", n_tb, 1, 256, &mut [xks_d + f4((p0 + idx) * D), kmean_d, (n_tb as i32).bits()]);
+            launch_k("gemm_f16", 128 / 64, n_tb.div_ceil(32), 128, &mut [wk_d, kmean_d, kraw_d, 128i32.bits(), (D as i32).bits(), (n_tb as i32).bits()]);
+            launch_k("qsa_k_norm_rope", n_tb, 1, 128, &mut [kraw_d, kn_d, k_comp_d, (b0 as i32).bits(), (n_tb as i32).bits(), 0.0f32.bits()]);
+            let tail_rem = t - (idx + n_tb * 4);
+            assert_eq!(tail_rem, 1);
+            unsafe { result::memcpy_dtod_async(k_tail_d, xks_d + f4((p0 + idx + n_tb * 4) * D), tail_rem * D * 4, stream.cu_stream()) }.unwrap();
+        }
+        // 3) pos=117 から 5 トークン verify (先頭 2 トークンは本物、後ろ 3 トークンはゴミ) -> keep=2 に rewind!
+        let mut fake5 = xks[117 * D..119 * D].to_vec();
+        fake5.extend((0..3 * D).map(|_| 99.0f32));
+        let fake5_d = up.bytes(as_bytes(&fake5));
+        unsafe { result::memcpy_htod_async(pos_d, as_bytes(&[117i32]), stream.cu_stream()) }.unwrap();
+        launch_k("qsa_k_update_small", 1, 1, 128, &mut [fake5_d, k_tail_d, k_seq_d, wk_d, kn_d, k_comp_d, pos_d, 5i32.bits(), 0.0f32.bits()]);
+        launch_k("qsa_rewind", D.div_ceil(256), 1, 256, &mut [tab_d, (117i32 & 3).bits(), 2i32.bits()]);
+        // 4) rewind 後 (pos=119, head=3) から残り 3 トークン (119, 120, 121) を進める
+        unsafe { result::memcpy_htod_async(pos_d, as_bytes(&[119i32]), stream.cu_stream()) }.unwrap();
+        launch_k("qsa_k_update_small", 1, 1, 128, &mut [xks_d + f4(119 * D), k_tail_d, k_seq_d, wk_d, kn_d, k_comp_d, pos_d, 3i32.bits(), 0.0f32.bits()]);
+
+        // Q 射影・スコア・Top-K (pos = 121)
+        unsafe { result::memcpy_htod_async(pos_d, as_bytes(&[121i32]), stream.cu_stream()) }.unwrap();
+        launch_k("qsa_q_proj_small", 4, 1, 128, &mut [xq_d, wq_d, qn_d, qidx_d, pos_d, 1i32.bits(), (k_blk as i32).bits(), 0i32.bits(), 0.0f32.bits()]);
+        launch_k(
+            "qsa_score_groups",
+            max_blocks.div_ceil(4),
+            1,
+            128,
+            &mut [
+                qidx_d,
+                k_comp_d,
+                wh_d,
+                scores_d,
+                pos_d,
+                1i32.bits(),
+                0i32.bits(),
+                (max_blocks as i32).bits(),
+                (k_blk as i32).bits(),
+                (sink_blk as i32).bits(),
+                (local_blk as i32).bits(),
+            ],
+        );
+        launch_k("qsa_select_topk", 1, 1, 256, &mut [scores_d, sel_d, pos_d, 1i32.bits(), 0i32.bits(), (max_blocks as i32).bits(), (k_blk as i32).bits()]);
+
+        let mut gpu_kcomp = vec![0u16; 30 * 128];
+        let mut gpu_scores = vec![0f32; 30];
+        let mut gpu_sel = vec![0i32; k_blk];
+        unsafe {
+            result::memcpy_dtoh_async(&mut gpu_kcomp, k_comp_d, stream.cu_stream()).unwrap();
+            result::memcpy_dtoh_async(&mut gpu_scores, scores_d, stream.cu_stream()).unwrap();
+            result::memcpy_dtoh_async(&mut gpu_sel, sel_d, stream.cu_stream()).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        for b in 0..30 {
+            for d in 0..128 {
+                let want = f16_to_f32(cpu_st.k_comp[b][d]);
+                let got = f16_to_f32(gpu_kcomp[b * 128 + d]);
+                assert!((got - want).abs() < 5e-3, "k_comp mismatch b={b} d={d}: got={got} want={want}");
+            }
+            let sw = cpu_scores[b];
+            let sg = gpu_scores[b];
+            if sw > 1e20 {
+                assert!(sg > 1e20, "sink/local score mismatch b={b}: {sg}");
+            } else {
+                assert!((sg - sw).abs() < 2e-3 * sw.abs().max(1.0), "score mismatch b={b}: got={sg} want={sw}");
+            }
+        }
+        let mut uniq = gpu_sel.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), k_blk, "Top-K に重複がある: {gpu_sel:?}");
+        for must in [0, 1, 26, 27, 28, 29] {
+            assert!(gpu_sel.contains(&must), "sink/local {must} が選ばれていない: {gpu_sel:?}");
+        }
+    }
+
+    #[test]
+    fn qsa_sparse_attention_kernels_match_cpu() {
+        let Ok(Ok(ctx)) = std::panic::catch_unwind(|| CudaContext::new(0)) else {
+            return;
+        };
+        ctx.bind_to_thread().unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let mut seed = 0x5153_4157_9876_5432u64;
+        let mut rf = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 33) as i32) as f32 / (1u32 << 30) as f32) - 1.0
+        };
+        let to_bf = |x: f32| -> u16 {
+            let u = x.to_bits();
+            (u.wrapping_add(0x7fff).wrapping_add((u >> 16) & 1) >> 16) as u16
+        };
+        let bf_f = |h: u16| f32::from_bits((h as u32) << 16);
+
+        // 280 トークン (= 70 ブロック)、選択予算 K=16 ブロック (= 64 トークン) + 末尾トークン
+        let n_ctx = 300usize;
+        let k_blk = 16usize;
+        let t_pp = 20usize; // 2 グループ (16 + 4)
+        let pos0_pp = 263usize; // p_last = 282 (70 ブロック + 末尾 3 トークン)
+        let sel_g0: Vec<i32> = vec![0, 1, 5, 9, 14, 21, 28, 33, 40, 47, 52, 58, 66, 67, 68, 69];
+        let sel_g1: Vec<i32> = vec![0, 1, 3, 11, 17, 24, 31, 38, 44, 51, 57, 62, 66, 67, 68, 69];
+
+        let qx_h: Vec<f32> = (0..t_pp * QX).map(|_| rf() * 0.4).collect();
+        let rel_h: Vec<f32> = (0..EXTENT * 16).map(|_| rf() * 0.1).collect();
+        let k_bf: Vec<u16> = (0..n_ctx * 1024).map(|_| to_bf(rf() * 0.5)).collect();
+        let v_bf: Vec<u16> = (0..n_ctx * 1024).map(|_| to_bf(rf() * 0.5)).collect();
+
+        // CPU 参照 (bf16 KV)
+        let cpu_attn = |row_t: usize, pos_q: usize, sel: &[i32], n_end: usize| -> Vec<f32> {
+            let n_full = n_end >> 2;
+            let mut positions: Vec<usize> = sel.iter().flat_map(|&b| (0..4).map(move |s| b as usize * 4 + s)).collect();
+            positions.extend(n_full * 4..n_end);
+            let q0 = &qx_h[row_t * QX..(row_t + 1) * QX];
+            let mut out = vec![0f32; 3072];
+            for h in 0..24 {
+                let kvh = h / 3;
+                let qh = &q0[h * 128..(h + 1) * 128];
+                let rh = &q0[3072 + h * 16..3072 + (h + 1) * 16];
+                let sink = q0[6528 + h] as f64;
+                let mut scores = Vec::new();
+                let mut valid_j = Vec::new();
+                for &j in &positions {
+                    if j > pos_q {
+                        continue;
+                    }
+                    let d = pos_q - j;
+                    let mut dot = 0.0f64;
+                    for e in 0..128 {
+                        dot += qh[e] as f64 * bf_f(k_bf[j * 1024 + kvh * 128 + e]) as f64;
+                    }
+                    let mut rb = 0.0f64;
+                    if d < EXTENT {
+                        for i in 0..16 {
+                            rb += rh[i] as f64 * rel_h[d * 16 + i] as f64;
+                        }
+                    }
+                    scores.push(dot / (128.0f64).sqrt() + rb);
+                    valid_j.push(j);
+                }
+                let m = scores.iter().copied().fold(sink, f64::max);
+                let mut z = (sink - m).exp();
+                let mut acc = [0.0f64; 128];
+                for (&j, &sc) in valid_j.iter().zip(&scores) {
+                    let p = (sc - m).exp();
+                    z += p;
+                    for e in 0..128 {
+                        acc[e] += p * bf_f(v_bf[j * 1024 + kvh * 128 + e]) as f64;
+                    }
+                }
+                for e in 0..128 {
+                    let gate = 1.0 / (1.0 + (-q0[3456 + h * 128 + e] as f64).exp());
+                    out[h * 128 + e] = (acc[e] / z * gate) as f32;
+                }
+            }
+            out
+        };
+
+        let ptx = compile_ptx_with_opts(include_str!("gpu.cu").replace("CTRL_SCALE", "1.0f"), cuda_opts(0)).unwrap();
+        let module = ctx.load_module(ptx).unwrap();
+        let mut up = Uploader::new(&stream);
+        let launch_k = |name: &str, gx: usize, gy: usize, block: usize, args_raw: &mut [u64]| {
+            let mut ptrs: Vec<*mut c_void> = args_raw.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+            let cfg = sys::CUlaunchConfig {
+                gridDimX: gx as u32,
+                gridDimY: gy as u32,
+                gridDimZ: 1,
+                blockDimX: block as u32,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: stream.cu_stream(),
+                attrs: std::ptr::null_mut(),
+                numAttrs: 0,
+            };
+            let f = module.load_function(name).unwrap();
+            unsafe { sys::cuLaunchKernelEx(&cfg, f.cu_function(), ptrs.as_mut_ptr(), std::ptr::null_mut()).result() }.unwrap();
+        };
+
+        let qx_d = up.bytes(as_bytes(&qx_h));
+        let kc_d = up.bytes(as_bytes(&k_bf));
+        let vc_d = up.bytes(as_bytes(&v_bf));
+        let rel_d = up.bytes(as_bytes(&rel_h));
+        let relb_d = up.zeros(t_pp * 24 * EXTENT * 4);
+        let part_d = up.zeros(SPEC_T * 24 * NSPLIT * 130 * 4);
+        let done_d = up.zeros((SPEC_T * 24 + 1) * 4);
+        let pos_d = up.bytes(as_bytes(&[pos0_pp as i32]));
+        let mut sel_both = sel_g0.clone();
+        sel_both.extend_from_slice(&sel_g1);
+        let sel_d = up.bytes(as_bytes(&sel_both));
+
+        // 1) attn_part_qsa (T=1, pos = 263 -> n_end = 264 -> 66 blocks, K=16)
+        let sel_t1: Vec<i32> = (0..16).map(|i| i * 4).collect();
+        let sel_t1_d = up.bytes(as_bytes(&sel_t1));
+        let o_t1_d = up.zeros(3072 * 4);
+        launch_k(
+            "attn_part_qsa",
+            8,
+            NSPLIT,
+            128,
+            &mut [qx_d, kc_d, vc_d, rel_d, part_d, pos_d, 0i32.bits(), o_t1_d, done_d, sel_t1_d, (k_blk as i32).bits(), 1i32.bits()],
+        );
+        let mut got_t1 = vec![0f32; 3072];
+        unsafe { result::memcpy_dtoh_async(&mut got_t1, o_t1_d, stream.cu_stream()) }.unwrap();
+        stream.synchronize().unwrap();
+        let want_t1 = cpu_attn(0, pos0_pp, &sel_t1, pos0_pp + 1);
+        for i in 0..3072 {
+            assert!((got_t1[i] - want_t1[i]).abs() < 2e-4, "attn_part_qsa mismatch i={i}: {} != {}", got_t1[i], want_t1[i]);
+        }
+
+        // 2) attn_tc_qsa (T=4, pos0 = 263 -> jend = 267 -> 66 blocks + 3 tail)
+        let o_tc_d = up.zeros(4 * 3072 * 4);
+        launch_k(
+            "attn_tc_qsa",
+            8,
+            NSPLIT,
+            128,
+            &mut [qx_d, kc_d, vc_d, rel_d, part_d, pos_d, 0i32.bits(), o_tc_d, done_d, 4i32.bits(), sel_t1_d, (k_blk as i32).bits()],
+        );
+        let mut got_tc = vec![0f32; 4 * 3072];
+        unsafe { result::memcpy_dtoh_async(&mut got_tc, o_tc_d, stream.cu_stream()) }.unwrap();
+        stream.synchronize().unwrap();
+        for tt in 0..4 {
+            let want = cpu_attn(tt, pos0_pp + tt, &sel_t1, pos0_pp + 4);
+            for i in 0..3072 {
+                assert!((got_tc[tt * 3072 + i] - want[i]).abs() < 2e-3, "attn_tc_qsa mismatch tt={tt} i={i}: {} != {}", got_tc[tt * 3072 + i], want[i]);
+            }
+        }
+
+        // 3) attn_fa_qsa (VRAM モード: t_pp=20, 2 グループ)
+        let o_fa_d = up.zeros(t_pp * 3072 * 4);
+        launch_k("rel_table", EXTENT / 128, (t_pp * 24).div_ceil(32), 256, &mut [qx_d, rel_d, relb_d, (t_pp as i32).bits()]);
+        launch_k(
+            "attn_fa_qsa",
+            8,
+            t_pp.div_ceil(16),
+            96,
+            &mut [qx_d, kc_d, vc_d, relb_d, o_fa_d, pos_d, sel_d, 0u64, (k_blk as i32).bits(), (k_blk as i32).bits(), 0i32.bits(), (t_pp as i32).bits()],
+        );
+        let mut got_fa = vec![0f32; t_pp * 3072];
+        unsafe { result::memcpy_dtoh_async(&mut got_fa, o_fa_d, stream.cu_stream()) }.unwrap();
+        stream.synchronize().unwrap();
+        for tt in 0..t_pp {
+            let (sel_g, n_end) = if tt < 16 { (&sel_g0, pos0_pp + 16) } else { (&sel_g1, pos0_pp + t_pp) };
+            let want = cpu_attn(tt, pos0_pp + tt, sel_g, n_end);
+            for i in 0..3072 {
+                assert!((got_fa[tt * 3072 + i] - want[i]).abs() < 2e-3, "attn_fa_qsa (VRAM) mismatch tt={tt} i={i}: {} != {}", got_fa[tt * 3072 + i], want[i]);
+            }
+        }
+
+        // 4) attn_fa_qsa (compact host-KV モード: sel_local + blk_pos)
+        let sel_stride = k_blk + 1;
+        let mut map = HashMap::new();
+        let mut u_blks: Vec<i32> = Vec::new();
+        let mut sel_local: Vec<i32> = Vec::new();
+        for (g, (sel_g, n_end)) in [(&sel_g0, pos0_pp + 16), (&sel_g1, pos0_pp + t_pp)].into_iter().enumerate() {
+            let n_full = (n_end >> 2) as i32;
+            let has_tail = (n_end & 3) != 0;
+            for &blk in sel_g {
+                let u = *map.entry(blk).or_insert_with(|| {
+                    let idx = u_blks.len() as i32;
+                    u_blks.push(blk);
+                    idx
+                });
+                sel_local.push(u);
+            }
+            if has_tail {
+                let u = *map.entry(n_full).or_insert_with(|| {
+                    let idx = u_blks.len() as i32;
+                    u_blks.push(n_full);
+                    idx
+                });
+                sel_local.push(u);
+            }
+            sel_local.resize((g + 1) * sel_stride, -1);
+        }
+        let mut k_comp_bf = vec![0u16; u_blks.len() * 4 * 1024];
+        let mut v_comp_bf = vec![0u16; u_blks.len() * 4 * 1024];
+        for (u, &blk) in u_blks.iter().enumerate() {
+            for sub in 0..4 {
+                let pos = blk as usize * 4 + sub;
+                if pos < pos0_pp + t_pp {
+                    k_comp_bf[(u * 4 + sub) * 1024..(u * 4 + sub + 1) * 1024].copy_from_slice(&k_bf[pos * 1024..(pos + 1) * 1024]);
+                    v_comp_bf[(u * 4 + sub) * 1024..(u * 4 + sub + 1) * 1024].copy_from_slice(&v_bf[pos * 1024..(pos + 1) * 1024]);
+                }
+            }
+        }
+        let kc_c = up.bytes(as_bytes(&k_comp_bf));
+        let vc_c = up.bytes(as_bytes(&v_comp_bf));
+        let sel_l_d = up.bytes(as_bytes(&sel_local));
+        let blk_pos_d = up.bytes(as_bytes(&u_blks));
+        let o_fac_d = up.zeros(t_pp * 3072 * 4);
+        launch_k(
+            "attn_fa_qsa",
+            8,
+            t_pp.div_ceil(16),
+            96,
+            &mut [
+                qx_d,
+                kc_c,
+                vc_c,
+                relb_d,
+                o_fac_d,
+                pos_d,
+                sel_l_d,
+                blk_pos_d,
+                (k_blk as i32).bits(),
+                (sel_stride as i32).bits(),
+                0i32.bits(),
+                (t_pp as i32).bits(),
+            ],
+        );
+        let mut got_fac = vec![0f32; t_pp * 3072];
+        unsafe { result::memcpy_dtoh_async(&mut got_fac, o_fac_d, stream.cu_stream()) }.unwrap();
+        stream.synchronize().unwrap();
+        for i in 0..t_pp * 3072 {
+            assert!((got_fac[i] - got_fa[i]).abs() < 1e-5, "attn_fa_qsa compact vs VRAM mismatch i={i}: {} != {}", got_fac[i], got_fa[i]);
+        }
+
+        // 5) attn_part_batch_qsa (複数ストリーム: ストリーム 1 は予算超え疎注意、ストリーム 0 は予算以下密注意)
+        let n_st = 2usize;
+        let kv_rows = n_ctx;
+        let sids_h = [1i32, 0];
+        let pos_b_h = [pos0_pp as i32, 40i32]; // stream 1: 66 blocks > 16 (sparse), stream 0: 10 blocks <= 16 (dense)
+        let mut kc2 = vec![0u16; n_st * kv_rows * 1024];
+        let mut vc2 = vec![0u16; n_st * kv_rows * 1024];
+        kc2[..kv_rows * 1024].copy_from_slice(&k_bf);
+        vc2[..kv_rows * 1024].copy_from_slice(&v_bf);
+        kc2[kv_rows * 1024..].copy_from_slice(&k_bf);
+        vc2[kv_rows * 1024..].copy_from_slice(&v_bf);
+        let kc2_d = up.bytes(as_bytes(&kc2));
+        let vc2_d = up.bytes(as_bytes(&vc2));
+        let sids_d = up.bytes(as_bytes(&sids_h));
+        let pos_b_d = up.bytes(as_bytes(&pos_b_h));
+        let mut sel_b = sel_t1.clone();
+        sel_b.extend(vec![0i32; k_blk]); // row 1 は dense なので読まれない
+        let sel_b_d = up.bytes(as_bytes(&sel_b));
+        let ob_b_d = up.zeros(n_st * 3072 * 4);
+        launch_k(
+            "attn_part_batch_qsa",
+            8,
+            NSPLIT * n_st,
+            128,
+            &mut [qx_d, kc2_d, vc2_d, rel_d, part_d, pos_b_d, sids_d, (kv_rows as i32).bits(), 0i32.bits(), ob_b_d, done_d, sel_b_d, (k_blk as i32).bits()],
+        );
+        let mut got_b = vec![0f32; n_st * 3072];
+        unsafe { result::memcpy_dtoh_async(&mut got_b, ob_b_d, stream.cu_stream()) }.unwrap();
+        stream.synchronize().unwrap();
+        for i in 0..3072 {
+            assert!((got_b[i] - want_t1[i]).abs() < 2e-4, "attn_part_batch_qsa sparse row mismatch i={i}: {} != {}", got_b[i], want_t1[i]);
+        }
+        // row 1 (pos = 40, dense): 0..41 全トークン
+        let dense_blks: Vec<i32> = (0..10).collect();
+        let want_dense = cpu_attn(1, 40, &dense_blks, 41);
+        for i in 0..3072 {
+            assert!((got_b[3072 + i] - want_dense[i]).abs() < 2e-4, "attn_part_batch_qsa dense row mismatch i={i}: {} != {}", got_b[3072 + i], want_dense[i]);
+        }
+
+        // 6) attn_to_host_qsa (予算超え → nsel=k_blk & sel コピー、予算以下 → nsel=0)
+        let ha_stride = (HA_SEL + k_blk * 4).div_ceil(4096) * 4096;
+        let (ha_d, ha_h) = mapped(ha_stride);
+        launch_k(
+            "attn_to_host_qsa",
+            1,
+            1,
+            256,
+            &mut [qx_d, ha_d + HA_Q as u64, ha_d + HA_FQ as u64, sel_t1_d, (k_blk as i32).bits(), pos_d, ha_d + HA_NSEL as u64, ha_d + HA_SEL as u64],
+        );
+        stream.synchronize().unwrap();
+        unsafe {
+            assert_eq!(std::ptr::read_volatile((ha_h + HA_FQ) as *const u32), 1);
+            assert_eq!(std::ptr::read_volatile((ha_h + HA_NSEL) as *const i32), k_blk as i32);
+            let got_sel = std::slice::from_raw_parts((ha_h + HA_SEL) as *const i32, k_blk);
+            assert_eq!(got_sel, sel_t1.as_slice());
+        }
+        let pos_small_d = up.bytes(as_bytes(&[40i32]));
+        launch_k(
+            "attn_to_host_qsa",
+            1,
+            1,
+            256,
+            &mut [qx_d, ha_d + HA_Q as u64, ha_d + HA_FQ as u64, sel_t1_d, (k_blk as i32).bits(), pos_small_d, ha_d + HA_NSEL as u64, ha_d + HA_SEL as u64],
+        );
+        stream.synchronize().unwrap();
+        unsafe {
+            assert_eq!(std::ptr::read_volatile((ha_h + HA_NSEL) as *const i32), 0);
         }
     }
 }
