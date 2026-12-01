@@ -20,8 +20,10 @@ pub const VRAM_CTX: usize = 8192;
 
 /// prefill で一度に処理するトークン数の上限
 pub const TMAX: usize = 1536;
+/// 複数ストリーム時の prefill チャンク上限 (SWA リングの VRAM を抑えつつ、他ストリームの待ち時間を短くする)
+const PREFILL_MULTI: usize = 512;
 
-/// SWA 層の KV のリングバッファの行数。バッチの全トークンを書いてから注意を計算するので、窓幅に TMAX を足す
+/// 単一ストリーム時の SWA 層の KV リングバッファの行数。バッチの全トークンを書いてから注意を計算するので、窓幅に TMAX を足す
 const RING: usize = EXTENT + TMAX;
 /// gemm_sk_i8 で、expert 1つの割り当てを分けるブロックの数 (gpu.cu の SKI と同じ)
 const SKI: usize = 4;
@@ -75,14 +77,14 @@ impl Grid for (usize, usize) {
 }
 
 macro_rules! k {
-    ($g:expr, $name:literal, $grid:expr, $block:expr, $smem:expr; $($a:expr),* $(,)?) => {
+    ($g:expr, $name:expr, $grid:expr, $block:expr, $smem:expr; $($a:expr),* $(,)?) => {
         $g.launch($name, Grid::dims($grid), $block as u32, $smem as u32, &[$(Arg::bits($a)),*])
     };
 }
 
 struct GCtrl {
-    down: P,
-    gf: P, // [gain; forget] を縦に並べた [2D, RANK]
+    down: M,
+    gf: M, // [gain; forget] を縦に並べた [2D, RANK]。GGUF なら Q8
 }
 
 struct GLayer {
@@ -113,9 +115,10 @@ struct GLayer {
 #[derive(Clone, Default)]
 pub struct KvSnap {
     pub tokens: Vec<u32>,
-    pub head: bool,     // tools と system までの記録。会話が変わっても使うので、続きの記録に置き換えない
-    fixed: Vec<u8>,     // SWA 層のリング、畳み込みの状態、下書きモデルの文脈
-    rows: Vec<Vec<u8>>, // global 層の K, V (1 位置 2 KB)
+    pub head: bool,                // tools と system までの記録。会話が変わっても使うので、続きの記録に置き換えない
+    pub has_draft: bool,           // fixed の末尾に下書きモデルの文脈が含まれているか
+    pub(crate) fixed: Vec<u8>,     // SWA 層のリング、畳み込みの状態、(has_draft なら) 下書きモデルの文脈
+    pub(crate) rows: Vec<Vec<u8>>, // global 層の K, V (1 位置 kv_bytes バイト)
 }
 
 impl KvSnap {
@@ -146,17 +149,27 @@ fn q8_mat(parts: &[(Option<&'static [u8]>, W)], cols: usize) -> Option<Vec<u8>> 
                 q.extend_from_slice(&r[rows * 4..rows * 4 + rows * cols]);
             }
             None => {
-                for row in w.chunks(cols) {
-                    let f = model::bf_vec(row);
-                    let s = f.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
-                    sc.extend_from_slice(&s.to_le_bytes());
-                    q.extend(f.iter().map(|&x| if s > 0.0 { (x / s).round() as i8 as u8 } else { 0 }));
-                }
+                let b = q8_bf16(&[w], cols);
+                sc.extend_from_slice(&b[..rows * 4]);
+                q.extend_from_slice(&b[rows * 4..]);
             }
         }
     }
     sc.extend(q);
     Some(sc)
+}
+
+/// BF16 の行列を行ごとに Q8 にする (並びは q8_mat と同じ)
+fn q8_bf16(parts: &[W], cols: usize) -> Vec<u8> {
+    let (mut sc, mut q) = (vec![], vec![]);
+    for row in parts.iter().flat_map(|w| w.chunks(cols)) {
+        let f = model::bf_vec(row);
+        let s = f.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
+        sc.extend_from_slice(&s.to_le_bytes());
+        q.extend(f.iter().map(|&x| if s > 0.0 { (x / s).round() as i8 as u8 } else { 0 }));
+    }
+    sc.extend(q);
+    sc
 }
 
 #[derive(Clone, Copy)]
@@ -213,9 +226,11 @@ struct Bufs {
     logits_all: P, // [SPEC_T][201024]
     acc: P,        // [cap][24][HD + 2]。主記憶の KV の塊ごとに足し込む注意の途中結果
     done: P,       // u32 [SPEC_T * 24 + 1]。最後に終わったブロックを決める数 (attn_part のヘッドごと、router_topk)。使い終わると 0 に戻る
-    best: P,       // u64。最後の行の最大の logits の (値, 位置) を並べたもの (softcap が書く)
+    best: P,       // u64 [SPEC_T]。行ごとの最大の logits の (値, 位置) を並べたもの (softcap か mv_iq4xs が書く)
     route: P,      // 生成の 20〜23層で、GPU で計算する枠 (CPU との受け渡しの route を写したもの、u32 x 12)
-    rms: P,        // (T = 1) RMS の逆数: [0..3] 注意の入力、[3] FFN の入力、[4..52] ループ 12 層のメッセージ
+    rms: P,        // (T <= SPEC_T) RMS の逆数 [種類][T]: [0..3] 注意の入力、[3] FFN の入力、[4..52] ループ 12 層のメッセージ
+    ctrl_ss: P,    // (T <= SPEC_T、Q8 の control) ctrl_up_q8 のブロックごとの二乗和 [36][3 * SPEC_T]
+    ctrl_done: P,  // u32。ctrl_up_q8 の終わったブロックの数。使い終わると 0 に戻る
     relb: P,       // (prefill) [T][24][EXTENT]。相対位置のバイアス
     q8: P,         // (prefill の Q8 の行列積と GGUF の生成の expert) int8 に量子化した活性 [T][cols] と、64 要素ごとのスケール (f32)
     aq: P,         // (SQ 形式の prefill) int8 にした down の入力 [T*8][FF] と、32 要素ごとのスケール (f32)
@@ -224,17 +239,19 @@ struct Bufs {
 const QX: usize = 3072 + 384 + 3072 + 24;
 /// (T <= SPEC_T) attn_part がキーの範囲を分ける数 (gpu.cu の NSPLIT と同じ)
 const NSPLIT: usize = 16;
+/// router_topk のブロックが受け持つ行の数 (gpu.cu の RRB と同じ)
+const ROUTER_RB: usize = 4;
 
 impl Bufs {
     /// t トークン分をとる。alloc(バイト数) が場所を返す。acc は主記憶の KV 用の途中結果をとるか
     /// sq (SQ 形式) の prefill では、gate/up の出力 (gu) は使わず、act は f16 なので半分でよい
-    fn new(t: usize, acc: bool, sq: bool, mut alloc: impl FnMut(usize) -> P) -> Self {
+    fn new(t: usize, acc: bool, sq: bool, gg: bool, mut alloc: impl FnMut(usize) -> P) -> Self {
         let sqp = sq && t > SPEC_T;
         let mut fz = |n: usize| alloc(n * 4);
         Bufs {
             cap: t,
             x: fz(t * D),
-            pos: fz(1),
+            pos: fz(2 * SPEC_T), // [0..SPEC_T]: 位置、[SPEC_T..2*SPEC_T]: 複数ストリーム時のストリーム番号
             blocks: fz(8 * t * D),
             prelude: fz(t * D),
             bank: fz(2 * t * D),
@@ -267,12 +284,14 @@ impl Bufs {
             logits_all: fz(SPEC_T * 201024),
             acc: if acc { fz(t * 24 * 130) } else { 0 },
             done: fz(SPEC_T * 24 + 1),
-            best: fz(2),
+            best: fz(2 * SPEC_T),
             route: fz(16),
-            rms: fz(64),
+            rms: fz(64 * SPEC_T),
+            ctrl_ss: fz(D / 64 * 3 * SPEC_T),
+            ctrl_done: fz(1),
             relb: if t > SPEC_T { fz(t * 24 * EXTENT) } else { 0 },
-            q8: fz(t * 3072 / 4 + t * 3072 / 64),
-            aq: if sqp { fz(t * TOP_K * FF / 4 + t * TOP_K * FF / 32) } else { 0 },
+            q8: fz(t * (2 * D) / 4 + t * (2 * D) / 64), // control の down (列 2D) が最大
+            aq: if sqp || gg { fz(t * TOP_K * FF / 4 + t * TOP_K * FF / 32) } else { 0 },
         }
     }
 }
@@ -295,14 +314,17 @@ pub struct Gpu {
     gg_tab: P,      // GGUF の格子表。gpu.cu の GG_* オフセットで参照する
     small: Bufs,
     big: Bufs, // expert の枠と同じ場所
-    pos: usize,
-    kv_pin: usize,   // KV を主記憶へ写すときに経由するページ固定メモリ (PIN バイト)
-    kv_bytes: usize, // global 層の KV の 1 位置のバイト数 (K か V の片方)。bf16 なら 2048、FP8 なら 1024
+    n_streams: usize,
+    ring: usize,          // SWA 層の KV リングバッファの行数
+    prefill_chunk: usize, // prefill 1 チャンクの上限 (1 ストリーム時は TMAX、複数時は PREFILL_MULTI)
+    pos: Vec<usize>,      // ストリームごとの位置 [n_streams]
+    kv_pin: usize,        // KV を主記憶へ写すときに経由するページ固定メモリ (PIN バイト)
+    kv_bytes: usize,      // global 層の KV の 1 位置のバイト数 (K か V の片方)。bf16 なら 2048、FP8 なら 1024
     ctx: usize,
-    // T トークン分の GPU の処理を、CPU で MoE を計算する所で区切って記録した CUDA Graph。(T, 検証か) ごと
-    graphs: RefCell<HashMap<(usize, bool), Vec<CudaGraph>>>,
+    // T トークン分の GPU の処理を、CPU で MoE を計算する所で区切って記録した CUDA Graph。(T, mode, stream_key) ごと
+    graphs: RefCell<HashMap<(usize, u8, u8), (Vec<CudaGraph>, Vec<usize>)>>,
     recording: RefCell<Vec<CudaGraph>>,
-    rewind_tab: P, // conv_rewind に渡す (seq, hist, ch) の表
+    rewind_tabs: Vec<P>, // ストリームごとの、conv_rewind に渡す (seq, hist, ch) の表
     capturing: Cell<bool>,
     stamps: RefCell<Vec<&'static str>>, // (OCTO_STAMP) 時刻を書いた順のカーネル名
     stamp_buf: P,
@@ -317,6 +339,7 @@ pub struct Gpu {
     hx: (P, usize),
     // 生成の入力 (x, 位置) と結果 (旗, 最大の位置, logits) を受け渡す主記憶。HIO_* の並び。転送エンジンを使わないので、枠への大きい転送の後ろで待たされない
     hio: (P, usize),
+    vhio: (P, usize),
     // 生成で、主記憶の KV への注意を CPU と受け渡す主記憶 (GPU 側, 主記憶側のアドレス)。スロットごとに HA バイト。KV が VRAM に載るなら使わない
     ha: (P, usize),
     host_seq: RefCell<Vec<HostEv>>, // 1トークンのグラフが CPU を待つ順番
@@ -370,6 +393,19 @@ const HIO_POS: usize = 4 * D;
 const HIO_DONE: usize = 4 * D + 64; // トークンの計算が終わった (GPU が立てる)
 const HIO_BEST: usize = 4 * D + 128;
 const HIO_LOGITS: usize = 16384;
+// verify の入出力 (バイト)。CPU が書く X, POS と GPU が書く RES, DONE は別のキャッシュライン
+const VHIO_X: usize = 0; // [SPEC_T][D] f32
+const VHIO_POS: usize = 4 * SPEC_T * D; // i32 (64B)
+const VHIO_RES: usize = VHIO_POS + 64; // u32 [2 * SPEC_T] (64B)
+const VHIO_DONE: usize = VHIO_RES + 64; // u32
+const VHIO_SIZE: usize = VHIO_DONE + 64;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Io {
+    Dev,
+    Hio,
+    Vhio,
+}
 
 /// 生成で、20〜23層 (MXFP8) のよく選ばれる expert を VRAM に置いておく枠。選ばれた expert が枠にあれば GPU で、なければ CPU で計算する。
 /// 枠 j は base + j * XSLOT。先頭の 2 * GROUP 枠は prefill の置き場 (staging) と同じ場所なので、prefill で使ったら空にする
@@ -389,7 +425,7 @@ struct XCache {
 const GPU_PER_GROUP: f64 = 4.6e-3;
 const CPU_PER_ASSIGN: f64 = 32e-6;
 
-const KERNELS: [&str; 94] = [
+const KERNELS: &[&str] = &[
     "moe_tqb",
     "rot_tq",
     "mv_bf16",
@@ -400,8 +436,10 @@ const KERNELS: [&str; 94] = [
     "norm2",
     "control",
     "conv",
+    "conv_batch",
     "qkv_post",
     "attn_part",
+    "attn_part_batch",
     "attn_tc",
     "attn_fa",
     "rel_table",
@@ -448,9 +486,16 @@ const KERNELS: [&str; 94] = [
     "ctrl_up",
     "ctrl_down_t",
     "ctrl_up_t",
+    "ctrl_down_q8",
+    "ctrl_up_q8",
+    "ctrl_down_q8_t",
+    "ctrl_up_q8_t",
+    "conv_mix",
     "mv3_bf16",
     "mv3_bf16_t",
     "qkv_conv_post",
+    "qkv_conv_post_t",
+    "qkv_conv_post_batch",
     "router_topk",
     "router_topk_t",
     "stamp",
@@ -459,6 +504,8 @@ const KERNELS: [&str; 94] = [
     "add_host",
     "from_host",
     "done_host",
+    "from_host_n",
+    "done_host_u32",
     "attn_to_host",
     "attn_from_host",
     "moe_up_mx_g",
@@ -479,11 +526,44 @@ const KERNELS: [&str; 94] = [
     "mv_iq4xs",
     "iq4xs_to_bf16",
     "gemm_sk_i8",
-    "moe_up_gg",
-    "moe_down_gg",
-    "moe_up_gg_sorted",
-    "moe_down_gg_sorted",
-    "moe_gg_gemm",
+    "moe_up_gg_19",
+    "moe_up_gg_29",
+    "moe_up_gg_16",
+    "moe_up_gg_17",
+    "moe_up_gg_22",
+    "moe_up_gg_18",
+    "moe_up_gg_21",
+    "moe_up_gg_42",
+    "moe_up_gg_20",
+    "moe_down_gg_19",
+    "moe_down_gg_29",
+    "moe_down_gg_16",
+    "moe_down_gg_17",
+    "moe_down_gg_22",
+    "moe_down_gg_18",
+    "moe_down_gg_21",
+    "moe_down_gg_42",
+    "moe_down_gg_20",
+    "moe_up_gg_sorted_19",
+    "moe_up_gg_sorted_29",
+    "moe_up_gg_sorted_16",
+    "moe_up_gg_sorted_17",
+    "moe_up_gg_sorted_22",
+    "moe_up_gg_sorted_18",
+    "moe_up_gg_sorted_21",
+    "moe_up_gg_sorted_42",
+    "moe_up_gg_sorted_20",
+    "moe_down_gg_sorted_19",
+    "moe_down_gg_sorted_29",
+    "moe_down_gg_sorted_16",
+    "moe_down_gg_sorted_17",
+    "moe_down_gg_sorted_22",
+    "moe_down_gg_sorted_18",
+    "moe_down_gg_sorted_21",
+    "moe_down_gg_sorted_42",
+    "moe_down_gg_sorted_20",
+    "situ_q8_32",
+    "moe_gg_gemm_i8",
 ];
 
 fn as_bytes<T>(v: &[T]) -> &[u8] {
@@ -497,7 +577,14 @@ fn f4(n: usize) -> u64 {
 
 impl Gpu {
     /// n_ctx は文脈長の上限。VRAM に余裕があれば、VRAM_CTX より長くても global 層の KV を GPU に置く
-    pub fn new(mut cpu: Model, n_ctx: usize) -> Self {
+    pub fn new(cpu: Model, n_ctx: usize) -> Self {
+        Self::new_streams(cpu, n_ctx, 1)
+    }
+
+    /// 最大 req_streams 本 (1..=SPEC_T) の文脈を VRAM に同時に保持できる GPU インスタンスを作る。
+    /// VRAM が足りないときは自動でストリーム数を下げ、1 本でも足りなければ global 層の KV を主記憶に置く
+    pub fn new_streams(mut cpu: Model, n_ctx: usize, req_streams: usize) -> Self {
+        let req_streams = req_streams.clamp(1, SPEC_T);
         let ctx = CudaContext::new(0).expect("GPU を開けない");
         ctx.bind_to_thread().unwrap();
         // 20〜23層の MXFP8 expert (4.2 GB) をページ固定メモリに写す。prefill で PCIe から非同期に送るため。
@@ -510,8 +597,9 @@ impl Gpu {
         // 既定のストリームは CUDA Graph に記録できない
         let stream = ctx.new_stream().unwrap();
         // KVQ はカーネルに焼き込まれる。まず希望の形式で読み込んでおき、VRAM の空きを正確に測れるようにする
-        let want_kvq = kv_format(n_ctx, false);
-        let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(want_kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
+        let want_kvq = kv_format(n_ctx * req_streams, false);
+        let ptx = compile_ptx_with_opts(include_str!("gpu.cu").replace("CTRL_SCALE", &std::env::var("CS").unwrap_or("1.0f".into())), cuda_opts(want_kvq))
+            .unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
         let mut module = ctx.load_module(ptx).unwrap();
         let mut f = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
 
@@ -563,7 +651,19 @@ impl Gpu {
                     mlp_norm: f32s(&model::bf_vec(l.mlp_norm), &mut up),
                     router: up.bytes(as_bytes(l.router)),
                     router_bias: f32s(l.router_bias, &mut up),
-                    ctrl: l.ctrl.iter().flatten().map(|c| GCtrl { down: up.bytes(as_bytes(c.down)), gf: bfs(&[c.gain, c.forget], &mut up) }).collect(),
+                    // GGUF では control の重みも Q8 にする
+                    ctrl: l
+                        .ctrl
+                        .iter()
+                        .flatten()
+                        .map(|c| {
+                            let mut m = |parts: &[W], cols: usize| match gg_tab != 0 {
+                                true => M { p: up.bytes(&q8_bf16(parts, cols)), q8: true },
+                                false => M { p: bfs(parts, &mut up), q8: false },
+                            };
+                            GCtrl { down: m(&[c.down], 2 * D), gf: m(&[c.gain, c.forget], 64) }
+                        })
+                        .collect(),
                     experts: if let Some(sk) = &e.sk {
                         let mats = |ex: usize| e.tq.and_then(|(t, il)| Some([t.mat(il, ex, 0)?, t.mat(il, ex, 1)?]));
                         let trellis: Vec<bool> = (0..N_EXP).map(|ex| mats(ex).is_some()).collect();
@@ -588,8 +688,17 @@ impl Gpu {
                         let (r13, t13, n13) = gg.raw13();
                         let (r2, t2, n2) = gg.raw2();
                         if !gg_cpu && crate::gguf::gpu_supported(t13) && crate::gguf::gpu_supported(t2) {
-                            // 量子化バイト列を VRAM に常駐させ、カーネルが直接 dequant する
-                            GExperts::Gg { w13: up.bytes(r13), w2: up.bytes(r2), ty13: t13, ty2: t2, row13: n13 as i32, row2: n2 as i32 }
+                            // 量子化バイト列を VRAM に常駐させ、カーネルが直接 dequant する。Q2_0 / IQ4_NL は planar に並べ替える
+                            let b13 = matches!(t13, 20).then(|| crate::gguf::repack_planar(r13, t13, 2 * FF, D));
+                            let b2 = matches!(t2, 20).then(|| crate::gguf::repack_planar(r2, t2, D, FF));
+                            GExperts::Gg {
+                                w13: up.bytes(b13.as_deref().unwrap_or(r13)),
+                                w2: up.bytes(b2.as_deref().unwrap_or(r2)),
+                                ty13: t13,
+                                ty2: t2,
+                                row13: n13 as i32,
+                                row2: n2 as i32,
+                            }
                         } else {
                             GExperts::Host
                         }
@@ -601,10 +710,10 @@ impl Gpu {
                 }
             })
             .collect();
-        // KV の置き場は VRAM の空きを見てから決めるので、まず hist/seq だけ確保する
-        let slot_hist: Vec<[P; 4]> = (0..N_SLOT).map(|_| [1024, 1024, D, D].map(|ch| up.zeros(ch * 3 * 4))).collect();
+        // KV と hist の置き場・本数は VRAM の空きを見てから決めるので、まず共有の seq だけ確保する
         let slot_seq: Vec<[P; 4]> = (0..N_SLOT).map(|_| [1024, 1024, D, D].map(|ch| up.zeros(ch * (SPEC_T + 3) * 4))).collect();
-        let small = Bufs::new(SPEC_T, false, false, |n| up.zeros(n));
+        let has_gg = gg_tab != 0;
+        let small = Bufs::new(SPEC_T, false, false, has_gg, |n| up.zeros(n));
         // SQ 形式は出力層を S6_K のまま計算するので、BF16 の出力層は VRAM に置かない (0.93 GB)
         let unembed_s6 = cpu.unembed_s6.map_or(0, |b| up.bytes(b));
         let unembed_iq4xs = cpu.unembed_iq4xs.map_or(0, |b| up.bytes(b));
@@ -622,18 +731,33 @@ impl Gpu {
         let align = |n: usize| n.div_ceil(256) * 256;
         let mut big_bytes = 0;
         // acc は主記憶の KV 用なので、ここでは多めに見積もる
-        Bufs::new(TMAX, true, cpu.unembed_s6.is_some(), |n| {
+        Bufs::new(TMAX, true, cpu.unembed_s6.is_some(), has_gg, |n| {
             big_bytes += align(n);
             0
         });
         let reserved = (2 * GROUP * XSLOT + big_bytes).div_ceil(XSLOT);
 
-        // KV の置き場を決める。文脈が長くても、VRAM に KV と最低限の expert の枠を置けるなら GPU に置く。
-        // 主記憶に回すなら CPU が bf16 で読むので、希望が FP8 の場合だけ KVQ を付け替える。
+        // KV の置き場と同時ストリーム数を決める。複数ストリームは VRAM に入る範囲で確保し、入らなければ減らす。
         let want_bytes = if want_kvq == 1 { 1024 } else { 2048 };
         let (free, _) = result::mem_get_info().unwrap();
         let has_mx_or_gg = cpu.layers.iter().any(|l| l.experts.mx || l.experts.gg.is_some());
-        let host = need_host_kv(n_ctx, has_mx_or_gg, free, want_bytes, reserved * XSLOT);
+        let n_streams = if req_streams > 1 {
+            let swa_slots = (0..N_SLOT).filter(|&s| !GLOBAL_LAYERS.contains(&phys(s))).count();
+            let ring_multi = EXTENT + PREFILL_MULTI;
+            let hist_per_stream = N_SLOT * (1024 + 1024 + D + D) * 3 * 4;
+            let per_stream = kv_gpu_bytes(n_ctx, want_bytes) + swa_slots * ring_multi * 2 * 2048 + hist_per_stream;
+            let avail = free.saturating_sub(reserved * XSLOT + VRAM_MARGIN + KV_HEADROOM);
+            let fit = (avail / per_stream).clamp(1, req_streams);
+            if fit < req_streams {
+                eprintln!("VRAM の空き ({:.2} GB) に合わせて同時ストリーム数を {req_streams} → {fit} に下げた", free as f64 / 1e9);
+            }
+            fit
+        } else {
+            1
+        };
+        let prefill_chunk = if n_streams > 1 { PREFILL_MULTI } else { TMAX };
+        let ring = if n_streams > 1 { EXTENT + PREFILL_MULTI } else { RING };
+        let host = n_streams == 1 && need_host_kv(n_ctx, has_mx_or_gg, free, want_bytes, reserved * XSLOT);
         if host {
             eprintln!(
                 "VRAM が足りないので global 層の KV は主記憶に置く (GPU なら {:.2} GB 必要、空き {:.2} GB)",
@@ -641,24 +765,26 @@ impl Gpu {
                 free as f64 / 1e9
             );
         }
-        let kvq = kv_format(n_ctx, host);
+        let kvq = kv_format(n_ctx * n_streams, host);
         let kv_bytes = if kvq == 1 { 1024 } else { 2048 };
         if kvq != want_kvq {
-            // 主記憶の KV は CPU が bf16 で読むので KVQ を 0 に付け替える
-            let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(kvq)).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
+            // 形式が変わった場合のみ PTX を作り直す
+            let ptx = compile_ptx_with_opts(include_str!("gpu.cu").replace("CTRL_SCALE", &std::env::var("CS").unwrap_or("1.0f".into())), cuda_opts(kvq))
+                .unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
             module = ctx.load_module(ptx).unwrap();
             f = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
         }
 
+        let slot_hist: Vec<[P; 4]> = (0..N_SLOT).map(|_| [1024, 1024, D, D].map(|ch| up.zeros(n_streams * ch * 3 * 4))).collect();
         let slots: Vec<GSlot> = (0..N_SLOT)
             .map(|s| {
                 let global = GLOBAL_LAYERS.contains(&phys(s));
-                let rows = if global { n_ctx } else { RING };
+                let rows = if global { n_ctx } else { ring };
                 let ([kc, vc], host) = if global && host {
                     let [(kd, kh), (vd, vh)] = [0; 2].map(|_| mapped(rows * 1024 * 2));
                     ([kd, vd], Some([kh, vh]))
                 } else {
-                    ([0; 2].map(|_| up.zeros(rows * if global { kv_bytes } else { 2048 })), None)
+                    ([0; 2].map(|_| up.zeros(n_streams * rows * if global { kv_bytes } else { 2048 })), None)
                 };
                 GSlot { kc, vc, host, hist: slot_hist[s], seq: slot_seq[s] }
             })
@@ -675,16 +801,33 @@ impl Gpu {
         let xbase = up.zeros(n_slots * XSLOT);
         let staging = [xbase, xbase + (GROUP * XSLOT) as u64];
         let mut at = xbase + (2 * GROUP * XSLOT) as u64;
-        let big = Bufs::new(TMAX, host, cpu.unembed_s6.is_some(), |n| {
+        let big = Bufs::new(TMAX, host, cpu.unembed_s6.is_some(), has_gg, |n| {
             let p = at;
             at += align(n) as u64;
             p
         });
-        let tab: Vec<u64> = slots.iter().flat_map(|s: &GSlot| (0..4).flat_map(move |k| [s.seq[k], s.hist[k], [1024, 1024, D, D][k] as u64])).collect();
-        let rewind_tab = up.bytes(as_bytes(&tab));
+        let rewind_tabs: Vec<P> = (0..n_streams)
+            .map(|si| {
+                let tab: Vec<u64> = slots
+                    .iter()
+                    .flat_map(|s: &GSlot| {
+                        (0..4).flat_map(move |k| {
+                            let ch = [1024, 1024, D, D][k];
+                            [s.seq[k], s.hist[k] + (si * ch * 3 * 4) as u64, ch as u64]
+                        })
+                    })
+                    .collect();
+                up.bytes(as_bytes(&tab))
+            })
+            .collect();
         let (free, _) = result::mem_get_info().unwrap();
         let kv_where = if host { "主記憶 (bf16)".to_string() } else { format!("GPU ({})", ["bf16", "FP8"][kvq as usize]) };
-        eprintln!("GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {kv_where})。残り {:.2} GB", up.total as f64 / 1e9, free as f64 / 1e9);
+        let multi = if n_streams > 1 { format!("、同時ストリーム最大 {n_streams} 本") } else { String::new() };
+        eprintln!(
+            "GPU に {:.2} GB 載せた (expert の枠 {n_slots} 個、global 層の KV は {kv_where}{multi})。残り {:.2} GB",
+            up.total as f64 / 1e9,
+            free as f64 / 1e9
+        );
         let ev = || ctx.new_event(None).unwrap();
         Self {
             cpu,
@@ -705,6 +848,7 @@ impl Gpu {
             fill_done: ev(),
             hx: mapped(N_LAYER * HX),
             hio: mapped(HIO_LOGITS + VOCAB * 4),
+            vhio: mapped(VHIO_SIZE),
             ha: if host { mapped(N_SLOT * HA) } else { (0, 0) },
             host_seq: RefCell::new(vec![]),
             moe_seq: RefCell::new(vec![]),
@@ -725,14 +869,17 @@ impl Gpu {
             gg_tab,
             small,
             big,
-            pos: 0,
+            n_streams,
+            ring,
+            prefill_chunk,
+            pos: vec![0; n_streams],
             // SAFETY: 確保に失敗したら止まる。解放はしない
             kv_pin: unsafe { result::malloc_host(PIN, 0) }.expect("ページ固定メモリを確保できない") as usize,
             kv_bytes,
             ctx: n_ctx,
             graphs: RefCell::new(HashMap::new()),
             recording: RefCell::new(vec![]),
-            rewind_tab,
+            rewind_tabs,
             capturing: Cell::new(false),
             stamps: RefCell::new(vec![]),
             stamp_buf: up.zeros(8 << 16),
@@ -808,15 +955,19 @@ impl Gpu {
     }
 
     /// 出力層: y[t] = unembed x[t] (語彙 201024 行)。SQ 形式の S6_K と GGUF の IQ4_XS は、そのまま SPEC_T トークンずつ計算する
-    pub(crate) fn logits(&self, x: P, y: P, t: usize) {
+    /// (IQ4_XS のみ) best が 0 でなければ、行ごとの最大の logits の (値, 位置) を best [t] (u64、先に 0 にしておく) に書く。y が 0 なら logits は書かない
+    pub(crate) fn logits(&self, x: P, y: P, t: usize, best: P) {
         if self.unembed_iq4xs != 0 {
-            // mv_iq4xs は 1 回に 8 トークンまで。1 ワープが 4 行 (gpu.cu の IQ4XS_R)
+            // mv_iq4xs は 1 回に 8 トークンまで。ブロックが 32 行
+            let at = |p: P, off: u64| if p == 0 { 0 } else { p + off };
             for t0 in (0..t).step_by(SPEC_T) {
                 let n = SPEC_T.min(t - t0) as i32;
-                k!(self, "mv_iq4xs", (201024 / 4 * 32usize).div_ceil(256), 256, 0; self.unembed_iq4xs, self.gg_tab, x + f4(t0 * D), y + f4(t0 * 201024), 201024i32, n);
+                k!(self, "mv_iq4xs", 201024usize / 32, 256, 0; self.unembed_iq4xs, self.gg_tab, x + f4(t0 * D), at(y, f4(t0 * 201024)), 201024i32, n,
+                   VOCAB as i32, at(best, (t0 * 8) as u64));
             }
             return;
         }
+        debug_assert_eq!(best, 0);
         if self.unembed_s6 == 0 {
             return self.gemm(self.unembed, x, y, 201024, D, t);
         }
@@ -844,7 +995,7 @@ impl Gpu {
         if !m.q8 {
             self.gemm(m.p, x, y, rows, cols, t);
         } else if t == 1 {
-            k!(self, "mv_q8", (rows * 32).div_ceil(256), 256, 0; m.p, x, y, rows as i32, cols as i32);
+            k!(self, "mv_q8", (rows.div_ceil(2) * 16).div_ceil(256), 256, 0; m.p, x, y, rows as i32, cols as i32);
         } else if t <= SPEC_T {
             k!(self, "mv_q8_t", rows.div_ceil(32), 256, 0; m.p, x, y, rows as i32, cols as i32, t as i32);
         } else {
@@ -875,25 +1026,41 @@ impl Gpu {
 
     /// control cs[j] (j < 3) を、入力 j に メッセージ msg + slab(j) でかけて out + slab(j) に書く。並びは [j][T][D]。
     /// 入力 j は shared なら cur (全部共通)、そうでなければ cur + slab(j) で、out と同じでよい。T = 1 なら全部を1組の起動で計算する
-    /// (T = 1) cur_rms, msg_rms は入力とメッセージの RMS の逆数 (mix が書いたもの)
+    /// (T <= SPEC_T) cur_rms, msg_rms は入力とメッセージの RMS の逆数 [j][T] (mix が書いたもの)。
+    /// Q8 (GGUF) で T <= SPEC_T なら、出力に rmsnorm (重み nw、control j で wstride ずれる) までかける。
+    /// さらに T = 1 で xq が 0 でなければ、quant_q8 と同じく int8 にした出力を xq, xs に書く
     #[allow(clippy::too_many_arguments)]
-    fn control(&self, cur: P, shared: bool, out: P, msg: P, cs: &[GCtrl], t: usize, cur_rms: P, msg_rms: P) {
+    fn control(&self, cur: P, shared: bool, out: P, msg: P, cs: &[GCtrl], t: usize, cur_rms: P, msg_rms: P, (nw, wstride): (P, usize), (xq, xs): (P, P)) {
         let b = self.bufs(t);
         let slab = |j: usize| f4(j * t * D);
+        let w = |j: usize, f: fn(&GCtrl) -> P| cs.get(j).map_or(0, f);
+        if t <= SPEC_T && cs[0].down.q8 {
+            let (n, ws) = (cs.len() as i32, wstride as i32);
+            if t == 1 {
+                let stride = if shared { 0 } else { D as i32 };
+                k!(self, "ctrl_down_q8", (32, cs.len()), 128, 0; cur, stride, msg, w(0, |c| c.down.p), w(1, |c| c.down.p), w(2, |c| c.down.p), b.g, cur_rms, msg_rms);
+                k!(self, "ctrl_up_q8", D / 64, 256, 0;
+                    cur, stride, out, msg, w(0, |c| c.gf.p), w(1, |c| c.gf.p), w(2, |c| c.gf.p), b.g, n, nw, ws, b.ctrl_ss, b.ctrl_done, xq, xs);
+            } else {
+                let stride = if shared { 0 } else { (t * D) as i32 };
+                k!(self, "ctrl_down_q8_t", (32, cs.len()), 128, 0; cur, stride, msg, w(0, |c| c.down.p), w(1, |c| c.down.p), w(2, |c| c.down.p), b.g, cur_rms, msg_rms, t as i32);
+                k!(self, "ctrl_up_q8_t", D / 64, 256, 0;
+                    cur, stride, out, msg, w(0, |c| c.gf.p), w(1, |c| c.gf.p), w(2, |c| c.gf.p), b.g, n, t as i32, nw, ws, b.ctrl_ss, b.ctrl_done);
+            }
+            return;
+        }
         if t == 1 {
-            let w = |j: usize, f: fn(&GCtrl) -> P| cs.get(j).map_or(0, f);
             let stride = if shared { 0 } else { D as i32 };
-            k!(self, "ctrl_down", (8, cs.len()), 256, 0; cur, stride, msg, w(0, |c| c.down), w(1, |c| c.down), w(2, |c| c.down), b.g, cur_rms, msg_rms);
+            k!(self, "ctrl_down", (8, cs.len()), 256, 0; cur, stride, msg, w(0, |c| c.down.p), w(1, |c| c.down.p), w(2, |c| c.down.p), b.g, cur_rms, msg_rms);
             k!(self, "ctrl_up", (D * 32).div_ceil(256), 256, 0;
-                cur, stride, out, msg, w(0, |c| c.gf), w(1, |c| c.gf), w(2, |c| c.gf), b.g, cs.len() as i32);
+                cur, stride, out, msg, w(0, |c| c.gf.p), w(1, |c| c.gf.p), w(2, |c| c.gf.p), b.g, cs.len() as i32);
             return;
         }
         if t <= SPEC_T {
-            let w = |j: usize, f: fn(&GCtrl) -> P| cs.get(j).map_or(0, f);
             let stride = if shared { 0 } else { (t * D) as i32 };
-            k!(self, "ctrl_down_t", (16, cs.len()), 256, 0; cur, stride, msg, w(0, |c| c.down), w(1, |c| c.down), w(2, |c| c.down), b.g, t as i32);
+            k!(self, "ctrl_down_t", (16, cs.len()), 256, 0; cur, stride, msg, w(0, |c| c.down.p), w(1, |c| c.down.p), w(2, |c| c.down.p), b.g, t as i32);
             k!(self, "ctrl_up_t", (D * 32).div_ceil(256), 256, 0;
-                cur, stride, out, msg, w(0, |c| c.gf), w(1, |c| c.gf), w(2, |c| c.gf), b.g, cs.len() as i32, t as i32);
+                cur, stride, out, msg, w(0, |c| c.gf.p), w(1, |c| c.gf.p), w(2, |c| c.gf.p), b.g, cs.len() as i32, t as i32);
             return;
         }
         // 共通の入力を上書きする前に写す
@@ -906,10 +1073,36 @@ impl Gpu {
         for (j, c) in cs.iter().enumerate() {
             let (o, m) = (out + slab(j), msg + slab(j));
             k!(self, "norm2", (1, t), 256, 0; o, m, b.cat);
-            self.gemm(c.down, b.cat, b.g, 64, 2 * D, t);
-            self.gemm(c.gf, b.g, b.gf, 2 * D, 64, t);
+            self.gemm_m(c.down, b.cat, b.g, 64, 2 * D, t);
+            self.gemm_m(c.gf, b.g, b.gf, 2 * D, 64, t);
             k!(self, "control", (D.div_ceil(256), t), 256, 0; o, m, b.gf);
         }
+    }
+
+    /// (T = 1) 出力側の畳み込み (入力 a、重み cw、hist、seq) で x を更新し、続けて mix (状態は blocks [0..nb] と x) を out に書く。
+    /// start なら x をブロック列に積んでから x = 畳み込みの出力にする。tap が 0 でなければ x を写す。nw, rms は mix と同じ。
+    /// xq が 0 でなければ (nq = 1)、quant_q8 と同じく int8 にした out を xq, xs に書く
+    #[allow(clippy::too_many_arguments)]
+    fn conv_mix(
+        &self,
+        a: P,
+        cw: P,
+        hist: P,
+        seq: P,
+        nb: usize,
+        start: bool,
+        tap: P,
+        queries: P,
+        nq: usize,
+        out: P,
+        (nw, nws): (P, usize),
+        rms: P,
+        (xq, xs): (P, P),
+    ) {
+        assert!(nb + (start as usize) < 5, "mix は状態 5 個まで (MIX_NS)");
+        assert!(xq == 0 || nq == 1);
+        let b = &self.small;
+        k!(self, "conv_mix", 1, 576, 0; a, cw, hist, seq, b.x, b.blocks, nb as i32, start as i32, tap, queries, nq as i32, out, nw, nws as i32, rms, xq, xs);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -920,41 +1113,104 @@ impl Gpu {
         k!(self, "conv", (ch.div_ceil(64), t.div_ceil(16)), 64, 0; cur, cs as i32, w, d, hist, out, os as i32, ch as i32, cph as i32, t as i32, seq, res);
     }
 
-    /// トークンの埋め込みと先頭の位置を GPU に送る
-    fn inputs(&self, tokens: &[u32]) {
-        assert!(self.pos + tokens.len() <= self.ctx, "文脈長の上限 {} を超えた", self.ctx);
-        let e: Vec<f32> = tokens
+    fn kv_rows(&self, global: bool) -> usize {
+        if global { self.ctx } else { self.ring }
+    }
+
+    fn kv_stride_bytes(&self, global: bool) -> u64 {
+        (if global { self.ctx * self.kv_bytes } else { self.ring * 2048 }) as u64
+    }
+
+    fn slot_kc(&self, slot: usize, si: usize, global: bool) -> P {
+        self.slots[slot].kc + si as u64 * self.kv_stride_bytes(global)
+    }
+
+    fn slot_vc(&self, slot: usize, si: usize, global: bool) -> P {
+        self.slots[slot].vc + si as u64 * self.kv_stride_bytes(global)
+    }
+
+    fn slot_hist(&self, slot: usize, si: usize, k: usize) -> P {
+        let ch = [1024, 1024, D, D][k];
+        self.slots[slot].hist[k] + (si * ch * 3 * 4) as u64
+    }
+
+    fn embed_tokens(&self, tokens: &[u32]) -> Vec<f32> {
+        tokens
             .iter()
             .flat_map(|&tok| {
                 let mut e = model::bf_row(self.cpu.embed, tok as usize, D);
                 model::rmsnorm(&mut e, Some(self.cpu.embed_norm));
                 e
             })
-            .collect();
-        if self.host_io(tokens.len()) {
-            // SAFETY: hio は主記憶の受け渡しの場所。GPU はグラフの最初のカーネル (from_host) で読む
+            .collect()
+    }
+
+    /// ストリーム si のトークン埋め込みと先頭の位置を GPU に送る。mode は record と同じ
+    fn inputs_stream(&self, si: usize, tokens: &[u32], mode: u8) {
+        assert!(self.pos[si] + tokens.len() <= self.ctx, "文脈長の上限 {} を超えた", self.ctx);
+        let e = self.embed_tokens(tokens);
+        let io = self.io_kind(tokens.len(), mode);
+        if io != Io::Dev {
+            // SAFETY: hio / vhio は主記憶の受け渡しの場所。GPU はグラフの最初のカーネル (from_host / from_host_n) で読む
+            let (p, ox, op, od) = if io == Io::Vhio { (self.vhio.1, VHIO_X, VHIO_POS, VHIO_DONE) } else { (self.hio.1, HIO_X, HIO_POS, HIO_DONE) };
             unsafe {
-                let p = self.hio.1;
-                std::ptr::copy_nonoverlapping(e.as_ptr(), (p + HIO_X) as *mut f32, D);
-                std::ptr::write_volatile((p + HIO_POS) as *mut i32, self.pos as i32);
-                std::ptr::write_volatile((p + HIO_DONE) as *mut u32, 0);
+                std::ptr::copy_nonoverlapping(e.as_ptr(), (p + ox) as *mut f32, e.len());
+                std::ptr::write_volatile((p + op) as *mut i32, self.pos[si] as i32);
+                std::ptr::write_volatile((p + od) as *mut u32, 0);
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             }
             return;
         }
         let b = self.bufs(tokens.len());
         self.htod(b.x, &e);
-        self.htod(b.pos, &[self.pos as i32]);
+        self.htod(b.pos, &[self.pos[si] as i32]);
     }
 
-    /// 生成 (1トークンの CUDA Graph) では、入出力を主記憶の hio で受け渡す
-    fn host_io(&self, t: usize) -> bool {
-        t == 1 && !model::tracing()
+    /// 複数ストリーム同時生成 (mode == 3) の入力 (各ストリームのトークン、位置、ストリーム番号) を GPU に送る
+    fn inputs_batch(&self, items: &[(usize, u32)]) {
+        let mut meta = [0i32; 2 * SPEC_T];
+        let mut tokens = Vec::with_capacity(items.len());
+        for (i, &(si, tok)) in items.iter().enumerate() {
+            assert!(si < self.n_streams, "ストリーム番号 {si} が範囲外 ({})", self.n_streams);
+            assert!(self.pos[si] < self.ctx, "文脈長の上限 {} を超えた", self.ctx);
+            meta[i] = self.pos[si] as i32;
+            meta[SPEC_T + i] = si as i32;
+            tokens.push(tok);
+        }
+        let e = self.embed_tokens(&tokens);
+        let io = self.io_kind(items.len(), 3);
+        if io == Io::Vhio {
+            let p = self.vhio.1;
+            // SAFETY: vhio は主記憶の受け渡しの場所。VHIO_POS は 64B = 2 * SPEC_T * 4B ある
+            unsafe {
+                std::ptr::copy_nonoverlapping(e.as_ptr(), (p + VHIO_X) as *mut f32, e.len());
+                std::ptr::copy_nonoverlapping(meta.as_ptr(), (p + VHIO_POS) as *mut i32, meta.len());
+                std::ptr::write_volatile((p + VHIO_DONE) as *mut u32, 0);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            return;
+        }
+        let b = self.bufs(items.len());
+        self.htod(b.x, &e);
+        self.htod(b.pos, &meta);
     }
 
-    /// (host_io のとき) グラフが終わるのを待つ
-    fn wait_done(&self) {
-        let flag = (self.hio.1 + HIO_DONE) as *const u32;
+    /// 入出力をどこに置くか (mode: 0=forward/prefill, 1=forward_greedy, 2=verify, 3=batch_decode)
+    fn io_kind(&self, t: usize, mode: u8) -> Io {
+        if model::tracing() || t > SPEC_T {
+            Io::Dev
+        } else if mode == 2 || mode == 3 {
+            Io::Vhio
+        } else if t == 1 {
+            Io::Hio
+        } else {
+            Io::Dev
+        }
+    }
+
+    /// 主記憶上の終わりの旗 (flag) が立つのを待つ
+    pub(super) fn wait_done_at(&self, flag: usize) {
+        let flag = flag as *const u32;
         let t0 = Instant::now();
         // SAFETY: 旗は GPU が書くので volatile で読む
         while unsafe { std::ptr::read_volatile(flag) } == 0 {
@@ -964,18 +1220,23 @@ impl Gpu {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// 位置 self.pos から T トークンを処理する。T <= SPEC_T なら、最初の1回でカーネル列を CUDA Graph に記録し、
-    /// 以降は再生する。それより多いときとトレース中は、毎回カーネルを投げる。
-    /// verify なら全行の最大の logits の位置を b.amax に、そうでなければ最後の行の logits を b.logits に書く
-    fn run(&self, t: usize, verify: bool) {
-        let key = (t, verify);
+    /// (Hio のとき) グラフが終わるのを待つ
+    fn wait_done(&self) {
+        self.wait_done_at(self.hio.1 + HIO_DONE);
+    }
+
+    /// ストリーム si (mode == 3 なら複数ストリーム共有キー 0xff) の T トークンを処理する。
+    /// T <= SPEC_T なら、最初の1回でカーネル列を CUDA Graph に記録し、以降は再生する。
+    /// mode は record と同じ (0: 最後の行の logits、1: 最後の行の最大の位置だけ、2: 検証、3: 複数ストリーム同時生成)
+    fn run_stream(&self, si: usize, t: usize, mode: u8) {
+        let skey = if mode == 3 { 0xff } else { si as u8 };
+        let key = (t, mode, skey);
         let small = t <= SPEC_T && !model::tracing();
         if small
             && !stamping()
-            && let Some(gs) = self.graphs.borrow().get(&key)
+            && let Some((gs, moe_seq)) = self.graphs.borrow().get(&key)
         {
             if t == 1 {
-                let moe_seq = self.moe_seq.borrow().clone();
                 if !moe_seq.is_empty() {
                     // GGUF expert は recording 時に各層でグラフを切っているので、
                     // 記録した層番号で CPU MoE をはさんで全グラフを launch する
@@ -993,7 +1254,6 @@ impl Gpu {
             }
             // OCTO_PROF を付けると、区切りごとに GPU と CPU の時間 (ms) を交互に出す
             let prof = std::env::var_os("OCTO_PROF").is_some();
-            let moe_seq = self.moe_seq.borrow().clone();
             let mut ms = vec![];
             for (i, g) in gs.iter().enumerate() {
                 let t0 = Instant::now();
@@ -1025,7 +1285,7 @@ impl Gpu {
             self.host_seq.borrow_mut().clear();
         }
         self.begin();
-        self.record(t, verify);
+        self.record(si, t, mode);
         self.end();
         self.capturing.set(false);
         if small && t == 1 {
@@ -1033,16 +1293,17 @@ impl Gpu {
         }
         if small {
             let gs = std::mem::take(&mut *self.recording.borrow_mut());
-            self.graphs.borrow_mut().insert(key, gs);
+            let moe_seq = self.moe_seq.borrow().clone();
+            self.graphs.borrow_mut().insert(key, (gs, moe_seq));
         }
     }
 
-    /// 1トークンを処理して、語彙の logits を返す。
-    pub fn forward(&mut self, token: u32) -> Vec<f32> {
-        self.inputs(&[token]);
-        self.run(1, false);
-        self.pos += 1;
-        if self.host_io(1) {
+    /// ストリーム si で 1 トークンを処理して、語彙の logits を返す
+    pub fn forward_stream(&mut self, si: usize, token: u32) -> Vec<f32> {
+        self.inputs_stream(si, &[token], 0);
+        self.run_stream(si, 1, 0);
+        self.pos[si] += 1;
+        if self.io_kind(1, 0) == Io::Hio {
             self.wait_done();
             // SAFETY: softcap が主記憶にも書いた logits。旗が立ったので書き終わっている
             return unsafe { std::slice::from_raw_parts((self.hio.1 + HIO_LOGITS) as *const f32, VOCAB) }.to_vec();
@@ -1050,15 +1311,20 @@ impl Gpu {
         self.dtoh(self.small.logits, VOCAB)
     }
 
-    /// 1トークンを処理して、logits の最大の位置 (貪欲法の次のトークン) を返す。logits は GPU で調べ、位置だけを読む
-    pub fn forward_greedy(&mut self, token: u32) -> u32 {
-        self.inputs(&[token]);
-        self.run(1, false);
+    /// 1トークンを処理して、語彙の logits を返す。
+    pub fn forward(&mut self, token: u32) -> Vec<f32> {
+        self.forward_stream(0, token)
+    }
+
+    /// ストリーム si で 1 トークンを処理して、logits の最大の位置 (貪欲法の次のトークン) を返す
+    pub fn forward_greedy_stream(&mut self, si: usize, token: u32) -> u32 {
+        self.inputs_stream(si, &[token], 1);
+        self.run_stream(si, 1, 1);
         if stamping() {
             self.report_stamps("stamp");
         }
-        self.pos += 1;
-        let best = if self.host_io(1) {
+        self.pos[si] += 1;
+        let best = if self.io_kind(1, 1) == Io::Hio {
             self.wait_done();
             // SAFETY: done_host が書いた値
             unsafe { std::ptr::read_volatile((self.hio.1 + HIO_BEST) as *const u64) }
@@ -1066,6 +1332,11 @@ impl Gpu {
             self.dtoh::<u64>(self.small.best, 1)[0]
         };
         0xffff_ffff - best as u32
+    }
+
+    /// 1トークンを処理して、logits の最大の位置 (貪欲法の次のトークン) を返す。logits は GPU で調べ、位置だけを読む
+    pub fn forward_greedy(&mut self, token: u32) -> u32 {
+        self.forward_greedy_stream(0, token)
     }
 
     /// (OCTO_STAMP) 直前に再生したグラフの、カーネルの種類別の時間を出す
@@ -1085,50 +1356,121 @@ impl Gpu {
         eprintln!("{label} {}", agg.iter().map(|a| format!("{}:{:.0}us/{}", a.0, a.1, a.2)).collect::<Vec<_>>().join(" "));
     }
 
+    /// ストリーム si のプロンプトの 1 チャンク (最大 self.prefill_chunk トークン) を処理する。
+    /// want_logits が true なら最後のトークンの logits を返す
+    pub fn prefill_stream_chunk(&mut self, si: usize, chunk: &[u32], want_logits: bool, mut after: impl FnMut(&Self, usize)) -> Option<Vec<f32>> {
+        assert!(!chunk.is_empty() && chunk.len() <= self.prefill_chunk);
+        self.inputs_stream(si, chunk, 0);
+        self.run_stream(si, chunk.len(), 0);
+        after(self, chunk.len());
+        self.pos[si] += chunk.len();
+        if self.io_kind(chunk.len(), 0) == Io::Hio {
+            self.wait_done();
+            // SAFETY: softcap が主記憶にも書いた logits。旗が立ったので書き終わっている
+            return want_logits.then(|| unsafe { std::slice::from_raw_parts((self.hio.1 + HIO_LOGITS) as *const f32, VOCAB) }.to_vec());
+        }
+        want_logits.then(|| self.dtoh(self.bufs(chunk.len()).logits, VOCAB))
+    }
+
+    /// ストリーム si でプロンプトを prefill_chunk トークンずつまとめて処理し、最後のトークンの logits を返す
+    pub fn prefill_stream_with(&mut self, si: usize, tokens: &[u32], mut after: impl FnMut(&Self, usize)) -> Vec<f32> {
+        let step = self.prefill_chunk;
+        let mut last = None;
+        let n = tokens.len();
+        for (i, chunk) in tokens.chunks(step).enumerate() {
+            let is_last = (i + 1) * step >= n;
+            last = self.prefill_stream_chunk(si, chunk, is_last, &mut after);
+        }
+        last.expect("prefill に空のトークン列は渡せない")
+    }
+
     /// プロンプトを TMAX トークンずつまとめて処理し、最後のトークンの logits を返す。
     /// after(chunk の長さ) はチャンクごとに呼ばれ、その間 taps にそのチャンクの層出力がある
-    pub fn prefill_with(&mut self, tokens: &[u32], mut after: impl FnMut(&Self, usize)) -> Vec<f32> {
-        for chunk in tokens.chunks(TMAX) {
-            self.inputs(chunk);
-            self.run(chunk.len(), false);
-            after(self, chunk.len());
-            self.pos += chunk.len();
-        }
-        self.dtoh(self.bufs(tokens.len().saturating_sub(1) % TMAX + 1).logits, VOCAB)
+    pub fn prefill_with(&mut self, tokens: &[u32], after: impl FnMut(&Self, usize)) -> Vec<f32> {
+        self.prefill_stream_with(0, tokens, after)
     }
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Vec<f32> {
         self.prefill_with(tokens, |_, _| {})
     }
 
-    /// (投機的デコード) tokens を位置 self.pos から一度に処理し、各行の次のトークン (logits の最大の位置) を返す。
-    /// 外れた下書きは rewind で捨てる
-    pub fn verify(&mut self, tokens: &[u32]) -> Vec<u32> {
-        assert!(tokens.len() <= SPEC_T);
-        self.inputs(tokens);
-        self.run(tokens.len(), true);
+    fn read_multi_argmax(&self, len: usize, mode: u8) -> Vec<u32> {
+        if self.io_kind(len, mode) == Io::Vhio {
+            self.wait_done_at(self.vhio.1 + VHIO_DONE);
+            let r = |i: usize| unsafe { std::ptr::read_volatile((self.vhio.1 + VHIO_RES + 4 * i) as *const u32) };
+            return (0..len).map(|i| if self.unembed_iq4xs != 0 { 0xffff_ffff - r(2 * i) } else { r(i) }).collect();
+        }
+        if self.unembed_iq4xs != 0 {
+            return self.dtoh::<u64>(self.small.best, len).into_iter().map(|u| 0xffff_ffff - u as u32).collect();
+        }
+        self.dtoh::<i32>(self.small.amax, len).into_iter().map(|t| t as u32).collect()
+    }
+
+    /// (投機的デコード) ストリーム si の tokens を位置 pos[si] から一度に処理し、各行の次のトークンを返す
+    pub fn verify_stream(&mut self, si: usize, tokens: &[u32]) -> Vec<u32> {
+        assert!(!tokens.is_empty() && tokens.len() <= SPEC_T);
+        self.inputs_stream(si, tokens, 2);
+        self.run_stream(si, tokens.len(), 2);
         if stamping() {
             self.stream.synchronize().unwrap();
             self.report_stamps(&format!("verify{}", tokens.len()));
         }
-        self.pos += tokens.len();
-        self.dtoh::<i32>(self.small.amax, tokens.len()).into_iter().map(|t| t as u32).collect()
+        self.pos[si] += tokens.len();
+        self.read_multi_argmax(tokens.len(), 2)
     }
 
-    /// 直前の verify の row 行目の logits。温度付きのサンプリングで使う
+    /// (投機的デコード) tokens を位置 self.pos から一度に処理し、各行の次のトークン (logits の最大の位置) を返す。
+    /// 外れた下書きは rewind で捨てる
+    pub fn verify(&mut self, tokens: &[u32]) -> Vec<u32> {
+        self.verify_stream(0, tokens)
+    }
+
+    /// (複数ストリーム同時生成) items = [(stream_id, token), ...] (最大 SPEC_T 本、stream_id は重複不可) を
+    /// 1 バッチで進め、各行の貪欲法の次のトークン (argmax) を返す。温度付きサンプリングは verify_logits(row) で読める
+    pub fn batch_step(&mut self, items: &[(usize, u32)]) -> Vec<u32> {
+        assert!(!items.is_empty() && items.len() <= SPEC_T);
+        if items.len() == 1 {
+            return self.verify_stream(items[0].0, &[items[0].1]);
+        }
+        #[cfg(debug_assertions)]
+        {
+            for i in 0..items.len() {
+                for j in i + 1..items.len() {
+                    assert_ne!(items[i].0, items[j].0, "batch_step に同じストリームが重複している");
+                }
+            }
+        }
+        self.inputs_batch(items);
+        self.run_stream(0xff, items.len(), 3);
+        if stamping() {
+            self.stream.synchronize().unwrap();
+            self.report_stamps(&format!("batch{}", items.len()));
+        }
+        for &(si, _) in items {
+            self.pos[si] += 1;
+        }
+        self.read_multi_argmax(items.len(), 3)
+    }
+
+    /// 直前の verify または batch_step の row 行目の logits。温度付きのサンプリングで使う
     pub fn verify_logits(&self, row: usize) -> Vec<f32> {
         let x = self.small.logits_all + f4(row * 201024);
         k!(self, "softcap", VOCAB.div_ceil(256), 256, 0; x, VOCAB as i32, self.small.best, 0u64);
         self.dtoh(x, VOCAB)
     }
 
+    /// 直前の verify_stream(si, ...) の t トークンのうち、先頭 keep 個だけを残す
+    pub fn rewind_stream(&mut self, si: usize, keep: usize, t: usize) {
+        if keep < t {
+            k!(self, "conv_rewind", (D.div_ceil(256), self.slots.len() * 4), 256, 0; self.rewind_tabs[si], keep as i32);
+            self.pos[si] -= t - keep;
+        }
+    }
+
     /// 直前の verify の t トークンのうち、先頭 keep 個だけを残す。畳み込みの状態を戻し、位置を下げる。
     /// KV キャッシュは位置で読むので、捨てた位置は次に書くときに上書きされる
     pub fn rewind(&mut self, keep: usize, t: usize) {
-        if keep < t {
-            k!(self, "conv_rewind", (D.div_ceil(256), self.slots.len() * 4), 256, 0; self.rewind_tab, keep as i32);
-            self.pos -= t - keep;
-        }
+        self.rewind_stream(0, keep, t);
     }
 
     /// T トークンを処理するときの作業領域
@@ -1142,9 +1484,24 @@ impl Gpu {
         (b.taps, b.cap)
     }
 
+    /// 同時保持できるストリーム数の上限
+    pub fn n_streams(&self) -> usize {
+        self.n_streams
+    }
+
+    /// prefill の 1 チャンクの最大トークン数
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    /// ストリーム si の次に処理するトークンの位置 (= ここまでに処理したトークン数)
+    pub fn stream_pos(&self, si: usize) -> usize {
+        self.pos[si]
+    }
+
     /// 次に処理するトークンの位置 (= ここまでに処理したトークン数)
     pub fn pos(&self) -> usize {
-        self.pos
+        self.pos[0]
     }
 
     /// 文脈長の上限
@@ -1152,17 +1509,23 @@ impl Gpu {
         self.ctx
     }
 
-    /// 文脈を捨てて位置 0 から始め直す。畳み込みが持つ直前3トークンの入力を 0 に戻す。
-    /// KV キャッシュは、注意が今の文脈の位置しか読まないので消さなくてよい
-    pub fn reset(&mut self) {
-        for s in &self.slots {
-            for (&h, ch) in s.hist.iter().zip([1024, 1024, D, D]) {
-                // SAFETY: hist は ch * 3 個の f32 で確保してある
+    /// ストリーム si の文脈を捨てて位置 0 から始め直す
+    pub fn reset_stream(&mut self, si: usize) {
+        for slot in 0..self.slots.len() {
+            for (k, ch) in [1024, 1024, D, D].into_iter().enumerate() {
+                let h = self.slot_hist(slot, si, k);
+                // SAFETY: hist はストリームごとに ch * 3 個の f32 で確保してある
                 unsafe { result::memset_d8_async(h, 0, ch * 3 * 4, self.stream.cu_stream()) }.unwrap();
             }
         }
         self.stream.synchronize().unwrap();
-        self.pos = 0;
+        self.pos[si] = 0;
+    }
+
+    /// 文脈を捨てて位置 0 から始め直す。畳み込みが持つ直前3トークンの入力を 0 に戻す。
+    /// KV キャッシュは、注意が今の文脈の位置しか読まないので消さなくてよい
+    pub fn reset(&mut self) {
+        self.reset_stream(0);
     }
 
     /// SQ 形式 (Strata の SQ-10) の重みか
@@ -1180,16 +1543,48 @@ impl Gpu {
         self.slots.iter().any(|s| s.host.is_some())
     }
 
-    /// 文脈を作る VRAM の場所。(位置で読む global の KV, 丸ごと写す (場所, バイト数))
-    fn kv_regions(&self, d: Option<&Drafter>) -> (Vec<P>, Vec<(P, usize)>) {
-        let (mut rows, mut fixed) = (vec![], vec![]);
-        for (i, s) in self.slots.iter().enumerate() {
-            if GLOBAL_LAYERS.contains(&phys(i)) {
-                rows.extend([s.kc, s.vc]);
-            } else {
-                fixed.extend([(s.kc, RING * 2048), (s.vc, RING * 2048)]);
+    /// モデル・KV レイアウト (ring, kv_bytes, 形式)・下書きモデル構成の署名。SSD キャッシュの互換性検証に使う
+    pub fn kv_sig(&self, draft: Option<&Drafter>) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
-            fixed.extend(s.hist.iter().zip([1024, 1024, D, D]).map(|(&h, ch)| (h, ch * 3 * 4)));
+        };
+        let (rows, fixed) = self.kv_regions_stream(0, None);
+        let fixed_gpu: u64 = fixed.iter().map(|r| r.1 as u64).sum();
+        let (draft_kind, draft_bytes): (u64, u64) = match draft {
+            None => (0, 0),
+            Some(d @ Drafter::DSpark(_)) => (1, d.kv_regions().iter().map(|r| r.1 as u64).sum()),
+            Some(d @ Drafter::DFlash2(_)) => (2, d.kv_regions().iter().map(|r| r.1 as u64).sum()),
+        };
+        for v in [self.ring as u64, self.kv_bytes as u64, rows.len() as u64, fixed_gpu, self.sq() as u64, self.gguf() as u64, draft_kind, draft_bytes] {
+            mix(&mut h, &v.to_le_bytes());
+        }
+        let sample = |w: W| {
+            let b = as_bytes(w);
+            &b[..b.len().min(4096)]
+        };
+        mix(&mut h, sample(self.cpu.embed));
+        mix(&mut h, sample(self.cpu.norm));
+        mix(&mut h, sample(self.cpu.layers[0].norms[0]));
+        h
+    }
+
+    /// ストリーム si の文脈を作る VRAM の場所。(位置で読む global の KV, 丸ごと写す (場所, バイト数))
+    fn kv_regions_stream(&self, si: usize, d: Option<&Drafter>) -> (Vec<P>, Vec<(P, usize)>) {
+        let (mut rows, mut fixed) = (vec![], vec![]);
+        for i in 0..self.slots.len() {
+            let global = GLOBAL_LAYERS.contains(&phys(i));
+            let kc = self.slot_kc(i, si, global);
+            let vc = self.slot_vc(i, si, global);
+            if global {
+                rows.extend([kc, vc]);
+            } else {
+                fixed.extend([(kc, self.ring * 2048), (vc, self.ring * 2048)]);
+            }
+            fixed.extend((0..4).zip([1024, 1024, D, D]).map(|(k, ch)| (self.slot_hist(i, si, k), ch * 3 * 4)));
         }
         fixed.extend(d.into_iter().flat_map(Drafter::kv_regions));
         (rows, fixed)
@@ -1219,14 +1614,14 @@ impl Gpu {
         }
     }
 
-    /// 今の文脈を s に写す。s.tokens が tokens の先頭なら、global の KV はその続きだけを読む
-    pub fn save_kv(&self, d: Option<&Drafter>, s: &mut KvSnap, tokens: &[u32]) {
-        assert_eq!(tokens.len(), self.pos);
-        let (rows, fixed) = self.kv_regions(d);
+    /// ストリーム si の文脈を s に写す。s.tokens が tokens の先頭なら、global の KV はその続きだけを読む
+    pub fn save_kv_stream(&self, si: usize, d: Option<&Drafter>, s: &mut KvSnap, tokens: &[u32]) {
+        assert_eq!(tokens.len(), self.pos[si]);
+        let (rows, fixed) = self.kv_regions_stream(si, d);
         let from = s.tokens.len() * self.kv_bytes;
         s.rows.resize_with(rows.len(), Vec::new);
         for (v, &p) in s.rows.iter_mut().zip(&rows) {
-            v.resize(self.pos * self.kv_bytes, 0);
+            v.resize(self.pos[si] * self.kv_bytes, 0);
             self.kv_read(p + from as u64, &mut v[from..]);
         }
         s.fixed.resize(fixed.iter().map(|f| f.1).sum(), 0);
@@ -1235,13 +1630,20 @@ impl Gpu {
             self.kv_read(p, &mut s.fixed[at..at + n]);
             at += n;
         }
+        s.has_draft = d.is_some();
         s.tokens.clear();
         s.tokens.extend_from_slice(tokens);
     }
 
-    /// s の文脈に戻す。global の KV のうち、VRAM に同じものがある先頭 keep 位置は送らない
-    pub fn load_kv(&mut self, d: Option<&mut Drafter>, s: &KvSnap, keep: usize) {
-        let (rows, fixed) = self.kv_regions(d.as_deref());
+    /// 今の文脈を s に写す。s.tokens が tokens の先頭なら、global の KV はその続きだけを読む
+    pub fn save_kv(&self, d: Option<&Drafter>, s: &mut KvSnap, tokens: &[u32]) {
+        self.save_kv_stream(0, d, s, tokens);
+    }
+
+    /// ストリーム si を s の文脈に戻す。d が Some かつ s.has_draft なら下書きモデルの文脈も戻し、true を返す
+    pub fn load_kv_stream(&mut self, si: usize, d: Option<&mut Drafter>, s: &KvSnap, keep: usize) -> bool {
+        let restore_draft = s.has_draft && d.is_some();
+        let (rows, fixed) = self.kv_regions_stream(si, if restore_draft { d.as_deref() } else { None });
         for (v, &p) in s.rows.iter().zip(&rows) {
             self.kv_write(p + (keep * self.kv_bytes) as u64, &v[keep * self.kv_bytes..]);
         }
@@ -1250,10 +1652,16 @@ impl Gpu {
             self.kv_write(p, &s.fixed[at..at + n]);
             at += n;
         }
-        self.pos = s.tokens.len();
-        if let Some(d) = d {
-            d.set_ctx_end(self.pos);
+        self.pos[si] = s.tokens.len();
+        if restore_draft && let Some(d) = d {
+            d.set_ctx_end(self.pos[si]);
         }
+        restore_draft
+    }
+
+    /// s の文脈に戻す。global の KV のうち、VRAM に同じものがある先頭 keep 位置は送らない
+    pub fn load_kv(&mut self, d: Option<&mut Drafter>, s: &KvSnap, keep: usize) {
+        self.load_kv_stream(0, d, s, keep);
     }
 
     fn begin(&self) {
@@ -1440,7 +1848,7 @@ impl Gpu {
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             let qr = std::slice::from_raw_parts((at + HA_Q) as *const f32, 3480);
             let out = std::slice::from_raw_parts_mut((at + HA_O) as *mut f32, 3072);
-            host_attn::attend(&qr[..3072], &qr[3072..3456], &qr[3456..], kh as *const u16, vh as *const u16, self.pos + 1, &rel, out);
+            host_attn::attend(&qr[..3072], &qr[3072..3456], &qr[3456..], kh as *const u16, vh as *const u16, self.pos[0] + 1, &rel, out);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             std::ptr::write_volatile((at + HA_FO) as *mut u32, 1);
         }
@@ -1704,17 +2112,26 @@ impl Gpu {
         k!(self, "add", (t * D).div_ceil(256), 256, 0; b.y, b.a, b.y, (t * D) as i32);
     }
 
-    /// T トークン分のカーネル列を投げる。logits は、verify なら全行の最大の位置だけ、そうでなければ最後の行を求める
-    fn record(&self, t: usize, verify: bool) {
+    /// T トークン分のカーネル列を投げる。mode 0 (forward、prefill) は最後の行の logits と最大の位置、
+    /// 1 (forward_greedy) は最後の行の最大の位置だけ (IQ4_XS なら logits は書かない)、
+    /// 2 (verify) は単一ストリームの検証、3 (batch_decode) は複数ストリームの同時 1 トークン生成
+    fn record(&self, si: usize, t: usize, mode: u8) {
+        let batch = mode == 3;
         let b = self.bufs(t);
-        let io = t == 1 && self.capturing.get();
-        if io {
-            k!(self, "from_host", D.div_ceil(256), 256, 0; self.hio.0 + HIO_X as u64, self.hio.0 + HIO_POS as u64, b.x, b.pos);
+        let io = self.io_kind(t, mode);
+        debug_assert!(io == Io::Dev || self.capturing.get());
+        match io {
+            Io::Hio => k!(self, "from_host", D.div_ceil(256), 256, 0; self.hio.0 + HIO_X as u64, self.hio.0 + HIO_POS as u64, b.x, b.pos),
+            Io::Vhio => {
+                let ni = if batch { (2 * SPEC_T) as i32 } else { 1i32 };
+                k!(self, "from_host_n", (t * D).div_ceil(256), 256, 0; self.vhio.0 + VHIO_X as u64, self.vhio.0 + VHIO_POS as u64, b.x, b.pos, (t * D) as i32, ni);
+            }
+            Io::Dev => {}
         }
         let slab = |i: usize| f4(i * t * D); // [種類][T][D] の i 番目
         let mut nb = 0;
         for il in 0..CORE.0 {
-            self.layer(il, il, il, &mut nb, None, t);
+            self.layer(il, il, il, &mut nb, None, t, si, batch);
         }
         self.copy(b.prelude, b.x, t * D);
         let prelude_nb = nb;
@@ -1734,36 +2151,55 @@ impl Gpu {
                     None
                 } else if t <= SPEC_T {
                     if ip == CORE.0 {
-                        self.mix(b.bank, 1, b.bank + slab(1), self.msg_queries, 4 * (CORE.1 - CORE.0), b.msgs, t, None, if t == 1 { b.rms + f4(4) } else { 0 });
+                        self.mix(b.bank, 1, b.bank + slab(1), self.msg_queries, 4 * (CORE.1 - CORE.0), b.msgs, t, None, b.rms + f4(4 * t));
                     }
                     Some(b.msgs + slab(4 * (ip - CORE.0)))
                 } else {
                     self.mix(b.bank, 1, b.bank + slab(1), self.layers[ip].msg_query, 4, b.msgs, t, None, 0);
                     Some(b.msgs)
                 };
-                self.layer(ip, ip, slot, &mut nb, msgs, t);
+                self.layer(ip, ip, slot, &mut nb, msgs, t, si, batch);
             }
         }
         for il in CORE.1..N_LAYER {
-            self.layer(il, il, il, &mut nb, None, t);
+            self.layer(il, il, il, &mut nb, None, t, si, batch);
         }
-        self.mix(b.blocks, nb, b.x, self.output_query, 1, b.h, t, None, 0);
         // 正規化した最後の隠れ状態は、下書きモデルの4つ目の入力でもある
         let normed = b.taps + f4(3 * b.cap * D);
-        k!(self, "rmsnorm", t, 256, 0; b.h, self.norm, normed, 0i32, t as i32);
-        if verify {
-            // softcap は単調なので、最大の位置は変わらない
-            self.logits(normed, b.logits_all, t);
-            k!(self, "argmax_rows", t, 1024, 0; b.logits_all, 201024i32, VOCAB as i32, b.amax);
-        } else {
-            self.logits(normed + f4((t - 1) * D), b.logits, 1);
-            // SAFETY: best は 8 バイトある
-            unsafe { result::memset_d8_async(b.best, 0, 8, self.stream.cu_stream()) }.unwrap();
-            let host = if io { self.hio.0 + HIO_LOGITS as u64 } else { 0 };
-            k!(self, "softcap", VOCAB.div_ceil(256), 256, 0; b.logits, VOCAB as i32, b.best, host);
-            if io {
-                k!(self, "done_host", 1, 32, 0; b.best, self.hio.0 + HIO_BEST as u64, self.hio.0 + HIO_DONE as u64);
+        if !tail_fused(N_LAYER - 1, t) {
+            self.mix(b.blocks, nb, b.x, self.output_query, 1, b.h, t, None, 0);
+            k!(self, "rmsnorm", t, 256, 0; b.h, self.norm, normed, 0i32, t as i32);
+        }
+        // SAFETY: best は SPEC_T 個の u64 がある (n <= SPEC_T)
+        let clear_best = |n: usize| unsafe { result::memset_d8_async(b.best, 0, n * 8, self.stream.cu_stream()) }.unwrap();
+        let iq4 = self.unembed_iq4xs != 0;
+        // softcap は単調なので、最大の位置は softcap の前の logits で求めてよい
+        if mode == 2 || mode == 3 {
+            if iq4 {
+                clear_best(t);
+                self.logits(normed, b.logits_all, t, b.best);
+            } else {
+                self.logits(normed, b.logits_all, t, 0);
+                k!(self, "argmax_rows", t, 1024, 0; b.logits_all, 201024i32, VOCAB as i32, b.amax);
             }
+            if io == Io::Vhio {
+                let (src, n) = if iq4 { (b.best, 2 * t) } else { (b.amax, t) };
+                k!(self, "done_host_u32", 1, 32, 0; src, self.vhio.0 + VHIO_RES as u64, self.vhio.0 + VHIO_DONE as u64, n as i32);
+            }
+            return;
+        }
+        let last = normed + f4((t - 1) * D);
+        clear_best(1);
+        if mode == 1 && iq4 {
+            assert_eq!(t, 1);
+            self.logits(last, 0, 1, b.best);
+        } else {
+            self.logits(last, b.logits, 1, 0);
+            let host = if io == Io::Hio && mode == 0 { self.hio.0 + HIO_LOGITS as u64 } else { 0 };
+            k!(self, "softcap", VOCAB.div_ceil(256), 256, 0; b.logits, VOCAB as i32, b.best, host);
+        }
+        if io == Io::Hio {
+            k!(self, "done_host", 1, 32, 0; b.best, self.hio.0 + HIO_BEST as u64, self.hio.0 + HIO_DONE as u64);
         }
     }
 
@@ -1772,7 +2208,7 @@ impl Gpu {
     fn attn_host(&self, host: [usize; 2], l: &GLayer, t: usize) {
         // 置き場 1 つ (65.7 MB) に K と V が入る位置数 (1 位置 2 KB ずつ)。16 の倍数に切り下げる
         const KB: usize = GROUP * (W13 + S13 + W2 + S2) / 4096 / 16 * 16;
-        let (b, st, end) = (&self.big, self.staging[0], self.pos + t);
+        let (b, st, end) = (&self.big, self.staging[0], self.pos[0] + t);
         for (i, b0) in (0..end).step_by(KB).enumerate() {
             let nb = KB.min(end - b0);
             for (j, &h) in host.iter().enumerate() {
@@ -1789,17 +2225,22 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// msgs はループの 2 周目以降のメッセージ [4][T][D] の場所
-    fn layer(&self, il: usize, ip: usize, slot: usize, nb: &mut usize, msg: Option<P>, t: usize) {
+    /// msgs はループの 2 周目以降のメッセージ [4][T][D] の場所。batch が true なら複数ストリーム同時 1 トークン生成
+    fn layer(&self, il: usize, ip: usize, slot: usize, nb: &mut usize, msg: Option<P>, t: usize, si: usize, batch: bool) {
         let msgs = msg.is_some();
         let (l, s, b) = (&self.layers[il], &self.slots[slot], self.bufs(t));
         let slab = |i: usize| f4(i * t * D);
         let ti = t as i32;
+        let kc = if batch { s.kc } else { self.slot_kc(slot, si, l.global) };
+        let vc = if batch { s.vc } else { self.slot_vc(slot, si, l.global) };
+        let hist = |k: usize| if batch { s.hist[k] } else { self.slot_hist(slot, si, k) };
+        let sids = b.pos + f4(SPEC_T);
+        let kv_rows = self.kv_rows(l.global) as i32;
         // attention の入力: SWA は1本、global は Q, K, V に1本ずつ
         // control がなければ、正規化も mix のカーネルでかける
         let wstride = if l.global { D } else { 0 };
         let fused = il > 0 && !msgs;
-        if il > 0 {
+        if il > 0 && !tail_fused(il - 1, t) {
             self.mix(
                 b.blocks,
                 *nb,
@@ -1809,26 +2250,29 @@ impl Gpu {
                 b.inp,
                 t,
                 fused.then_some((l.norms, wstride)),
-                if msgs && t == 1 { b.rms } else { 0 },
+                if msgs && t <= SPEC_T { b.rms } else { 0 },
             );
-        } else {
+        } else if il == 0 {
             self.copy(b.inp, b.x, t * D);
         }
+        // Q8 の control は rmsnorm までかける (T = 1 の GGUF の FFN 側は quant_q8 も)
+        let ctrl_q8 = msgs && t <= SPEC_T && l.ctrl[0].down.q8;
+        let ctrl_quant = t == 1 && ctrl_q8 && matches!(l.experts, GExperts::Gg { .. });
         let separate = l.global || msgs;
         if msgs {
             // SWA は1本の入力から Q, K, V の3本を作る
-            let mr = b.rms + f4(4 + 4 * (ip - CORE.0));
-            self.control(b.inp, !l.global, b.inp, msg.unwrap(), &l.ctrl[..3], t, b.rms, mr);
+            let mr = b.rms + f4((4 + 4 * (ip - CORE.0)) * t);
+            self.control(b.inp, !l.global, b.inp, msg.unwrap(), &l.ctrl[..3], t, b.rms, mr, (l.norms, wstride), (0, 0));
         }
         let n_in = if separate { 3 } else { 1 };
-        if !fused {
+        if !fused && !ctrl_q8 {
             k!(self, "rmsnorm", n_in * t, 256, 0; b.inp, l.norms, b.inp, wstride as i32, ti);
         }
         let (xq, xk, xv) = if separate { (b.inp, b.inp + slab(1), b.inp + slab(2)) } else { (b.inp, b.inp, b.inp) };
 
         let nk = if l.global { 1024 + 32 } else { 1024 };
         if t == 1 && l.wq.q8 && l.wk.q8 && l.wv.q8 {
-            k!(self, "mv3_q8", ((QX + 2 * nk) * 32).div_ceil(256), 256, 0;
+            k!(self, "mv3_q8", ((QX + 2 * nk).div_ceil(2) * 16).div_ceil(256), 256, 0;
                 l.wq.p, xq, b.qx, QX as i32, l.wk.p, xk, b.kx, nk as i32, l.wv.p, xv, b.vx, nk as i32);
         } else if t == 1 && !l.wq.q8 && !l.wk.q8 && !l.wv.q8 {
             k!(self, "mv3_bf16", ((QX + 2 * nk) * 32).div_ceil(256), 256, 0;
@@ -1847,14 +2291,20 @@ impl Gpu {
         let dyn_ = l.global.then_some(1024);
         // 小さいバッチ (生成と検証) では、外れた下書きを捨てられるよう畳み込みの入力を残す
         let seq = |k: usize| if t <= SPEC_T { s.seq[k] } else { 0 };
-        let ring = if l.global { 0 } else { RING as i32 };
+        let ring = if l.global { 0 } else { self.ring as i32 };
         if t == 1 {
             k!(self, "qkv_conv_post", 64, 128, 0; b.qx, b.kx, b.vx, l.k_conv, l.v_conv, dyn_.map_or(-1, |d| d as i32),
-                s.hist[0], s.hist[1], s.seq[0], s.seq[1], l.q_clip, l.rel_clip, b.pos, ring, s.kc, s.vc, s.host.is_some() as i32);
+                hist(0), hist(1), s.seq[0], s.seq[1], l.q_clip, l.rel_clip, b.pos, ring, kc, vc, s.host.is_some() as i32);
+        } else if batch {
+            k!(self, "qkv_conv_post_batch", (64, t), 128, 0; b.qx, b.kx, b.vx, l.k_conv, l.v_conv, dyn_.map_or(-1, |d| d as i32),
+                hist(0), hist(1), l.q_clip, l.rel_clip, b.pos, sids, kv_rows, ring, kc, vc);
+        } else if t <= SPEC_T && s.host.is_none() {
+            k!(self, "qkv_conv_post_t", 64, 128, 0; b.qx, b.kx, b.vx, l.k_conv, l.v_conv, dyn_.map_or(-1, |d| d as i32),
+                hist(0), hist(1), s.seq[0], s.seq[1], l.q_clip, l.rel_clip, b.pos, ring, kc, vc, ti);
         } else {
-            self.conv(b.kx, nk, l.k_conv, dyn_, s.hist[0], b.kp, 1024, 1024, 128, t, seq(0), 0);
-            self.conv(b.vx, nk, l.v_conv, dyn_, s.hist[1], b.vp, 1024, 1024, 128, t, seq(1), 0);
-            k!(self, "qkv_post", (64, t), 128, 0; b.qx, b.kp, b.vp, l.q_clip, l.rel_clip, b.pos, ring, s.kc, s.vc);
+            self.conv(b.kx, nk, l.k_conv, dyn_, hist(0), b.kp, 1024, 1024, 128, t, seq(0), 0);
+            self.conv(b.vx, nk, l.v_conv, dyn_, hist(1), b.vp, 1024, 1024, 128, t, seq(1), 0);
+            k!(self, "qkv_post", (64, t), 128, 0; b.qx, b.kp, b.vp, l.q_clip, l.rel_clip, b.pos, ring, kc, vc);
         }
         if t == 1 && s.host.is_some() && self.capturing.get() {
             // 主記憶の KV は CPU が読んで注意を計算する (serve_host)
@@ -1863,41 +2313,59 @@ impl Gpu {
             k!(self, "attn_to_host", 1, 256, 0; b.qx, at(HA_Q), at(HA_FQ));
             k!(self, "wait_host", 1, 32, 0; at(HA_FO), 0u64, 0u64, 0i32);
             k!(self, "attn_from_host", 12, 256, 0; b.qx, at(HA_O), b.o);
+        } else if batch {
+            k!(self, "attn_part_batch", (8, NSPLIT * t), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, sids, kv_rows, ring, b.o, b.done);
         } else if t > 1 && t <= SPEC_T && s.host.is_none() {
             // 検証は、T トークン x 3 ヘッドの行をまとめてテンソルコアで計算する (KV を1回だけ読む)
-            k!(self, "attn_tc", (8, NSPLIT), 128, 0; b.qx, s.kc, s.vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done, ti);
+            k!(self, "attn_tc", (8, NSPLIT), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done, ti);
         } else if t <= SPEC_T {
-            k!(self, "attn_part", (8, NSPLIT * t), 128, 0; b.qx, s.kc, s.vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done);
+            k!(self, "attn_part", (8, NSPLIT * t), 128, 0; b.qx, kc, vc, l.rel_proj, b.part, b.pos, ring, b.o, b.done);
         } else if let Some(host) = s.host {
             self.attn_host(host, l, t);
         } else {
-            k!(self, "rel_table", (t, 24), 256, 0; b.qx, l.rel_proj, b.relb, ti);
-            k!(self, "attn_fa", (8, t.div_ceil(32)), 192, 0; b.qx, s.kc, s.vc, b.relb, b.o, b.pos, ring, ti);
+            k!(self, "rel_table", (EXTENT / 128, (t * 24).div_ceil(32)), 256, 0; b.qx, l.rel_proj, b.relb, ti);
+            k!(self, "attn_fa", (8, t.div_ceil(32)), 192, 0; b.qx, kc, vc, b.relb, b.o, b.pos, ring, ti);
         }
         self.gemm_m(l.wo, b.o, b.a, D, 3072, t);
         let start = ip.is_multiple_of(BLOCK);
-        // 出力は、wo が読み終えた b.o に置く
-        self.conv(b.a, D, l.attn_conv, None, s.hist[2], b.o, D, D, D, t, seq(2), if start { 0 } else { b.x });
-        // ブロックの先頭層は残差を引き継がず、入力をブロック列に積む
-        if start {
-            self.copy(b.blocks + slab(*nb), b.x, t * D);
-            *nb += 1;
-            self.copy(b.x, b.o, t * D);
-        }
-
         let mlp_fused = !msgs;
-        self.mix(b.blocks, *nb, b.x, l.mlp_query, 1, b.h, t, mlp_fused.then_some((l.mlp_norm, 0)), if msgs && t == 1 { b.rms + f4(3) } else { 0 });
-        if msgs {
-            self.control(b.h, false, b.h, msg.unwrap() + slab(3), &l.ctrl[3..], t, b.rms + f4(3), b.rms + f4(4 + 4 * (ip - CORE.0) + 3));
+        // (T = 1) 畳み込みと FFN の入力の mix を1回の起動で。GGUF なら quant_q8 も (control があれば control が書く)
+        let mix_quant = t == 1 && !model::tracing() && !msgs && matches!(l.experts, GExperts::Gg { .. });
+        if t == 1 && !model::tracing() {
+            let q = if mix_quant { (b.q8, b.q8 + D as u64) } else { (0, 0) };
+            let nw = if mlp_fused { (l.mlp_norm, 0) } else { (0, 0) };
+            self.conv_mix(b.a, l.attn_conv, hist(2), s.seq[2], *nb, start, 0, l.mlp_query, 1, b.h, nw, if msgs { b.rms + f4(3) } else { 0 }, q);
+            *nb += start as usize;
+        } else {
+            // 出力は、wo が読み終えた b.o に置く
+            let res = if start { 0 } else { b.x };
+            if batch {
+                k!(self, "conv_batch", (D.div_ceil(64), t), 64, 0; b.a, l.attn_conv, hist(2), b.o, D as i32, sids, res);
+            } else {
+                self.conv(b.a, D, l.attn_conv, None, hist(2), b.o, D, D, D, t, seq(2), res);
+            }
+            // ブロックの先頭層は残差を引き継がず、入力をブロック列に積む
+            if start {
+                self.copy(b.blocks + slab(*nb), b.x, t * D);
+                *nb += 1;
+                self.copy(b.x, b.o, t * D);
+            }
+            self.mix(b.blocks, *nb, b.x, l.mlp_query, 1, b.h, t, mlp_fused.then_some((l.mlp_norm, 0)), if msgs && t <= SPEC_T { b.rms + f4(3 * t) } else { 0 });
         }
-        if !mlp_fused {
+        if msgs {
+            let q = if ctrl_quant { (b.q8, b.q8 + D as u64) } else { (0, 0) };
+            let mr = b.rms + f4((4 + 4 * (ip - CORE.0) + 3) * t);
+            self.control(b.h, false, b.h, msg.unwrap() + slab(3), &l.ctrl[3..], t, b.rms + f4(3 * t), mr, (l.mlp_norm, 0), q);
+        }
+        if !mlp_fused && !ctrl_q8 {
             k!(self, "rmsnorm", t, 256, 0; b.h, l.mlp_norm, b.h, 0i32, ti);
         }
         if !matches!(l.experts, GExperts::Host) {
             if t == 1 {
-                k!(self, "router_topk", 64, 256, 0; l.router, b.h, b.rl, l.router_bias, b.ids, b.wts, b.done + f4(SPEC_T * 24));
+                k!(self, "router_topk", 128 / ROUTER_RB, ROUTER_RB * 128, 0; l.router, b.h, b.rl, l.router_bias, b.ids, b.wts, b.done + f4(SPEC_T * 24));
             } else if t <= SPEC_T {
-                k!(self, "router_topk_t", 64, 256, 0; l.router, b.h, b.rl, l.router_bias, b.ids, b.wts, b.done + f4(SPEC_T * 24), ti);
+                let (ord, off) = if matches!(l.experts, GExperts::Gg { .. }) { (b.order, b.off) } else { (0, 0) };
+                k!(self, "router_topk_t", 128 / ROUTER_RB, ROUTER_RB * 128, 0; l.router, b.h, b.rl, l.router_bias, b.ids, b.wts, b.done + f4(SPEC_T * 24), ti, ord, off);
             } else {
                 self.gemm(l.router, b.h, b.rl, 128, D, t);
                 k!(self, "topk", t, 128, 0; b.rl, l.router_bias, b.ids, b.wts);
@@ -1979,35 +2447,43 @@ impl Gpu {
                 // GGUF の量子化重みは VRAM に常駐しているので、CPU を挟まず dequant しながら計算する
                 let tab = self.gg_tab;
                 let n = (t * TOP_K) as i32;
-                // 活性を 64 要素ごとに int8 にして、up の格子の値が整数の形式は dp4a で掛ける
                 let (xq, xs) = (b.q8, b.q8 + (t * D) as u64);
-                k!(self, "quant_q8", (t, (D / 64).div_ceil(8)), 256, 0; b.h, D as i32, xq, xs, 0i32);
+                let (aq, as_) = (b.aq, b.aq + (t * TOP_K * FF) as u64);
+                if !ctrl_quant && !mix_quant {
+                    k!(self, "quant_q8", (t, (D / 64).div_ceil(8)), 256, 0; b.h, D as i32, xq, xs, 0i32);
+                }
                 if t > 1 {
                     // 検証と prefill では複数トークンが同じ expert を選ぶ。expert 順にまとめて
-                    // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す
-                    k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
+                    // dequant を共有し、yd に書いた寄与を moe_sum で重み付けして足す。
+                    // 検証 (t <= SPEC_T) は router_topk_t の中でソート済み
+                    if t > SPEC_T {
+                        k!(self, "moe_sort", 1, 1024, 0; b.ids, n, b.order, b.off);
+                    }
                     // 使われる expert は多くても t * TOP_K 個。グリッドの y はその数だけにする
                     let ne = (t * TOP_K).min(N_EXP);
-                    if t > SPEC_T && !gg_scalar() {
-                        // prefill は重みのタイルを f16 にして、expert の割り当て 64 個ずつテンソルコアで掛ける。
-                        // gate/up は gu に交互に並べて書き、situ_rows で act にする
-                        k!(self, "moe_gg_gemm", (2 * FF / 64, ne), 128, 0;
-                            w13, tab, ty13 as i32, row13, D as i32, (2 * FF) as i32, b.order, b.off, b.h, TOP_K as i32, b.gu, 1i32);
-                        k!(self, "situ_rows", (t * TOP_K * FF).div_ceil(256), 256, 0; b.gu, b.act, n);
-                        k!(self, "moe_gg_gemm", (D / 64, ne), 128, 0;
-                            w2, tab, ty2 as i32, row2, FF as i32, D as i32, b.order, b.off, b.act, 1i32, b.yd, 0i32);
+                    if t > 32 && !gg_scalar() {
+                        // prefill は全形式を int8 テンソルコア (mma_s8, 64x128) で掛ける
+                        k!(self, "moe_gg_gemm_i8", (2 * FF / 64, ne), 256, gg_tab_smem(ty13);
+                            w13, tab, ty13 as i32, row13, D as i32, (2 * FF) as i32, b.order, b.off, xq, xs, TOP_K as i32, 64i32, b.gu, 1i32);
+                        k!(self, "situ_q8_32", (t * TOP_K * (FF / 32)).div_ceil(8), 256, 0; b.gu, aq, as_, n);
+                        k!(self, "moe_gg_gemm_i8", (D / 64, ne), 256, gg_tab_smem(ty2);
+                            w2, tab, ty2 as i32, row2, FF as i32, D as i32, b.order, b.off, aq, as_, 1i32, 32i32, b.yd, 0i32);
                     } else {
-                        k!(self, "moe_up_gg_sorted", (FF / 64, ne), 256, 0;
-                            w13, tab, ty13 as i32, row13, b.order, b.off, b.h, xq, xs, b.act);
-                        k!(self, "moe_down_gg_sorted", (D / 4, ne), 128, 0;
-                            w2, tab, ty2 as i32, row2, b.order, b.off, b.act, b.yd);
+                        let sm13 = gg_tab_smem(ty13) + (4 * 64 * 4) as u32;
+                        let sm2 = gg_tab_smem(ty2) + 8 * (FF + FF / 32 * 4) as u32;
+                        k!(self, gg_kernel(0, ty13), (FF / 64, ne), 256, sm13;
+                            w13, tab, row13, b.order, b.off, xq, xs, aq, as_);
+                        k!(self, gg_kernel(1, ty2), (D / 32, ne), 256, sm2;
+                            w2, tab, row2, b.order, b.off, aq, as_, b.yd);
                     }
-                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, n);
+                    k!(self, "moe_sum", (t * D).div_ceil(256), 256, 0; b.yd, b.wts, b.y, ti);
                 } else {
-                    k!(self, "moe_up_gg", (t * TOP_K * FF * 32).div_ceil(256 * 8), 256, 0;
-                        w13, tab, ty13 as i32, row13, b.ids, b.h, xq, xs, b.act, t as i32);
-                    k!(self, "moe_down_gg", (t * D * 32).div_ceil(256), 256, 0;
-                        w2, tab, ty2 as i32, row2, b.ids, b.wts, b.act, b.y, t as i32);
+                    let sm13 = gg_tab_smem(ty13) + (D + (D / 64) * 4 + 64 * 4) as u32;
+                    let sm2 = gg_tab_smem(ty2) + (TOP_K * (FF + FF / 32 * 4)) as u32;
+                    k!(self, gg_kernel(2, ty13), TOP_K * (FF / 64), 256, sm13;
+                        w13, tab, row13, b.ids, xq, xs, aq, as_);
+                    k!(self, gg_kernel(3, ty2), D / 16, 256, sm2;
+                        w2, tab, row2, b.ids, b.wts, aq, as_, b.y);
                 }
             }
             // CPU との受け渡しをグラフの中で待つ (serve_host)。グラフを切らずに 1 トークンを回す
@@ -2041,14 +2517,38 @@ impl Gpu {
             }
             GExperts::Host => self.hybrid_moe(il, t),
         }
-        self.conv(b.y, D, l.mlp_conv, None, s.hist[3], b.a, D, D, D, t, seq(3), b.x);
-        if let Some(j) = TAP_SLOTS.iter().position(|&s| s == slot) {
-            self.copy(b.taps + f4(j * b.cap * D), b.x, t * D);
+        let tap = TAP_SLOTS.iter().position(|&s| s == slot).map(|j| b.taps + f4(j * b.cap * D));
+        if tail_fused(il, t) {
+            // 畳み込みと、次の層の注意の入力の mix (最後の層なら出力の mix と rmsnorm) を1回の起動で
+            let (queries, nq, out, nw, rms) = if il == N_LAYER - 1 {
+                (self.output_query, 1, b.taps + f4(3 * b.cap * D), (self.norm, 0), 0)
+            } else {
+                // 周の境目はまとめないので、次の層も同じ周 (msgs の有無が同じ)
+                let n = &self.layers[il + 1];
+                let nw = if msgs { (0, 0) } else { (n.norms, if n.global { D } else { 0 }) };
+                (n.attn_query, if n.global { 3 } else { 1 }, b.inp, nw, if msgs { b.rms } else { 0 })
+            };
+            self.conv_mix(b.y, l.mlp_conv, hist(3), s.seq[3], *nb, false, tap.unwrap_or(0), queries, nq, out, nw, rms, (0, 0));
+        } else {
+            if batch {
+                k!(self, "conv_batch", (D.div_ceil(64), t), 64, 0; b.y, l.mlp_conv, hist(3), b.a, D as i32, sids, b.x);
+            } else {
+                self.conv(b.y, D, l.mlp_conv, None, hist(3), b.a, D, D, D, t, seq(3), b.x);
+            }
+            if let Some(tap) = tap {
+                self.copy(tap, b.x, t * D);
+            }
         }
         if model::tracing() && t == 1 {
             model::trace(slot, &self.dtoh(b.x, D));
         }
     }
+}
+
+/// (T = 1、トレースなし) 層 il の最後の畳み込みを、次の mix (次の層の注意の入力、最後の層なら出力の mix と rmsnorm) と
+/// 1回の起動 (conv_mix) にまとめるか。周の境目 (prelude を写す CORE.0 - 1、バンクを入れ替える CORE.1 - 1) はまとめない
+fn tail_fused(il: usize, t: usize) -> bool {
+    t == 1 && !model::tracing() && il + 1 != CORE.0 && il + 1 != CORE.1
 }
 
 /// OCTO_STAMP を付けると、生成の CUDA Graph の各カーネルのあとに GPU の時刻を記録し、トークンごとにカーネルの種類別の時間 (直前の記録からの差) を出す
@@ -2061,6 +2561,72 @@ fn stamping() -> bool {
 fn gg_scalar() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("OCTO_GG_SCALAR").is_some());
     *ON
+}
+
+/// gpu.cu の gg_hi(ty) - gg_lo(ty) と同じ (動的共有メモリに載せる格子表のバイト数)
+fn gg_tab_smem(ty: u32) -> u32 {
+    match ty {
+        19 | 29 => 8_192, // IQ1_S / IQ1_M
+        22 => 4_096,      // IQ2_S
+        17 => 2_560,      // IQ2_XS (+ KSIGNS_P)
+        16 => 1_536,      // IQ2_XXS (+ KSIGNS_P)
+        21 => 2_048,      // IQ3_S
+        18 => 1_152,      // IQ3_XXS (+ KSIGNS)
+        _ => 0,
+    }
+}
+
+/// kind: 0=up_sorted, 1=down_sorted, 2=up, 3=down
+fn gg_kernel(kind: usize, ty: u32) -> &'static str {
+    let idx = match ty {
+        19 => 0,
+        29 => 1,
+        16 => 2,
+        17 => 3,
+        22 => 4,
+        18 => 5,
+        21 => 6,
+        42 => 7,
+        20 => 8,
+        _ => panic!("未対応の GGUF 形式 {ty}"),
+    };
+    const NAMES: [[&str; 9]; 4] = [
+        [
+            "moe_up_gg_sorted_19",
+            "moe_up_gg_sorted_29",
+            "moe_up_gg_sorted_16",
+            "moe_up_gg_sorted_17",
+            "moe_up_gg_sorted_22",
+            "moe_up_gg_sorted_18",
+            "moe_up_gg_sorted_21",
+            "moe_up_gg_sorted_42",
+            "moe_up_gg_sorted_20",
+        ],
+        [
+            "moe_down_gg_sorted_19",
+            "moe_down_gg_sorted_29",
+            "moe_down_gg_sorted_16",
+            "moe_down_gg_sorted_17",
+            "moe_down_gg_sorted_22",
+            "moe_down_gg_sorted_18",
+            "moe_down_gg_sorted_21",
+            "moe_down_gg_sorted_42",
+            "moe_down_gg_sorted_20",
+        ],
+        ["moe_up_gg_19", "moe_up_gg_29", "moe_up_gg_16", "moe_up_gg_17", "moe_up_gg_22", "moe_up_gg_18", "moe_up_gg_21", "moe_up_gg_42", "moe_up_gg_20"],
+        [
+            "moe_down_gg_19",
+            "moe_down_gg_29",
+            "moe_down_gg_16",
+            "moe_down_gg_17",
+            "moe_down_gg_22",
+            "moe_down_gg_18",
+            "moe_down_gg_21",
+            "moe_down_gg_42",
+            "moe_down_gg_20",
+        ],
+    ];
+    NAMES[kind][idx]
 }
 
 fn phys(slot: usize) -> usize {
@@ -2273,9 +2839,357 @@ mod tests {
     #[test]
     fn kernels_compile() {
         for kvq in 0..2 {
-            let src = compile_ptx_with_opts(include_str!("gpu.cu"), cuda_opts(kvq)).unwrap_or_else(|e| panic!("{e}")).to_src();
-            for k in KERNELS {
+            let ptx = compile_ptx_with_opts(include_str!("gpu.cu").replace("CTRL_SCALE", &std::env::var("CS").unwrap_or("1.0f".into())), cuda_opts(kvq))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let src = ptx.to_src();
+            for &k in KERNELS {
                 assert!(src.contains(&format!(".entry {k}(")), "{k} がない");
+            }
+        }
+    }
+
+    #[test]
+    fn planar_gpu_matches_cpu() {
+        use crate::gguf::{decode_row, gpu_tables, repack_planar};
+        let ctx = CudaContext::new(0).unwrap();
+        ctx.bind_to_thread().unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let ptx = compile_ptx_with_opts(include_str!("gpu.cu").replace("CTRL_SCALE", "1.0f"), cuda_opts(0)).unwrap();
+        let module = ctx.load_module(ptx).unwrap();
+        let mut up = Uploader::new(&stream);
+        let tab = up.bytes(&gpu_tables());
+        let mut seed = 0xdead_beef_1234_5678u64;
+        let mut rand = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        let (exps, rows, cols) = (8usize, D, FF);
+        let aq_host: Vec<i8> = (0..TOP_K * cols).map(|_| (rand() as i8).clamp(-100, 100)).collect();
+        let as_host: Vec<f32> = (0..TOP_K * (cols / 32)).map(|i| 0.01 + (i % 7) as f32 * 0.003).collect();
+        // e=1 に 5個 (cnt>4), e=5 に 2個, e=7 に 1個
+        let ids_host = [1i32, 5, 1, 7, 1, 1, 5, 1];
+        let wts_host = [0.25f32; TOP_K];
+        let order_host = [0i32, 2, 4, 5, 7, 1, 6, 3];
+        let off_host = {
+            let mut v = vec![0i32; 2 * N_EXP + 2];
+            v[1] = 0;
+            v[2] = 5;
+            v[3] = 5;
+            v[4] = 5;
+            v[5] = 5;
+            v[6] = 7;
+            v[7] = 7;
+            for x in &mut v[8..=N_EXP] {
+                *x = 8;
+            }
+            v[N_EXP + 1] = 3;
+            v[N_EXP + 2] = 1;
+            v[N_EXP + 3] = 5;
+            v[N_EXP + 4] = 7;
+            v
+        };
+        let aq_u8: Vec<u8> = aq_host.iter().map(|&v| v as u8).collect();
+        let aq = up.bytes(&aq_u8);
+        let as_ = up.bytes(as_bytes(&as_host));
+        let ids = up.bytes(as_bytes(&ids_host));
+        let wts = up.bytes(as_bytes(&wts_host));
+        let order = up.bytes(as_bytes(&order_host));
+        let off = up.bytes(as_bytes(&off_host));
+        let y = up.zeros(rows * 4);
+        let yd = up.zeros(TOP_K * rows * 4);
+        let mut h = vec![0f32; TOP_K * cols];
+        for a in 0..TOP_K {
+            for k in 0..cols {
+                h[a * cols + k] = aq_host[a * cols + k] as f32 * as_host[a * (cols / 32) + k / 32];
+            }
+        }
+        for ty in [20u32] {
+            let nb = cols / 32;
+            let rb = nb * 18;
+            let mut raw: Vec<u8> = (0..exps * rows * rb).map(|_| rand()).collect();
+            for (bi, b) in raw.chunks_mut(18).enumerate() {
+                let d: u16 = ((bi as u16 & 1) << 15) | (0x3400 + (bi as u16 % 13) * 0x100);
+                b[..2].copy_from_slice(&d.to_le_bytes());
+            }
+            let planar = repack_planar(&raw, ty, rows, cols);
+            let w2 = up.bytes(&planar);
+            let mut want_t1 = vec![0f32; rows];
+            let mut want_yd = vec![0f32; TOP_K * rows];
+            let mut wr = vec![0f32; cols];
+            for e in [1usize, 5, 7] {
+                for r in 0..rows {
+                    decode_row(ty, &raw[(e * rows + r) * rb..][..rb], &mut wr, "test");
+                    for a in 0..TOP_K {
+                        if ids_host[a] as usize == e {
+                            let dot: f32 = wr.iter().zip(&h[a * cols..(a + 1) * cols]).map(|(a, b)| a * b).sum();
+                            want_t1[r] += dot * wts_host[a];
+                            want_yd[a * rows + r] = dot;
+                        }
+                    }
+                }
+            }
+            let launch_k = |name: &str, gx: usize, gy: usize, smem: usize, args_raw: &mut [u64]| {
+                let mut ptrs: Vec<*mut c_void> = args_raw.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+                let cfg = sys::CUlaunchConfig {
+                    gridDimX: gx as u32,
+                    gridDimY: gy as u32,
+                    gridDimZ: 1,
+                    blockDimX: 256,
+                    blockDimY: 1,
+                    blockDimZ: 1,
+                    sharedMemBytes: smem as u32,
+                    hStream: stream.cu_stream(),
+                    attrs: std::ptr::null_mut(),
+                    numAttrs: 0,
+                };
+                let f = module.load_function(name).unwrap();
+                unsafe { sys::cuLaunchKernelEx(&cfg, f.cu_function(), ptrs.as_mut_ptr(), std::ptr::null_mut()).result() }.unwrap();
+            };
+            let chk = |label: &str, want: &[f32], got: &[f32]| {
+                let (mut rmax, mut dmax) = (0usize, 0f32);
+                for (r, (w, g)) in want.iter().zip(got).enumerate() {
+                    let d = (w - g).abs();
+                    if d > dmax {
+                        (rmax, dmax) = (r, d);
+                    }
+                }
+                eprintln!("{label}: max_abs={dmax} at {rmax} (want={}, got={})", want[rmax], got[rmax]);
+                assert!(dmax < 0.1, "{label} failed: max_abs={dmax}");
+            };
+            let sm = TOP_K * (FF + FF / 32 * 4);
+            launch_k("moe_down_gg_20", D / 16, 1, sm, &mut [w2, tab, (rb as i32).bits(), ids, wts, aq, as_, y]);
+            let mut got_t1 = vec![0f32; rows];
+            unsafe { result::memcpy_dtoh_async(&mut got_t1, y, stream.cu_stream()) }.unwrap();
+            stream.synchronize().unwrap();
+            chk(&format!("ty {ty} T=1"), &want_t1, &got_t1);
+
+            launch_k("moe_down_gg_sorted_20", D / 32, 3, sm, &mut [w2, tab, (rb as i32).bits(), order, off, aq, as_, yd]);
+            let mut got_yd = vec![0f32; TOP_K * rows];
+            unsafe { result::memcpy_dtoh_async(&mut got_yd, yd, stream.cu_stream()) }.unwrap();
+            stream.synchronize().unwrap();
+            chk(&format!("ty {ty} sorted"), &want_yd, &got_yd);
+
+            launch_k(
+                "moe_gg_gemm_i8",
+                D / 64,
+                3,
+                0,
+                &mut [
+                    w2,
+                    tab,
+                    (ty as i32).bits(),
+                    (rb as i32).bits(),
+                    (cols as i32).bits(),
+                    (rows as i32).bits(),
+                    order,
+                    off,
+                    aq,
+                    as_,
+                    1i32.bits(),
+                    32i32.bits(),
+                    yd,
+                    0i32.bits(),
+                ],
+            );
+            unsafe { result::memcpy_dtoh_async(&mut got_yd, yd, stream.cu_stream()) }.unwrap();
+            stream.synchronize().unwrap();
+            chk(&format!("ty {ty} gemm_i8"), &want_yd, &got_yd);
+        }
+    }
+
+    #[test]
+    fn multi_stream_kernels_match_single_stream() {
+        let ctx = CudaContext::new(0).unwrap();
+        ctx.bind_to_thread().unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rf = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 33) as i32) as f32 / (1u32 << 30) as f32) - 1.0
+        };
+        let n_streams = 3usize;
+        let kv_rows = 32usize;
+        let sids_host = [2i32, 0, 1];
+        let pos_host = [1i32, 7, 15];
+        for kvq in 0..2u32 {
+            let ptx = compile_ptx_with_opts(include_str!("gpu.cu").replace("CTRL_SCALE", "1.0f"), cuda_opts(kvq)).unwrap();
+            let module = ctx.load_module(ptx).unwrap();
+            let mut up = Uploader::new(&stream);
+            let launch_k = |name: &str, gx: usize, gy: usize, block: usize, args_raw: &mut [u64]| {
+                let mut ptrs: Vec<*mut c_void> = args_raw.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+                let cfg = sys::CUlaunchConfig {
+                    gridDimX: gx as u32,
+                    gridDimY: gy as u32,
+                    gridDimZ: 1,
+                    blockDimX: block as u32,
+                    blockDimY: 1,
+                    blockDimZ: 1,
+                    sharedMemBytes: 0,
+                    hStream: stream.cu_stream(),
+                    attrs: std::ptr::null_mut(),
+                    numAttrs: 0,
+                };
+                let f = module.load_function(name).unwrap();
+                unsafe { sys::cuLaunchKernelEx(&cfg, f.cu_function(), ptrs.as_mut_ptr(), std::ptr::null_mut()).result() }.unwrap();
+            };
+
+            // 1. conv_batch vs conv (T=1 per stream)
+            let cur_h: Vec<f32> = (0..n_streams * D).map(|_| rf()).collect();
+            let w_h: Vec<f32> = (0..D * 4).map(|_| rf() * 0.2).collect();
+            let hist_init: Vec<f32> = (0..n_streams * D * 3).map(|_| rf()).collect();
+            let res_init: Vec<f32> = (0..n_streams * D).map(|_| rf()).collect();
+            let cur_d = up.bytes(as_bytes(&cur_h));
+            let w_d = up.bytes(as_bytes(&w_h));
+            let hist_a = up.bytes(as_bytes(&hist_init));
+            let hist_b = up.bytes(as_bytes(&hist_init));
+            let res_a = up.bytes(as_bytes(&res_init));
+            let res_b = up.bytes(as_bytes(&res_init));
+            let out_a = up.zeros(n_streams * D * 4);
+            let out_b = up.zeros(n_streams * D * 4);
+            let sids_d = up.bytes(as_bytes(&sids_host));
+            launch_k("conv_batch", D.div_ceil(64), n_streams, 64, &mut [cur_d, w_d, hist_a, out_a, (D as i32).bits(), sids_d, res_a]);
+            for (i, &si) in sids_host.iter().enumerate() {
+                let si = si as usize;
+                launch_k(
+                    "conv",
+                    D.div_ceil(64),
+                    1,
+                    64,
+                    &mut [
+                        cur_d + f4(i * D),
+                        (D as i32).bits(),
+                        w_d,
+                        (-1i32).bits(),
+                        hist_b + f4(si * D * 3),
+                        out_b + f4(i * D),
+                        (D as i32).bits(),
+                        (D as i32).bits(),
+                        (D as i32).bits(),
+                        1i32.bits(),
+                        0u64,
+                        res_b + f4(i * D),
+                    ],
+                );
+            }
+            let mut got_o = vec![0f32; n_streams * D];
+            let mut ref_o = vec![0f32; n_streams * D];
+            let mut got_r = vec![0f32; n_streams * D];
+            let mut ref_r = vec![0f32; n_streams * D];
+            let mut got_h = vec![0f32; n_streams * D * 3];
+            let mut ref_h = vec![0f32; n_streams * D * 3];
+            unsafe {
+                result::memcpy_dtoh_async(&mut got_o, out_a, stream.cu_stream()).unwrap();
+                result::memcpy_dtoh_async(&mut ref_o, out_b, stream.cu_stream()).unwrap();
+                result::memcpy_dtoh_async(&mut got_r, res_a, stream.cu_stream()).unwrap();
+                result::memcpy_dtoh_async(&mut ref_r, res_b, stream.cu_stream()).unwrap();
+                result::memcpy_dtoh_async(&mut got_h, hist_a, stream.cu_stream()).unwrap();
+                result::memcpy_dtoh_async(&mut ref_h, hist_b, stream.cu_stream()).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(got_o, ref_o, "conv_batch out mismatch (kvq={kvq})");
+            assert_eq!(got_r, ref_r, "conv_batch res mismatch (kvq={kvq})");
+            assert_eq!(got_h, ref_h, "conv_batch hist mismatch (kvq={kvq})");
+
+            // 2. qkv_conv_post_batch + attn_part_batch vs qkv_conv_post + attn_part (global & SWA)
+            for ring in [0i32, kv_rows as i32] {
+                let kv_b = if kvq == 1 && ring == 0 { 1024 } else { 2048 };
+                let dyn_ = if ring == 0 { 1024i32 } else { -1i32 };
+                let nk = if ring == 0 { 1056usize } else { 1024usize };
+                let qx_init: Vec<f32> = (0..n_streams * QX).map(|_| rf()).collect();
+                let kx_h: Vec<f32> = (0..n_streams * nk).map(|_| rf()).collect();
+                let vx_h: Vec<f32> = (0..n_streams * nk).map(|_| rf()).collect();
+                let kw_h: Vec<f32> = (0..1024 * 4).map(|_| rf() * 0.2).collect();
+                let vw_h: Vec<f32> = (0..1024 * 4).map(|_| rf() * 0.2).collect();
+                let qc_h: Vec<f32> = (0..3072).map(|_| rf().abs() + 0.1).collect();
+                let rc_h: Vec<f32> = (0..384).map(|_| rf().abs() + 0.1).collect();
+                let rel_h: Vec<f32> = (0..EXTENT * 16).map(|_| rf() * 0.1).collect();
+                let hk_init: Vec<f32> = (0..n_streams * 1024 * 3).map(|_| rf()).collect();
+                let hv_init: Vec<f32> = (0..n_streams * 1024 * 3).map(|_| rf()).collect();
+                let kv_init: Vec<u8> = (0..n_streams * kv_rows * kv_b).map(|i| ((i * 37 + 13) & 0x3f) as u8).collect();
+
+                let qx_a = up.bytes(as_bytes(&qx_init));
+                let qx_b = up.bytes(as_bytes(&qx_init));
+                let kx_d = up.bytes(as_bytes(&kx_h));
+                let vx_d = up.bytes(as_bytes(&vx_h));
+                let kw_d = up.bytes(as_bytes(&kw_h));
+                let vw_d = up.bytes(as_bytes(&vw_h));
+                let qc_d = up.bytes(as_bytes(&qc_h));
+                let rc_d = up.bytes(as_bytes(&rc_h));
+                let rel_d = up.bytes(as_bytes(&rel_h));
+                let hk_a = up.bytes(as_bytes(&hk_init));
+                let hk_b = up.bytes(as_bytes(&hk_init));
+                let hv_a = up.bytes(as_bytes(&hv_init));
+                let hv_b = up.bytes(as_bytes(&hv_init));
+                let seq_d = up.zeros(1024 * (SPEC_T + 3) * 4);
+                let kc_a = up.bytes(&kv_init);
+                let kc_b = up.bytes(&kv_init);
+                let vc_a = up.bytes(&kv_init);
+                let vc_b = up.bytes(&kv_init);
+                let pos_d = up.bytes(as_bytes(&pos_host));
+                let part_d = up.zeros(SPEC_T * 24 * NSPLIT * 130 * 4);
+                let done_d = up.zeros((SPEC_T * 24 + 1) * 4);
+                let ob_a = up.zeros(n_streams * 3072 * 4);
+                let ob_b = up.zeros(n_streams * 3072 * 4);
+
+                launch_k(
+                    "qkv_conv_post_batch",
+                    64,
+                    n_streams,
+                    128,
+                    &mut [qx_a, kx_d, vx_d, kw_d, vw_d, dyn_.bits(), hk_a, hv_a, qc_d, rc_d, pos_d, sids_d, (kv_rows as i32).bits(), ring.bits(), kc_a, vc_a],
+                );
+                launch_k(
+                    "attn_part_batch",
+                    8,
+                    NSPLIT * n_streams,
+                    128,
+                    &mut [qx_a, kc_a, vc_a, rel_d, part_d, pos_d, sids_d, (kv_rows as i32).bits(), ring.bits(), ob_a, done_d],
+                );
+                for (i, &si) in sids_host.iter().enumerate() {
+                    let si = si as usize;
+                    let kcs = kc_b + (si * kv_rows * kv_b) as u64;
+                    let vcs = vc_b + (si * kv_rows * kv_b) as u64;
+                    launch_k(
+                        "qkv_conv_post",
+                        64,
+                        1,
+                        128,
+                        &mut [
+                            qx_b + f4(i * QX),
+                            kx_d + f4(i * nk),
+                            vx_d + f4(i * nk),
+                            kw_d,
+                            vw_d,
+                            dyn_.bits(),
+                            hk_b + f4(si * 1024 * 3),
+                            hv_b + f4(si * 1024 * 3),
+                            seq_d,
+                            seq_d,
+                            qc_d,
+                            rc_d,
+                            pos_d + f4(i),
+                            ring.bits(),
+                            kcs,
+                            vcs,
+                            0i32.bits(),
+                        ],
+                    );
+                    launch_k(
+                        "attn_part",
+                        8,
+                        NSPLIT,
+                        128,
+                        &mut [qx_b + f4(i * QX), kcs, vcs, rel_d, part_d, pos_d + f4(i), ring.bits(), ob_b + f4(i * 3072), done_d],
+                    );
+                }
+                let mut got_ob = vec![0f32; n_streams * 3072];
+                let mut ref_ob = vec![0f32; n_streams * 3072];
+                unsafe {
+                    result::memcpy_dtoh_async(&mut got_ob, ob_a, stream.cu_stream()).unwrap();
+                    result::memcpy_dtoh_async(&mut ref_ob, ob_b, stream.cu_stream()).unwrap();
+                }
+                stream.synchronize().unwrap();
+                assert_eq!(got_ob, ref_ob, "attn_part_batch mismatch (kvq={kvq}, ring={ring})");
             }
         }
     }

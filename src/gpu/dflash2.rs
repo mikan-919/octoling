@@ -31,6 +31,14 @@ const NB: usize = VOCAB.div_ceil(1024); // sel_top1 の区間の数 (gpu.cu の 
 /// 出力層と埋め込み表の行数。語彙は VOCAB までで、残りは埋め草。候補は VOCAB の中から選ぶ (sglang_inkling_dflash2.py の valid_vocab_size)
 const LV: usize = 201024;
 
+// draft の入出力 (バイト)。CPU が書く X, ST と GPU が書く RES, DONE は別のキャッシュライン
+const DHIO_X: usize = 0; // D f32
+const DHIO_ST: usize = 4 * D; // i32 [p, lo, next] (64B)
+const DHIO_RES: usize = 4 * D + 64; // u32 [2 * (B - 1)] (64B)
+const DHIO_DONE: usize = 4 * D + 128; // u32
+const DHIO_SIZE: usize = 4 * D + 192;
+const _: () = assert!(B == SPEC_T);
+
 struct FLayer {
     in_ln: P,
     post_ln: P,
@@ -64,9 +72,12 @@ pub struct DFlash2 {
     hproj: Fp8,
     pred: P, // [LV][R] BF16
     succ: P,
-    mask: P,                  // 行 1..B のマスクトークンの埋め込み [B - 1][D]
-    inp: P,                   // 毎回送る入力: 行 0 の埋め込み [D] と、整数の [位置 p, 文脈の先頭 lo, next]
+    mask: P, // 行 1..B のマスクトークンの埋め込み [B - 1][D]
+    inp: P,  // デバイス側の整数状態 st = [p, lo, next]
+    dhio: (P, usize),
+    ctx_pos: P,
     graph: Option<CudaGraph>, // draft の GPU の処理を記録したもの (2回目から再生する)
+    ctx_graphs: [Option<CudaGraph>; B],
     pub(super) ctx_end: usize,
     // 確信度の補正 (DSpark と同じ): (送った下書きの確率の積の和, 実際に当たった数) の指数移動平均
     cal: (f32, f32),
@@ -151,8 +162,11 @@ impl DFlash2 {
             pred: up.bytes(as_bytes(get("candidate_selector.predecessor_codebook", &[LV, R]))),
             succ: up.bytes(as_bytes(get("candidate_selector.successor_codebook", &[LV, R]))),
             mask,
-            inp: up.zeros((D + 3) * 4),
+            inp: up.zeros(16),
+            dhio: mapped(DHIO_SIZE),
+            ctx_pos: up.zeros(4),
             graph: None,
+            ctx_graphs: std::array::from_fn(|_| None),
             ctx_end: 0,
             cal: (1.0, 1.0),
             sent: None,
@@ -209,6 +223,16 @@ impl DFlash2 {
         self.layers.iter().flat_map(|l| [(l.kc, WIN * 2048), (l.vc, WIN * 2048)]).collect()
     }
 
+    fn ctx_chunk(&self, g: &Gpu, taps: P, cap: usize, c0: usize, m: usize, pos0: i32, posp: P) {
+        k!(g, "tapcat", (m * 4 * D).div_ceil(256), 256, 0; taps + f4(c0 * D), (cap * D) as i32, m as i32, self.cat);
+        Self::mv(g, &self.fc, self.cat, self.ctx, m);
+        Self::rms(g, self.ctx, self.hidden_norm, self.ctx, m);
+        for l in &self.layers {
+            Self::mv(g, &l.kv(), self.ctx, self.kv, m);
+            k!(g, "dr_ctx_store", (8, m), 128, 0; self.kv, l.kn, pos0, WIN as i32, l.kc, l.vc, THETA, posp);
+        }
+    }
+
     /// 本体が今処理した n トークン (g.taps の行 0..n) を、位置 ctx_end から文脈に加える。
     /// 注意は直近 WIN 位置しか見ないので、それより古い行は計算しない
     pub fn add_ctx(&mut self, g: &Gpu, n: usize) {
@@ -216,16 +240,29 @@ impl DFlash2 {
             let a = n.saturating_sub(1).min(k) as f32;
             self.cal = (0.9 * self.cal.0 + 0.1 * p, 0.9 * self.cal.1 + 0.1 * a);
         }
+        if n == 0 {
+            return;
+        }
         let (taps, cap) = g.taps(n);
+        if n <= B {
+            debug_assert!(taps == g.small.taps && cap == SPEC_T);
+            // SAFETY: ctx_pos は 4 バイト。ストリーム順序なので前のグラフは古い値を読み終えている
+            unsafe { sys::cuMemsetD32Async(self.ctx_pos, self.ctx_end as u32, 1, g.stream.cu_stream()) }.result().unwrap();
+            if self.ctx_graphs[n - 1].is_none() {
+                g.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
+                self.ctx_chunk(g, taps, cap, 0, n, 0, self.ctx_pos);
+                let gr = g.stream.end_capture(sys::CUgraphInstantiate_flags(0)).unwrap().expect("空のグラフ");
+                gr.launch().unwrap();
+                self.ctx_graphs[n - 1] = Some(gr);
+            } else {
+                self.ctx_graphs[n - 1].as_ref().unwrap().launch().unwrap();
+            }
+            self.ctx_end += n;
+            return;
+        }
         for c0 in (n.saturating_sub(WIN)..n).step_by(B) {
             let m = (n - c0).min(B);
-            k!(g, "tapcat", (m * 4 * D).div_ceil(256), 256, 0; taps + f4(c0 * D), (cap * D) as i32, m as i32, self.cat);
-            Self::mv(g, &self.fc, self.cat, self.ctx, m);
-            Self::rms(g, self.ctx, self.hidden_norm, self.ctx, m);
-            for l in &self.layers {
-                Self::mv(g, &l.kv(), self.ctx, self.kv, m);
-                k!(g, "dr_ctx_store", (8, m), 128, 0; self.kv, l.kn, (self.ctx_end + c0) as i32, WIN as i32, l.kc, l.vc, THETA);
-            }
+            self.ctx_chunk(g, taps, cap, c0, m, (self.ctx_end + c0) as i32, 0u64);
         }
         self.ctx_end += n;
     }
@@ -240,8 +277,16 @@ impl DFlash2 {
         let p = self.ctx_end;
         let mut inp = model::bf_row(g.cpu.embed, next as usize, D);
         model::rmsnorm(&mut inp, Some(g.cpu.embed_norm));
-        inp.extend([p, p.saturating_sub(WIN - 1), next as usize].map(|v| f32::from_bits(v as u32)));
-        g.htod(self.inp, &inp);
+        // SAFETY: dhio は主記憶の受け渡しの場所。GPU はグラフの最初のカーネル (from_host_n) で読む
+        unsafe {
+            let a = self.dhio.1;
+            std::ptr::copy_nonoverlapping(inp.as_ptr(), (a + DHIO_X) as *mut f32, D);
+            for (i, v) in [p as i32, p.saturating_sub(WIN - 1) as i32, next as i32].into_iter().enumerate() {
+                std::ptr::write_volatile((a + DHIO_ST + 4 * i) as *mut i32, v);
+            }
+            std::ptr::write_volatile((a + DHIO_DONE) as *mut u32, 0);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
         // カーネルの引数は毎回同じなので、1回目に記録して2回目から再生する (WSL2 では起動1回に約 11 µs かかる)
         match &self.graph {
             Some(gr) => gr.launch().unwrap(),
@@ -253,7 +298,8 @@ impl DFlash2 {
                 self.graph = Some(gr);
             }
         }
-        let r: Vec<u32> = g.dtoh(self.res, 2 * (B - 1));
+        g.wait_done_at(self.dhio.1 + DHIO_DONE);
+        let r: Vec<u32> = (0..2 * (B - 1)).map(|i| unsafe { std::ptr::read_volatile((self.dhio.1 + DHIO_RES + 4 * i) as *const u32) }).collect();
         let (mut cum, mut ps) = (1f32, 0f32);
         let mut out = vec![];
         for i in 0..B - 1 {
@@ -268,12 +314,12 @@ impl DFlash2 {
         out
     }
 
-    /// draft の GPU の処理。位置などの毎回変わる値は inp から読む
+    /// draft の GPU の処理。位置などの毎回変わる値は dhio から読む
     fn record(&self, g: &Gpu) {
-        let st = self.inp + f4(D); // [p, lo, next]
-        g.copy(self.x, self.inp, D);
+        let st = self.inp; // [p, lo, next]
+        k!(g, "from_host_n", D.div_ceil(256), 256, 0; self.dhio.0 + DHIO_X as u64, self.dhio.0 + DHIO_ST as u64, self.x, st, D as i32, 3i32);
         g.copy(self.x + f4(D), self.mask, (B - 1) * D);
-        // 注意の分割は、文脈が最も長いときの数で固定する (キーの無い分割は空の部分結果を書く)
+        // 注意の分割は、文脈が最も長いときの数で固定する (空の分割は dr_attn2 ですぐ return し、dr_fin も st から読む分割数だけ読む)
         let ns = (WIN - 1 + B).div_ceil(DR_SPLIT);
         for l in &self.layers {
             Self::rms(g, self.x, l.in_ln, self.h, B);
@@ -282,7 +328,7 @@ impl DFlash2 {
             Self::mv(g, &l.qkv, self.hc, self.qkv, B);
             k!(g, "dr_qk", (NQ + 8, B), 128, 0; self.qkv, l.qn, l.kn, 0i32, G as i32, THETA, st);
             k!(g, "dr_attn2", (8, ns * 2), 128, 0; self.qkv, l.kc, l.vc, WIN as i32, st, self.part, G as i32, WIN as i32);
-            k!(g, "dr_fin", (NQ, B), 128, 0; self.part, ns as i32, self.att, G as i32);
+            k!(g, "dr_fin", (NQ, B), 128, 0; self.part, ns as i32, self.att, G as i32, st);
             Self::mv(g, &l.wo, self.att, self.o, B);
             Self::conv(g, self.o, self.dynk, l.base_attn, 1, self.oc);
             k!(g, "add", (B * D).div_ceil(256), 256, 0; self.x, self.oc, self.x, (B * D) as i32);
@@ -298,10 +344,11 @@ impl DFlash2 {
         Self::rms(g, self.x, self.norm, self.hidden, B);
         // 行 0 は使わない
         let h1 = self.hidden + f4(D);
-        g.logits(h1, self.logits, B - 1);
+        g.logits(h1, self.logits, B - 1, 0);
         Self::mv(g, &self.hproj, h1, self.hp, B - 1);
         k!(g, "sel_top1", (NB, B - 1), 256, 0; self.logits, LV as i32, VOCAB as i32, self.pv, self.pi, self.pz);
         k!(g, "sel_top2", B - 1, 256, 0; self.pv, self.pi, self.pz, NB as i32, self.cv, self.ci, self.zr);
         k!(g, "sel_walk", 1, 256, 0; self.cv, self.ci, self.zr, self.hp, self.pred, self.succ, st + 8, (B - 1) as i32, self.res);
+        k!(g, "done_host_u32", 1, 32, 0; self.res, self.dhio.0 + DHIO_RES as u64, self.dhio.0 + DHIO_DONE as u64, (2 * (B - 1)) as i32);
     }
 }

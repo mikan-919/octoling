@@ -1,6 +1,7 @@
 pub mod gguf;
 pub mod gpu;
 pub mod kernels;
+pub mod kv_cache;
 pub mod model;
 pub mod nvfp4;
 pub mod pool;

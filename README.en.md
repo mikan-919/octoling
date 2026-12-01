@@ -217,7 +217,9 @@ The answer is streamed, with reasoning in gray. Sampling uses temperature 1.0 wi
 ./target/release/octoling serve models/sq10 127.0.0.1:8080
 ```
 
-The endpoints are `GET /v1/models` and `POST /v1/chat/completions`. The model ID is `inkling-2-mini`.
+Open `http://127.0.0.1:8080/` in a browser for a chat UI. Answers are streamed, with reasoning in a collapsible section. Reasoning effort, temperature, the system prompt and so on are under Settings, and the conversation is kept in the browser (localStorage). The page is `src/chat.html` embedded in the binary and loads no external files.
+
+The API endpoints are `GET /v1/models` and `POST /v1/chat/completions`. The model ID is `inkling-2-mini`.
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions \

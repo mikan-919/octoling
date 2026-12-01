@@ -3,11 +3,13 @@
 //! 画像は扱わない。
 
 use crate::gpu::{Drafter, Gpu, KvSnap, SPEC_T};
+use crate::kv_cache::{KvStore, KvTier, PausedKv};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 
 pub const MODEL_ID: &str = "inkling-2-mini";
@@ -102,12 +104,13 @@ pub struct Engine {
     gpu: Gpu,
     tok: Tokenizer,
     sp: Special,
-    /// GPU の文脈に入っているトークン。次のプロンプトがこれの続きなら、続きの分だけ prefill する
-    cached: Vec<u32>,
-    /// 主記憶に残したプロンプトの文脈。新しく使った順。次のプロンプトがどれかの続きなら、そこから続ける
-    kv: Vec<KvSnap>,
-    kv_max: usize, // kv の合計の上限 (バイト)。OCTO_KV_GB で変えられる
+    /// GPU の各ストリームスロットに入っているトークン。次のプロンプトがこれの続きなら、続きの分だけ prefill する
+    cached: Vec<Vec<u32>>,
+    /// RAM + SSD の 2 階層 KV キャッシュ。上限は OCTO_KV_GB / OCTO_KV_DISK_GB で変えられる
+    kv: KvStore,
     draft: Option<Drafter>,
+    /// 下書きモデルが現在保持している文脈 (ストリーム番号, 位置)。複数ストリーム同時生成に入ると無効になる
+    draft_owner: Option<(usize, usize)>,
 }
 
 impl Engine {
@@ -121,7 +124,7 @@ impl Engine {
             eprintln!("global 層の KV が主記憶にあるので下書きモデルは使わない");
         }
         let draft = file.filter(|_| want && !gpu.host_kv()).map(|f| Drafter::load(&gpu, &f));
-        let kv_max = std::env::var("OCTO_KV_GB").ok().map_or(4.0, |s| s.parse::<f64>().expect("OCTO_KV_GB は数"));
+        let kv = KvStore::from_env(gpu.kv_sig(draft.as_ref()));
         let id = |s: &str| tok.token_to_id(s).unwrap_or_else(|| panic!("{s} がない"));
         let sp = Special {
             user: id("<|message_user|>"),
@@ -135,7 +138,8 @@ impl Engine {
             xml: id("<|content_xml|>"),
             invoke_tool: id("<|content_invoke_tool_json|>"),
         };
-        Self { gpu, tok, sp, cached: vec![], kv: vec![], kv_max: (kv_max * 1e9) as usize, draft }
+        let n_streams = gpu.n_streams();
+        Self { gpu, tok, sp, cached: vec![vec![]; n_streams], kv, draft, draft_owner: None }
     }
 
     fn encode(&self, s: &str) -> Vec<u32> {
@@ -233,6 +237,56 @@ impl Engine {
         (!first.is_empty()).then_some(first)
     }
 
+    /// 上書きされる前の GPU スロット si の文脈 (生成済み応答を含む) を RAM/SSD キャッシュへオフロードする
+    fn evict_slot(&mut self, si: usize) {
+        if !self.kv.enabled() || self.cached[si].len() < 16 {
+            return;
+        }
+        let tokens = self.cached[si].clone();
+        if self.kv.has_exact(&tokens) {
+            return;
+        }
+        self.remember_stream(si, &tokens, false);
+    }
+
+    /// ストリーム si を prompt の先頭に合わせて初期化する (GPU スロット再利用 / RAM・SSD KV 復元 / リセット)。
+    /// allow_draft が true のときだけ下書きモデルも同期する。(再利用できたトークン数, 復元元の階層) を返す
+    fn prepare_slot(&mut self, si: usize, prompt: &[u32], allow_draft: bool) -> (usize, Option<KvTier>) {
+        let live = if prompt.len() > self.cached[si].len() && prompt.starts_with(&self.cached[si]) { self.cached[si].len() } else { 0 };
+        if let Some((snap, tier)) = self.kv.lookup(prompt, live) {
+            if live == 0 {
+                self.evict_slot(si);
+            }
+            let keep = self.cached[si].iter().zip(&snap.tokens).take_while(|(a, b)| a == b).count();
+            let restored = self.gpu.load_kv_stream(si, if allow_draft { self.draft.as_mut() } else { None }, &snap, keep);
+            self.cached[si].clone_from(&snap.tokens);
+            if allow_draft {
+                self.draft_owner = restored.then_some((si, snap.tokens.len()));
+            } else if self.draft_owner.is_some_and(|(o, _)| o == si) {
+                self.draft_owner = None;
+            }
+            return (self.cached[si].len(), Some(tier));
+        }
+        if live == 0 {
+            self.evict_slot(si);
+            self.gpu.reset_stream(si);
+            self.cached[si].clear();
+            if allow_draft {
+                if let Some(d) = &mut self.draft {
+                    d.reset();
+                    self.draft_owner = Some((si, 0));
+                } else {
+                    self.draft_owner = None;
+                }
+            } else if self.draft_owner.is_some_and(|(o, _)| o == si) {
+                self.draft_owner = None;
+            }
+        } else if allow_draft && self.draft_owner != Some((si, live)) {
+            self.draft_owner = None;
+        }
+        (self.cached[si].len(), None)
+    }
+
     /// プロンプトの続きを生成し、断片ができるたびに on に渡す。on が false を返したら止める。
     /// 返り値は (終わった理由 "stop" か "length", 生成したトークン数)
     pub fn generate(&mut self, prompt: &[u32], p: &Params, mut on: impl FnMut(Piece) -> bool) -> Result<(&'static str, usize), String> {
@@ -240,41 +294,24 @@ impl Engine {
         if prompt.len() >= max_ctx {
             return Err(format!("プロンプトが {} トークンあり、文脈長の上限 {max_ctx} を超えている", prompt.len()));
         }
-        let live = if prompt.len() > self.cached.len() && prompt.starts_with(&self.cached) { self.cached.len() } else { 0 };
-        let best = (0..self.kv.len())
-            .filter(|&i| self.kv[i].tokens.len() < prompt.len() && prompt.starts_with(&self.kv[i].tokens))
-            .max_by_key(|&i| self.kv[i].tokens.len());
-        if let Some(i) = best.filter(|&i| self.kv[i].tokens.len() > live) {
-            self.kv[..=i].rotate_right(1);
-            let s = &self.kv[0];
-            let keep = self.cached.iter().zip(&s.tokens).take_while(|(a, b)| a == b).count();
-            self.gpu.load_kv(self.draft.as_mut(), s, keep);
-            self.cached.clone_from(&s.tokens);
-        } else if live == 0 {
-            self.gpu.reset();
-            self.cached.clear();
-            if let Some(d) = &mut self.draft {
-                d.reset();
-            }
-        }
-        let reused = self.cached.len();
-        let t0 = std::time::Instant::now();
+        let (reused, reused_tier) = self.prepare_slot(0, prompt, true);
+        let t0 = Instant::now();
         // tools と system は会話が変わっても同じことが多いので、最初の user の前までを別に残す
         let head = prompt.iter().position(|&t| t == self.sp.user).unwrap_or(0);
         if head > reused {
-            self.prefill(&prompt[reused..head]);
-            self.cached.extend_from_slice(&prompt[reused..head]);
-            self.remember(&prompt[..head], true);
+            self.prefill_stream(0, &prompt[reused..head]);
+            self.cached[0].extend_from_slice(&prompt[reused..head]);
+            self.remember_stream(0, &prompt[..head], true);
         }
-        let done = self.cached.len();
-        let mut logits = self.prefill(&prompt[done..]);
+        let done = self.cached[0].len();
+        let mut logits = self.prefill_stream(0, &prompt[done..]);
         if let Some(allowed) = &p.first_tokens {
             mask_logits(&mut logits, allowed);
         }
         let t_prefill = t0.elapsed().as_secs_f64();
-        self.cached = prompt.to_vec();
-        self.remember(prompt, false);
-        let t0 = std::time::Instant::now();
+        self.cached[0] = prompt.to_vec();
+        self.remember_stream(0, prompt, false);
+        let t0 = Instant::now();
 
         let mut out = Out {
             mode: if prompt.last() == Some(&self.sp.invoke_tool) { Mode::Tool } else { Mode::None },
@@ -286,27 +323,28 @@ impl Engine {
         let (mut n, mut steps, mut t_draft, mut t_verify) = (0, 0, 0f64, 0f64);
         let greedy = p.temperature <= 0.0 || p.top_k == 1;
         let mut rng = p.seed | 1;
+        let use_draft = self.draft.is_some() && self.draft_owner == Some((0, self.gpu.stream_pos(0)));
         // if let で self.draft を借りたままにすると、中の self.emit を呼べない
         #[allow(clippy::unnecessary_unwrap)]
-        let mut finish = if self.draft.is_some() {
+        let mut finish = if use_draft {
             // 投機的デコード: 下書きをまとめて検証し、本体の分布から選んだトークンと一致した先頭までを受け入れる。
             // 1行ごとの選び方は1トークンずつ生成するときと同じなので、出力の分布は変わらない
             let mut next = sample(&logits, p, &mut rng);
             loop {
-                if n >= p.max_tokens || self.gpu.pos() >= max_ctx {
+                if n >= p.max_tokens || self.gpu.stream_pos(0) >= max_ctx {
                     break "length";
                 }
                 if next == self.sp.end_sampling {
                     n += 1;
                     break "stop";
                 }
-                let room = (p.max_tokens - n).min(max_ctx - self.gpu.pos()).min(SPEC_T);
+                let room = (p.max_tokens - n).min(max_ctx - self.gpu.stream_pos(0)).min(SPEC_T);
                 let mut chunk = vec![next];
-                let tm = std::time::Instant::now();
+                let tm = Instant::now();
                 chunk.extend(self.draft.as_mut().unwrap().draft(&self.gpu, next, room - 1));
                 t_draft += tm.elapsed().as_secs_f64();
-                let tm = std::time::Instant::now();
-                let amax = self.gpu.verify(&chunk);
+                let tm = Instant::now();
+                let amax = self.gpu.verify_stream(0, &chunk);
                 let mut a = 0;
                 next = loop {
                     a += 1;
@@ -316,9 +354,10 @@ impl Engine {
                     }
                 };
                 t_verify += tm.elapsed().as_secs_f64();
-                self.gpu.rewind(a, chunk.len());
+                self.gpu.rewind_stream(0, a, chunk.len());
                 self.draft.as_mut().unwrap().add_ctx(&self.gpu, a);
-                self.cached.extend_from_slice(&chunk[..a]);
+                self.draft_owner = Some((0, self.gpu.stream_pos(0)));
+                self.cached[0].extend_from_slice(&chunk[..a]);
                 steps += 1;
                 let mut stop = false;
                 for &t in &chunk[..a] {
@@ -336,7 +375,7 @@ impl Engine {
             // 貪欲法なら、次のトークンは GPU が logits から選ぶ
             let mut next = greedy.then(|| argmax(&logits));
             loop {
-                if n == p.max_tokens || self.gpu.pos() >= max_ctx {
+                if n == p.max_tokens || self.gpu.stream_pos(0) >= max_ctx {
                     break "length";
                 }
                 let t = next.take().unwrap_or_else(|| sample(&logits, p, &mut rng));
@@ -345,11 +384,11 @@ impl Engine {
                     break "stop";
                 }
                 if greedy {
-                    next = Some(self.gpu.forward_greedy(t));
+                    next = Some(self.gpu.forward_greedy_stream(0, t));
                 } else {
-                    logits = self.gpu.forward(t);
+                    logits = self.gpu.forward_stream(0, t);
                 }
-                self.cached.push(t);
+                self.cached[0].push(t);
             }
         };
         if out.stop_matched {
@@ -367,8 +406,9 @@ impl Engine {
         } else {
             String::new()
         };
+        let from = reused_tier.map_or(String::new(), |t| format!(" from {}", t.label()));
         eprintln!(
-            "prompt {} tokens ({reused} reused, prefill {:.0} ms), generated {n} tokens ({:.1} tok/s{spec}), {finish}",
+            "prompt {} tokens ({reused} reused{from}, prefill {:.0} ms), generated {n} tokens ({:.1} tok/s{spec}), {finish}",
             prompt.len(),
             t_prefill * 1e3,
             n as f64 / dt
@@ -376,34 +416,31 @@ impl Engine {
         Ok((finish, n))
     }
 
-    /// 本体と下書きモデルの文脈を tokens の分だけ進め、最後の logits を返す
-    fn prefill(&mut self, tokens: &[u32]) -> Vec<f32> {
+    /// ストリーム si の本体と (同期中なら) 下書きモデルの文脈を tokens の分だけ進め、最後の logits を返す
+    fn prefill_stream(&mut self, si: usize, tokens: &[u32]) -> Vec<f32> {
+        let sync_draft = self.draft.is_some() && self.draft_owner == Some((si, self.gpu.stream_pos(si)));
         let draft = &mut self.draft;
-        self.gpu.prefill_with(tokens, |g, n| {
-            if let Some(d) = draft {
+        let out = self.gpu.prefill_stream_with(si, tokens, |g, n| {
+            if sync_draft && let Some(d) = draft {
                 d.add_ctx(g, n);
             }
-        })
+        });
+        if sync_draft {
+            self.draft_owner = Some((si, self.gpu.stream_pos(si)));
+        }
+        out
     }
 
-    /// 今の文脈を主記憶に残す。tokens の先頭に当たる記録があれば global の KV を引き継ぎ、古い記録は置き換える
-    fn remember(&mut self, tokens: &[u32], head: bool) {
-        if self.kv_max == 0 {
+    /// ストリーム si の文脈を RAM キャッシュ (溢れたら非同期に SSD キャッシュ) へ残す
+    fn remember_stream(&mut self, si: usize, tokens: &[u32], head: bool) {
+        if !self.kv.enabled() || tokens.is_empty() {
             return;
         }
-        let base = (0..self.kv.len()).filter(|&i| tokens.starts_with(&self.kv[i].tokens)).max_by_key(|&i| self.kv[i].tokens.len());
-        let mut s = match base {
-            Some(i) if self.kv[i].head => self.kv[i].clone(),
-            Some(i) => self.kv.remove(i),
-            None => KvSnap::default(),
-        };
+        let mut s = self.kv.take_base(tokens);
         s.head = head;
-        self.gpu.save_kv(self.draft.as_ref(), &mut s, tokens);
-        self.kv.insert(0, s);
-        let mut total: usize = self.kv.iter().map(KvSnap::bytes).sum();
-        while total > self.kv_max && self.kv.len() > 1 {
-            total -= self.kv.pop().unwrap().bytes();
-        }
+        let d = self.draft.as_ref().filter(|_| self.draft_owner == Some((si, tokens.len())));
+        self.gpu.save_kv_stream(si, d, &mut s, tokens);
+        self.kv.put(s);
     }
 
     /// 生成したトークン t を断片として渡す。特殊トークンで、思考と本文のどちらを書いているかが切り替わる。
@@ -658,37 +695,70 @@ fn parse_messages(v: &Value) -> Result<Vec<Msg>, String> {
         .collect()
 }
 
-/// OpenAI 互換の HTTP サーバー。GPU は1つの文脈しか持たないので、リクエストは1つずつ順に処理する
+/// ブラウザで開くチャットの画面。GET / で返す
+const CHAT_HTML: &str = include_str!("chat.html");
+
+/// OpenAI 互換の HTTP サーバーと、チャットの画面。
+/// 接続ごとのスレッドがリクエストを読み、生成の要るものだけをこのスレッドに渡す。
+/// 複数ストリームが同時に来たときは連続バッチ (Continuous Batching) で並列に生成し、1 本だけのときは下書きモデルで投機的デコードを行う
 pub fn serve(engine: &mut Engine, addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    eprintln!("http://{addr}/v1 で待ち受け中 (POST /v1/chat/completions, GET /v1/models)");
-    for conn in listener.incoming() {
-        let mut s = conn?;
-        if let Err(e) = handle(engine, &mut s) {
-            eprintln!("接続のエラー: {e}");
+    eprintln!(
+        "http://{addr}/ でチャットの画面、http://{addr}/v1 で API を待ち受け中 (POST /v1/chat/completions, GET /v1/models、最大 {} ストリーム同時)",
+        engine.gpu.n_streams()
+    );
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let s = match conn {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("接続を受けられない: {e}");
+                    continue;
+                }
+            };
+            let tx = tx.clone();
+            std::thread::spawn(move || match handle(s, &tx) {
+                // 何も送らないまま時間切れになった接続は、先読みの接続のことが多いので黙って閉じる
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => eprintln!("接続のエラー: {e}"),
+                Ok(()) => {}
+            });
         }
-    }
+    });
+    serve_loop(engine, rx);
     Ok(())
 }
 
 const MAX_BODY: usize = 8 << 20;
 const MAX_HEAD: usize = 64 << 10;
-// 1つずつ処理するので、何も送らない接続や読まない接続が残ると後のリクエストが全部止まる
+// 生成は1つずつなので、読まない接続が残ると後のリクエストが止まる。
+// 読むのは接続ごとのスレッドなので、何も送らない接続 (ブラウザの先読みの接続など) は他を止めない
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn handle(engine: &mut Engine, s: &mut TcpStream) -> std::io::Result<()> {
+/// リクエストを読み、生成の要らないものはここで返す。chat/completions は tx で生成のスレッドに渡す
+fn handle(mut s: TcpStream, tx: &mpsc::Sender<(TcpStream, Value)>) -> std::io::Result<()> {
     s.set_read_timeout(Some(IO_TIMEOUT))?;
     s.set_write_timeout(Some(IO_TIMEOUT))?;
-    let Some((method, path, body)) = read_request(s)? else {
-        return respond(s, 413, &err_json("本文が大きすぎる"));
+    let Some((method, path, body)) = read_request(&s)? else {
+        return respond(&mut s, 413, &err_json("本文が大きすぎる"));
     };
-    match (method.as_str(), path.trim_end_matches('/')) {
-        ("GET", "/v1/models") => respond(s, 200, &json!({"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "octoling"}]})),
+    if method.is_empty() {
+        return Ok(()); // 何も送らずに閉じた接続 (ブラウザの先読みの接続など)
+    }
+    let route = path.split('?').next().unwrap_or("").trim_end_matches('/');
+    match (method.as_str(), route) {
+        ("GET", "" | "/index.html") => respond_raw(&mut s, 200, "text/html; charset=utf-8", CHAT_HTML),
+        ("GET", "/v1/models") => respond(&mut s, 200, &json!({"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "octoling"}]})),
         ("POST", "/v1/chat/completions") => match serde_json::from_slice::<Value>(&body) {
-            Ok(req) => chat(engine, &req, s),
-            Err(e) => respond(s, 400, &err_json(&format!("JSON を読めない: {e}"))),
+            // 生成のスレッドが終わっていれば、接続は閉じるだけ
+            Ok(req) => {
+                _ = tx.send((s, req));
+                Ok(())
+            }
+            Err(e) => respond(&mut s, 400, &err_json(&format!("JSON を読めない: {e}"))),
         },
-        _ => respond(s, 404, &err_json(&format!("{method} {path} はない"))),
+        _ => respond(&mut s, 404, &err_json(&format!("{method} {path} はない"))),
     }
 }
 
@@ -725,8 +795,11 @@ fn err_json(msg: &str) -> Value {
 }
 
 fn respond(s: &mut TcpStream, status: u16, v: &Value) -> std::io::Result<()> {
-    let body = v.to_string();
-    write!(s, "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", reason(status), body.len())
+    respond_raw(s, status, "application/json", &v.to_string())
+}
+
+fn respond_raw(s: &mut TcpStream, status: u16, content_type: &str, body: &str) -> std::io::Result<()> {
+    write!(s, "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", reason(status), body.len())
 }
 
 fn reason(status: u16) -> &'static str {
@@ -747,29 +820,33 @@ fn tool_call(text: &str, id: String, index: usize, name: Option<&str>) -> Option
     Some(json!({"index": index, "id": id, "type": "function", "function": {"name": name.or_else(|| v["name"].as_str())?, "arguments": args.to_string()}}))
 }
 
-fn chat(engine: &mut Engine, req: &Value, s: &mut TcpStream) -> std::io::Result<()> {
-    let choice = match parse_tool_choice(&req["tool_choice"]) {
-        Ok(c) => c,
-        Err(e) => return respond(s, 400, &err_json(&e)),
-    };
+struct ParsedReq {
+    prompt: Vec<u32>,
+    params: Params,
+    forced: Option<String>,
+    stream: bool,
+    include_usage: bool,
+    created: u64,
+    id: String,
+}
+
+fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String> {
+    let choice = parse_tool_choice(&req["tool_choice"])?;
     let mut tools = req["tools"].as_array().cloned().unwrap_or_default();
     match &choice {
         ToolChoice::None => tools.clear(),
-        ToolChoice::Required if tools.is_empty() => return respond(s, 400, &err_json("tool_choice が required だが tools がない")),
+        ToolChoice::Required if tools.is_empty() => return Err("tool_choice が required だが tools がない".into()),
         ToolChoice::Named(name) => {
             tools.retain(|t| t.get("function").unwrap_or(t)["name"].as_str() == Some(name.as_str()));
             if tools.is_empty() {
-                return respond(s, 400, &err_json(&format!("tool_choice の関数 {name} が tools にない")));
+                return Err(format!("tool_choice の関数 {name} が tools にない"));
             }
         }
         _ => {}
     }
-    let prompt = match parse_messages(&req["messages"]).and_then(|m| Ok((m, effort(&req["reasoning_effort"])?))).and_then(|(m, e)| engine.prompt(&m, &tools, e))
-    {
-        Ok(p) => p,
-        Err(e) => return respond(s, 400, &err_json(&e)),
-    };
-    let mut prompt = prompt;
+    let msgs = parse_messages(&req["messages"])?;
+    let eff = effort(&req["reasoning_effort"])?;
+    let mut prompt = engine.prompt(&msgs, &tools, eff)?;
     let first_tokens = match &choice {
         ToolChoice::Required => engine.force_tool_call(&mut prompt, &tools, None),
         ToolChoice::Named(name) => {
@@ -779,96 +856,558 @@ fn chat(engine: &mut Engine, req: &Value, s: &mut TcpStream) -> std::io::Result<
         _ => None,
     };
     let forced = match &choice {
-        ToolChoice::Named(name) => Some(name.as_str()),
+        ToolChoice::Named(name) => Some(name.clone()),
         _ => None,
     };
+    let max_ctx = engine.gpu.max_ctx();
+    if prompt.is_empty() {
+        return Err("プロンプトが空".into());
+    }
+    if prompt.len() >= max_ctx {
+        return Err(format!("プロンプトが {} トークンあり、文脈長の上限 {max_ctx} を超えている", prompt.len()));
+    }
     let num = |k: &str| req[k].as_f64();
-    let stop = match parse_stop(&req["stop"]) {
-        Ok(s) => s,
-        Err(e) => return respond(s, 400, &err_json(&e)),
-    };
+    let stop = parse_stop(&req["stop"])?;
+    let seed = req["seed"].as_u64().unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64);
     let params = Params {
-        max_tokens: num("max_completion_tokens").or(num("max_tokens")).map_or(engine.gpu.max_ctx(), |n| n as usize),
+        max_tokens: num("max_completion_tokens").or(num("max_tokens")).map_or(max_ctx, |n| n as usize),
         temperature: num("temperature").unwrap_or(1.0) as f32,
         top_p: num("top_p").unwrap_or(1.0) as f32,
         top_k: num("top_k").unwrap_or(0.0) as usize,
-        seed: req["seed"].as_u64().unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64),
+        seed,
         first_tokens,
         stop,
     };
     let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let id = format!("chatcmpl-{created}{:x}", params.seed & 0xffffff);
-    let call_id = |i: usize| format!("call_{created:x}{:x}_{i}", params.seed & 0xffffff);
-    let n_prompt = prompt.len();
-    let usage = |n: usize| json!({"prompt_tokens": n_prompt, "completion_tokens": n, "total_tokens": n_prompt + n});
+    let id = format!("chatcmpl-{created}{:x}", seed & 0xffffff);
+    Ok(ParsedReq {
+        prompt,
+        params,
+        forced,
+        stream: req["stream"].as_bool() == Some(true),
+        include_usage: req["stream_options"]["include_usage"].as_bool() == Some(true),
+        created,
+        id,
+    })
+}
 
-    if req["stream"].as_bool() == Some(true) {
+enum Phase {
+    Prefill { prompt: Vec<u32>, head: usize, head_saved: bool, t0: Instant },
+    Decode { next: u32, t0: Instant, steps: usize, t_draft: f64, t_verify: f64 },
+}
+
+enum Sink {
+    Stream { s: TcpStream, id: String, created: u64, seed_low: u64, include_usage: bool, calls: usize },
+    Buffered { s: TcpStream, id: String, created: u64, seed_low: u64, thinking: String, text: String, calls: Vec<Value> },
+}
+
+impl Sink {
+    fn open_stream(mut s: TcpStream, id: String, created: u64, seed_low: u64, include_usage: bool) -> std::io::Result<Self> {
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
-        let chunk = |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-        let send = |s: &mut TcpStream, v: &Value| -> bool { write!(s, "data: {v}\n\n").and_then(|_| s.flush()).is_ok() };
-        send(s, &chunk(json!({"role": "assistant", "content": ""}), Value::Null));
-        let mut out = s.try_clone()?;
-        let mut calls = 0;
-        let result = engine.generate(&prompt, &params, |p| {
-            let delta = match p {
-                Piece::Thinking(t) => json!({"reasoning_content": t}),
-                Piece::Text(t) => json!({"content": t}),
-                Piece::Tool(t) => match tool_call(&t, call_id(calls), calls, forced) {
-                    Some(c) => {
-                        calls += 1;
-                        json!({"tool_calls": [c]})
-                    }
-                    None => json!({"content": t}),
-                },
-            };
-            send(&mut out, &chunk(delta, Value::Null)) // 接続が切れたら生成をやめる
-        });
-        match result {
-            Ok((finish, n)) => {
-                let finish = if calls > 0 && finish == "stop" { "tool_calls" } else { finish };
-                send(s, &chunk(json!({}), json!(finish)));
-                if req["stream_options"]["include_usage"].as_bool() == Some(true) {
-                    send(s, &json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID, "choices": [], "usage": usage(n)}));
-                }
-            }
-            Err(e) => {
-                send(s, &err_json(&e));
-            }
-        }
-        write!(s, "data: [DONE]\n\n")?;
-        return s.flush();
+        let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null}]});
+        write!(s, "data: {chunk}\n\n")?;
+        s.flush()?;
+        Ok(Self::Stream { s, id, created, seed_low, include_usage, calls: 0 })
     }
 
-    let (mut thinking, mut text, mut calls) = (String::new(), String::new(), vec![]);
-    let result = engine.generate(&prompt, &params, |p| {
-        match p {
-            Piece::Thinking(t) => thinking += &t,
-            Piece::Text(t) => text += &t,
-            Piece::Tool(t) => match tool_call(&t, call_id(calls.len()), calls.len(), forced) {
-                Some(c) => calls.push(c),
-                None => text += &t,
-            },
-        }
-        true
-    });
-    match result {
-        Ok((finish, n)) => {
-            let mut msg = json!({"role": "assistant", "content": text});
-            if !thinking.is_empty() {
-                msg["reasoning_content"] = json!(thinking);
+    fn emit_piece(&mut self, piece: Piece, forced: Option<&str>) -> bool {
+        match self {
+            Self::Stream { s, id, created, seed_low, calls, .. } => {
+                let delta = match piece {
+                    Piece::Thinking(t) => json!({"reasoning_content": t}),
+                    Piece::Text(t) => json!({"content": t}),
+                    Piece::Tool(t) => {
+                        let cid = format!("call_{created:x}{seed_low:x}_{calls}");
+                        match tool_call(&t, cid, *calls, forced) {
+                            Some(c) => {
+                                *calls += 1;
+                                json!({"tool_calls": [c]})
+                            }
+                            None => json!({"content": t}),
+                        }
+                    }
+                };
+                let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": Value::Null}]});
+                write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_ok()
             }
-            let finish = if calls.is_empty() || finish != "stop" { finish } else { "tool_calls" };
-            if !calls.is_empty() {
-                msg["tool_calls"] = json!(calls);
+            Self::Buffered { created, seed_low, thinking, text, calls, .. } => {
+                match piece {
+                    Piece::Thinking(t) => *thinking += &t,
+                    Piece::Text(t) => *text += &t,
+                    Piece::Tool(t) => {
+                        let cid = format!("call_{created:x}{seed_low:x}_{}", calls.len());
+                        match tool_call(&t, cid, calls.len(), forced) {
+                            Some(c) => calls.push(c),
+                            None => *text += &t,
+                        }
+                    }
+                }
+                true
             }
-            respond(
-                s,
-                200,
-                &json!({"id": id, "object": "chat.completion", "created": created, "model": MODEL_ID,
-                "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage(n)}),
-            )
         }
-        Err(e) => respond(s, 400, &err_json(&e)),
+    }
+
+    fn finish(self, finish: &str, n_prompt: usize, n_gen: usize) {
+        let usage = json!({"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen});
+        match self {
+            Self::Stream { mut s, id, created, include_usage, calls, .. } => {
+                let finish = if calls > 0 && finish == "stop" { "tool_calls" } else { finish };
+                let end = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]});
+                let _ = write!(s, "data: {end}\n\n");
+                if include_usage {
+                    let u = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID, "choices": [], "usage": usage});
+                    let _ = write!(s, "data: {u}\n\n");
+                }
+                let _ = write!(s, "data: [DONE]\n\n");
+                let _ = s.flush();
+            }
+            Self::Buffered { mut s, id, created, thinking, text, calls, .. } => {
+                let mut msg = json!({"role": "assistant", "content": text});
+                if !thinking.is_empty() {
+                    msg["reasoning_content"] = json!(thinking);
+                }
+                let finish = if calls.is_empty() || finish != "stop" { finish } else { "tool_calls" };
+                if !calls.is_empty() {
+                    msg["tool_calls"] = json!(calls);
+                }
+                let _ = respond(
+                    &mut s,
+                    200,
+                    &json!({"id": id, "object": "chat.completion", "created": created, "model": MODEL_ID,
+                    "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}),
+                );
+            }
+        }
+    }
+}
+
+struct Session {
+    si: usize,
+    params: Params,
+    forced: Option<String>,
+    n_prompt: usize,
+    reused: usize,
+    reused_tier: Option<KvTier>,
+    t_prefill: f64,
+    out: Out,
+    rng: u64,
+    greedy: bool,
+    n_gen: usize,
+    tokens_since_resume: usize,
+    phase: Phase,
+    sink: Sink,
+}
+
+struct PausedSession {
+    sess: Session,
+    tokens: Vec<u32>,
+    kv: PausedKv,
+}
+
+impl Session {
+    fn set_next(&mut self, tok: u32) {
+        if let Phase::Decode { next, .. } = &mut self.phase {
+            *next = tok;
+        }
+    }
+
+    fn sample(&mut self, logits: &[f32]) -> u32 {
+        sample(logits, &self.params, &mut self.rng)
+    }
+}
+
+fn pick_free_slot(engine: &Engine, active: &[Session], prompt: &[u32]) -> usize {
+    let mut used = [false; SPEC_T];
+    for s in active {
+        used[s.si] = true;
+    }
+    (0..engine.gpu.n_streams())
+        .filter(|&si| !used[si])
+        .max_by_key(|&si| {
+            let m = if prompt.len() > engine.cached[si].len() && prompt.starts_with(&engine.cached[si]) { engine.cached[si].len() } else { 0 };
+            let not_draft_owner = usize::from(!engine.draft_owner.is_some_and(|(o, _)| o == si));
+            (m, not_draft_owner, usize::MAX - si)
+        })
+        .expect("空きスロットがない")
+}
+
+fn finalize_session(engine: &Engine, mut sess: Session, mut finish: &'static str) {
+    if sess.out.stop_matched {
+        sess.out.pending.clear();
+        sess.out.hold = String::new();
+    }
+    let forced = sess.forced.as_deref();
+    let sink = &mut sess.sink;
+    engine.flush(&mut sess.out, true, &mut |p| sink.emit_piece(p, forced));
+    if sess.out.stop_matched {
+        finish = "stop";
+    }
+    let (dt, spec) = match sess.phase {
+        Phase::Decode { t0, steps, t_draft, t_verify, .. } => {
+            let dt = t0.elapsed().as_secs_f64();
+            let spec = if steps > 0 {
+                let k = 1e3 / steps as f64;
+                format!(", {:.2} tokens per verify, draft {:.1} ms + verify {:.1} ms per step", sess.n_gen as f64 / steps as f64, t_draft * k, t_verify * k)
+            } else {
+                String::new()
+            };
+            (dt, spec)
+        }
+        Phase::Prefill { .. } => (0.0, String::new()),
+    };
+    let slot_tag = if engine.gpu.n_streams() > 1 { format!("[slot {}] ", sess.si) } else { String::new() };
+    let rate = if dt > 0.0 { sess.n_gen as f64 / dt } else { 0.0 };
+    let from = sess.reused_tier.map_or(String::new(), |t| format!(" from {}", t.label()));
+    eprintln!(
+        "{slot_tag}prompt {} tokens ({} reused{from}, prefill {:.0} ms), generated {} tokens ({rate:.1} tok/s{spec}), {finish}",
+        sess.n_prompt,
+        sess.reused,
+        sess.t_prefill * 1e3,
+        sess.n_gen
+    );
+    sess.sink.finish(finish, sess.n_prompt, sess.n_gen);
+}
+
+fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
+    let mut pending: VecDeque<(TcpStream, Value)> = VecDeque::new();
+    let mut paused: VecDeque<PausedSession> = VecDeque::new();
+    let mut active: Vec<Session> = Vec::new();
+    let max_ctx = engine.gpu.max_ctx();
+    let max_streams = engine.gpu.n_streams();
+    // 同時接続が max_streams を超えたとき、このトークン数ごとにアクティブ枠を RAM/SSD へ退避して待機ストリームへ譲る (0 で無効)
+    let swap_quantum = std::env::var("OCTO_SWAP_TOKENS").ok().map_or(64usize, |s| s.parse().expect("OCTO_SWAP_TOKENS は数"));
+
+    loop {
+        engine.kv.poll();
+        if active.is_empty() && pending.is_empty() && paused.is_empty() {
+            match rx.recv() {
+                Ok(item) => pending.push_back(item),
+                Err(_) => break,
+            }
+        }
+        while let Ok(item) = rx.try_recv() {
+            pending.push_back(item);
+        }
+
+        // 待機中/退避中のリクエストがあり全スロット埋まっているなら、一定トークン進んだストリームを RAM/SSD へ退避して枠を譲る
+        if swap_quantum > 0
+            && active.len() >= max_streams
+            && (!pending.is_empty() || !paused.is_empty())
+            && let Some(vidx) = active
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(s.phase, Phase::Decode { .. }) && s.tokens_since_resume >= swap_quantum)
+                .max_by_key(|(_, s)| s.tokens_since_resume)
+                .map(|(i, _)| i)
+        {
+            let mut sess = active.remove(vidx);
+            let si = sess.si;
+            let tokens = std::mem::take(&mut engine.cached[si]);
+            let mut snap = KvSnap::default();
+            engine.gpu.save_kv_stream(si, None, &mut snap, &tokens);
+            if engine.draft_owner.is_some_and(|(o, _)| o == si) {
+                engine.draft_owner = None;
+            }
+            let paused_ram: usize = paused.iter().map(|p| p.kv.ram_bytes()).sum();
+            let kv = engine.kv.offload_paused(snap, paused_ram);
+            eprintln!("[slot {si}] 退避 (pos {}, {} tok 生成済み → {})", tokens.len(), sess.n_gen, kv.tier_label());
+            sess.tokens_since_resume = 0;
+            paused.push_back(PausedSession { sess, tokens, kv });
+        }
+
+        // 空いているストリームスロットへ、まず新規待機 (pending)、なければ退避済み (paused) を割り当てる
+        while active.len() < max_streams {
+            if let Some((mut s, req)) = pending.pop_front() {
+                let parsed = match parse_chat_request(engine, &req) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = respond(&mut s, 400, &err_json(&e));
+                        continue;
+                    }
+                };
+                let seed_low = parsed.params.seed & 0xffffff;
+                let sink = if parsed.stream {
+                    match Sink::open_stream(s, parsed.id, parsed.created, seed_low, parsed.include_usage) {
+                        Ok(sk) => sk,
+                        Err(e) => {
+                            eprintln!("接続のエラー: {e}");
+                            continue;
+                        }
+                    }
+                } else {
+                    Sink::Buffered { s, id: parsed.id, created: parsed.created, seed_low, thinking: String::new(), text: String::new(), calls: vec![] }
+                };
+                let si = pick_free_slot(engine, &active, &parsed.prompt);
+                let (reused, reused_tier) = engine.prepare_slot(si, &parsed.prompt, active.is_empty() && paused.is_empty());
+                let head = parsed.prompt.iter().position(|&t| t == engine.sp.user).unwrap_or(0);
+                let out = Out {
+                    mode: if parsed.prompt.last() == Some(&engine.sp.invoke_tool) { Mode::Tool } else { Mode::None },
+                    pending: vec![],
+                    hold: String::new(),
+                    stops: parsed.params.stop.clone(),
+                    stop_matched: false,
+                };
+                let greedy = parsed.params.temperature <= 0.0 || parsed.params.top_k == 1;
+                let rng = parsed.params.seed | 1;
+                let n_prompt = parsed.prompt.len();
+                active.push(Session {
+                    si,
+                    params: parsed.params,
+                    forced: parsed.forced,
+                    n_prompt,
+                    reused,
+                    reused_tier,
+                    t_prefill: 0.0,
+                    out,
+                    rng,
+                    greedy,
+                    n_gen: 0,
+                    tokens_since_resume: 0,
+                    phase: Phase::Prefill { prompt: parsed.prompt, head, head_saved: head <= reused, t0: Instant::now() },
+                    sink,
+                });
+            } else if let Some(mut p) = paused.pop_front() {
+                let Some((snap, tier)) = engine.kv.reload_paused(p.kv) else {
+                    eprintln!("退避した KV の復元に失敗したためストリームを終了");
+                    finalize_session(engine, p.sess, "stop");
+                    continue;
+                };
+                let si = pick_free_slot(engine, &active, &p.tokens);
+                engine.evict_slot(si);
+                let keep = engine.cached[si].iter().zip(&snap.tokens).take_while(|(a, b)| a == b).count();
+                engine.gpu.load_kv_stream(si, None, &snap, keep);
+                if engine.draft_owner.is_some_and(|(o, _)| o == si) {
+                    engine.draft_owner = None;
+                }
+                engine.cached[si] = p.tokens;
+                p.sess.si = si;
+                p.sess.tokens_since_resume = 0;
+                eprintln!("[slot {si}] 再開 (pos {}, {tier} から復元)", engine.cached[si].len());
+                active.push(p.sess);
+            } else {
+                break;
+            }
+        }
+
+        if active.is_empty() {
+            continue;
+        }
+
+        // Prefill 中のストリームがあれば 1 チャンクだけ進める (他ストリームの decode と交互に回す)
+        if let Some(pidx) = active.iter().position(|s| matches!(s.phase, Phase::Prefill { .. })) {
+            let si = active[pidx].si;
+            let done = engine.cached[si].len();
+            let step = engine.gpu.prefill_chunk();
+            let (end, is_final, save_head) = match &active[pidx].phase {
+                Phase::Prefill { prompt, head, head_saved, .. } => {
+                    if !*head_saved && *head > done {
+                        let e = (*head).min(done + step);
+                        (e, false, e == *head)
+                    } else {
+                        let e = prompt.len().min(done + step);
+                        (e, e == prompt.len(), false)
+                    }
+                }
+                Phase::Decode { .. } => unreachable!(),
+            };
+            let sync_draft = active.len() == 1 && paused.is_empty() && engine.draft.is_some() && engine.draft_owner == Some((si, done));
+            let logits = {
+                let prompt = match &active[pidx].phase {
+                    Phase::Prefill { prompt, .. } => prompt,
+                    Phase::Decode { .. } => unreachable!(),
+                };
+                let draft = &mut engine.draft;
+                engine.gpu.prefill_stream_chunk(si, &prompt[done..end], is_final, |g, n| {
+                    if sync_draft && let Some(d) = draft {
+                        d.add_ctx(g, n);
+                    }
+                })
+            };
+            let prompt_slice = match &active[pidx].phase {
+                Phase::Prefill { prompt, .. } => prompt[done..end].to_vec(),
+                Phase::Decode { .. } => unreachable!(),
+            };
+            engine.cached[si].extend_from_slice(&prompt_slice);
+            if sync_draft {
+                engine.draft_owner = Some((si, end));
+            } else if engine.draft_owner.is_some_and(|(o, _)| o == si) {
+                engine.draft_owner = None;
+            }
+            if save_head {
+                let head_toks = engine.cached[si].clone();
+                engine.remember_stream(si, &head_toks, true);
+                if let Phase::Prefill { head_saved, .. } = &mut active[pidx].phase {
+                    *head_saved = true;
+                }
+            }
+            if is_final {
+                let mut logits = logits.unwrap();
+                if let Some(allowed) = &active[pidx].params.first_tokens {
+                    mask_logits(&mut logits, allowed);
+                }
+                let t_prefill = match &active[pidx].phase {
+                    Phase::Prefill { t0, .. } => t0.elapsed().as_secs_f64(),
+                    Phase::Decode { .. } => 0.0,
+                };
+                active[pidx].t_prefill = t_prefill;
+                let full_prompt = engine.cached[si].clone();
+                engine.remember_stream(si, &full_prompt, false);
+                let next = active[pidx].sample(&logits);
+                active[pidx].phase = Phase::Decode { next, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 };
+            }
+            if !active.iter().any(|s| matches!(s.phase, Phase::Decode { .. })) {
+                continue;
+            }
+        }
+
+        // 1 本だけ稼働中で下書きモデルが同期済みなら、従来どおり投機的デコードを 1 ステップ進める
+        if active.len() == 1
+            && matches!(active[0].phase, Phase::Decode { .. })
+            && engine.draft.is_some()
+            && engine.draft_owner == Some((active[0].si, engine.gpu.stream_pos(active[0].si)))
+        {
+            let si = active[0].si;
+            let pos = engine.gpu.stream_pos(si);
+            let done_reason = {
+                let sess = &mut active[0];
+                let next = match sess.phase {
+                    Phase::Decode { next, .. } => next,
+                    Phase::Prefill { .. } => unreachable!(),
+                };
+                if sess.n_gen >= sess.params.max_tokens || pos >= max_ctx {
+                    Some("length")
+                } else if next == engine.sp.end_sampling {
+                    sess.n_gen += 1;
+                    Some("stop")
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = done_reason {
+                let sess = active.remove(0);
+                finalize_session(engine, sess, reason);
+                continue;
+            }
+            let (next, room, greedy) = {
+                let sess = &active[0];
+                let next = match sess.phase {
+                    Phase::Decode { next, .. } => next,
+                    Phase::Prefill { .. } => unreachable!(),
+                };
+                let room = (sess.params.max_tokens - sess.n_gen).min(max_ctx - pos).min(SPEC_T);
+                (next, room, sess.greedy)
+            };
+            let mut chunk = vec![next];
+            let tm = Instant::now();
+            if let Some(d) = engine.draft.as_mut() {
+                chunk.extend(d.draft(&engine.gpu, next, room - 1));
+            }
+            let dt_draft = tm.elapsed().as_secs_f64();
+            let tm = Instant::now();
+            let amax = engine.gpu.verify_stream(si, &chunk);
+            let mut a = 0;
+            let pick_next = loop {
+                a += 1;
+                let pick = if greedy { amax[a - 1] } else { active[0].sample(&engine.gpu.verify_logits(a - 1)) };
+                if a == chunk.len() || pick != chunk[a] || chunk[a - 1] == engine.sp.end_sampling {
+                    break pick;
+                }
+            };
+            let dt_verify = tm.elapsed().as_secs_f64();
+            engine.gpu.rewind_stream(si, a, chunk.len());
+            if let Some(d) = engine.draft.as_mut() {
+                d.add_ctx(&engine.gpu, a);
+            }
+            engine.draft_owner = Some((si, engine.gpu.stream_pos(si)));
+            engine.cached[si].extend_from_slice(&chunk[..a]);
+            let mut stopped = false;
+            {
+                let sess = &mut active[0];
+                if let Phase::Decode { next, steps, t_draft, t_verify, .. } = &mut sess.phase {
+                    *next = pick_next;
+                    *steps += 1;
+                    *t_draft += dt_draft;
+                    *t_verify += dt_verify;
+                }
+                let forced = sess.forced.as_deref();
+                for &t in &chunk[..a] {
+                    sess.n_gen += 1;
+                    sess.tokens_since_resume += 1;
+                    if t == engine.sp.end_sampling || !engine.emit(t, &mut sess.out, &mut |p| sess.sink.emit_piece(p, forced)) {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                let sess = active.remove(0);
+                finalize_session(engine, sess, "stop");
+            }
+            continue;
+        }
+
+        // 通常デコード (複数ストリーム同時バッチ、または下書きなしの単一ストリーム)
+        let mut finished: Vec<(usize, &'static str)> = Vec::new();
+        let mut to_step: Vec<(usize, usize, u32)> = Vec::new();
+        for (idx, sess) in active.iter_mut().enumerate() {
+            let tok = match sess.phase {
+                Phase::Decode { next, .. } => next,
+                Phase::Prefill { .. } => continue,
+            };
+            if sess.n_gen >= sess.params.max_tokens || engine.gpu.stream_pos(sess.si) >= max_ctx {
+                finished.push((idx, "length"));
+                continue;
+            }
+            sess.n_gen += 1;
+            sess.tokens_since_resume += 1;
+            let forced = sess.forced.as_deref();
+            if tok == engine.sp.end_sampling || !engine.emit(tok, &mut sess.out, &mut |p| sess.sink.emit_piece(p, forced)) {
+                finished.push((idx, "stop"));
+                continue;
+            }
+            if sess.n_gen >= sess.params.max_tokens || engine.gpu.stream_pos(sess.si) >= max_ctx {
+                finished.push((idx, "length"));
+                continue;
+            }
+            to_step.push((idx, sess.si, tok));
+        }
+
+        if to_step.len() == 1 {
+            let (idx, si, tok) = to_step[0];
+            let next = if active[idx].greedy {
+                engine.gpu.forward_greedy_stream(si, tok)
+            } else {
+                let logits = engine.gpu.forward_stream(si, tok);
+                active[idx].sample(&logits)
+            };
+            engine.cached[si].push(tok);
+            if engine.draft_owner.is_some_and(|(o, _)| o == si) {
+                engine.draft_owner = None;
+            }
+            active[idx].set_next(next);
+        } else if to_step.len() >= 2 {
+            let items: Vec<(usize, u32)> = to_step.iter().map(|&(_, si, tok)| (si, tok)).collect();
+            let amax = engine.gpu.batch_step(&items);
+            engine.draft_owner = None;
+            for (row, &(idx, si, tok)) in to_step.iter().enumerate() {
+                engine.cached[si].push(tok);
+                let next = if active[idx].greedy {
+                    amax[row]
+                } else {
+                    let logits = engine.gpu.verify_logits(row);
+                    active[idx].sample(&logits)
+                };
+                active[idx].set_next(next);
+            }
+        }
+
+        for (idx, reason) in finished.into_iter().rev() {
+            let sess = active.remove(idx);
+            finalize_session(engine, sess, reason);
+        }
     }
 }
 

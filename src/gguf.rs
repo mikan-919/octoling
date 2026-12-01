@@ -316,19 +316,85 @@ pub(crate) fn gpu_supported(ty: u32) -> bool {
 }
 
 /// CUDA の dequant カーネルが読む格子表。gpu.cu の GG_* オフセットと同じ順で並べる。
-/// 合計 33,936 バイトで、すべて 16 バイト境界から始まる。
+/// IQ2* (値 {8,25,43}) と IQ1_S (値 {-1,0,1}) は __byte_perm 用に 4 ビット選択子へ圧縮する。
+/// 合計 19,088 バイトで、すべて 16 バイト境界から始まる。
 pub(crate) fn gpu_tables() -> Vec<u8> {
-    let mut v = Vec::with_capacity(34_000);
-    v.extend_from_slice(as_bytes(&KSIGNS_IQ2XS));
-    v.extend_from_slice(as_bytes(&IQ2XXS_GRID));
-    v.extend_from_slice(as_bytes(&IQ2XS_GRID));
-    v.extend_from_slice(as_bytes(&IQ2S_GRID));
-    v.extend_from_slice(as_bytes(&IQ3XXS_GRID));
-    v.extend_from_slice(as_bytes(&IQ3S_GRID));
-    v.extend_from_slice(as_bytes(&IQ1S_GRID));
-    v.extend_from_slice(as_bytes(&KVALUES_IQ4NL));
-    assert_eq!(v.len(), 33_936);
+    let pack_iq2 = |grid: &[u64]| -> Vec<u32> {
+        grid.iter()
+            .map(|&g| {
+                g.to_le_bytes()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(j, b)| {
+                        let s = match b {
+                            8 => 0u32,
+                            25 => 1,
+                            43 => 2,
+                            _ => unreachable!("unexpected IQ2 grid value {b}"),
+                        };
+                        s << (4 * j)
+                    })
+                    .sum::<u32>()
+            })
+            .collect()
+    };
+    let ksigns_p: Vec<u32> = KSIGNS_IQ2XS.iter().map(|&s| (0..8).filter(|&j| (s >> j) & 1 != 0).map(|j| 4u32 << (4 * j)).sum::<u32>()).collect();
+    let iq1_p: Vec<u32> = IQ1S_GRID
+        .iter()
+        .map(|&g| {
+            g.to_le_bytes()
+                .into_iter()
+                .enumerate()
+                .map(|(j, b)| {
+                    let s = match b as i8 {
+                        -1 => 0u32,
+                        0 => 1,
+                        1 => 2,
+                        v => unreachable!("unexpected IQ1S grid value {v}"),
+                    };
+                    s << (4 * j)
+                })
+                .sum::<u32>()
+        })
+        .collect();
+    let mut v = Vec::with_capacity(19_200);
+    v.extend_from_slice(as_bytes(&pack_iq2(&IQ2XXS_GRID))); // 0..1024
+    v.extend_from_slice(as_bytes(&ksigns_p)); // 1024..1536
+    v.extend_from_slice(as_bytes(&pack_iq2(&IQ2XS_GRID))); // 1536..3584
+    v.extend_from_slice(as_bytes(&pack_iq2(&IQ2S_GRID))); // 3584..7680
+    v.extend_from_slice(as_bytes(&iq1_p)); // 7680..15872
+    v.extend_from_slice(as_bytes(&KSIGNS_IQ2XS)); // 15872..16000
+    v.extend_from_slice(as_bytes(&IQ3XXS_GRID)); // 16000..17024
+    v.extend_from_slice(as_bytes(&IQ3S_GRID)); // 17024..19072
+    v.extend_from_slice(as_bytes(&KVALUES_IQ4NL)); // 19072..19088
+    assert_eq!(v.len(), 19_088);
     v
+}
+
+/// IQ4_NL (20) を expert ごとの planar 配置 `[qs[rows][nb*16] | d[rows][nb]]` に並べ替える。
+pub(crate) fn repack_planar(raw: &[u8], ty: u32, rows: usize, cols: usize) -> Vec<u8> {
+    assert_eq!(ty, 20);
+    let nb = cols / 32;
+    let row_bytes = nb * 18;
+    let exp_bytes = rows * row_bytes;
+    assert_eq!(raw.len() % exp_bytes, 0);
+    let mut dst = vec![0u8; raw.len()];
+    crate::pool::chunks_mut(&mut dst, exp_bytes, |ei, out| {
+        let src = &raw[ei * exp_bytes..(ei + 1) * exp_bytes];
+        let (qs_plane, d_plane) = out.split_at_mut(rows * nb * 16);
+        for r in 0..rows {
+            for b in 0..nb {
+                let blk = &src[r * row_bytes + b * 18..][..18];
+                d_plane[(r * nb + b) * 2..][..2].copy_from_slice(&blk[0..2]);
+                let dst_q = &mut qs_plane[(r * nb + b) * 16..][..16];
+                for m in 0..8 {
+                    dst_q[m] = (blk[2 + 2 * m] & 0xf) | ((blk[2 + 2 * m + 1] & 0xf) << 4);
+                    dst_q[8 + m] = (blk[2 + 2 * m] >> 4) | (blk[2 + 2 * m + 1] & 0xf0);
+                }
+            }
+        }
+    });
+    dst
 }
 
 /// 任意の型の配列をバイト列として読む
@@ -442,7 +508,7 @@ fn grid_u32(table: &[u32], idx: usize, j: usize) -> u8 {
 }
 
 /// 1 行 (ne0 要素) のブロックを f32 に展開する。
-fn decode_row(ty: u32, raw: &[u8], out: &mut [f32], name: &str) {
+pub(crate) fn decode_row(ty: u32, raw: &[u8], out: &mut [f32], name: &str) {
     match ty {
         0 => out.iter_mut().zip(raw.as_chunks::<4>().0).for_each(|(o, b)| *o = f32::from_le_bytes(*b)),
         30 => out.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(o, b)| *o = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)),
@@ -4838,21 +4904,28 @@ mod tests {
         assert!(r.is_err());
     }
 
-    const GG_KSIGNS: usize = 0;
-    const GG_IQ2XXS: usize = 128;
-    const GG_IQ2XS: usize = 2176;
-    const GG_IQ2S: usize = 6272;
-    const GG_IQ3XXS: usize = 14464;
-    const GG_IQ3S: usize = 15488;
-    const GG_IQ1S: usize = 17536;
-    const GG_IQ4NL: usize = 33920;
-
-    fn tab_u64(tab: &[u8], off: usize, idx: usize) -> u64 {
-        u64::from_le_bytes(tab[off + idx * 8..][..8].try_into().unwrap())
-    }
+    const GG_IQ2XXS: usize = 0;
+    const GG_KSIGNS_P: usize = 1024;
+    const GG_IQ2XS: usize = 1536;
+    const GG_IQ2S: usize = 3584;
+    const GG_IQ1S: usize = 7680;
+    const GG_KSIGNS: usize = 15872;
+    const GG_IQ3XXS: usize = 16000;
+    const GG_IQ3S: usize = 17024;
+    const GG_IQ4NL: usize = 19072;
 
     fn tab_u32(tab: &[u8], off: usize, idx: usize) -> u32 {
         u32::from_le_bytes(tab[off + idx * 4..][..4].try_into().unwrap())
+    }
+
+    fn tab_iq1(tab: &[u8], idx: usize) -> [i8; 8] {
+        let p = tab_u32(tab, GG_IQ1S, idx);
+        std::array::from_fn(|j| [-1i8, 0, 1][((p >> (4 * j)) & 3) as usize])
+    }
+
+    fn tab_iq2(tab: &[u8], off: usize, idx: usize) -> [u8; 8] {
+        let p = tab_u32(tab, off, idx);
+        std::array::from_fn(|j| [8u8, 25, 43][((p >> (4 * j)) & 3) as usize])
     }
 
     /// CUDA の lane_dequant8 と同じ並び。レーン i (0..31) が 256 要素中 [8i, 8i+8) を返す。
@@ -4860,6 +4933,7 @@ mod tests {
         let u16at = |o: usize| u16::from_le_bytes([p[o], p[o + 1]]);
         let u32at = |o: usize| u32::from_le_bytes(p[o..][..4].try_into().unwrap());
         let sign = |s: u8, j: usize| if s & (1 << j) != 0 { -1.0 } else { 1.0 };
+        let sign_p = |sidx: usize, j: usize| if (tab_u32(tab, GG_KSIGNS_P, sidx) >> (4 * j + 2)) & 1 != 0 { -1.0 } else { 1.0 };
         match ty {
             19 => {
                 let d = f16(u16at(0));
@@ -4867,8 +4941,8 @@ mod tests {
                 let dl = d * (2.0 * ((qh >> 12) & 7) as f32 + 1.0);
                 let delta = if qh & 0x8000 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
                 let idx = p[2 + 4 * (i / 4) + i % 4] as usize | ((((qh >> (3 * (i % 4))) & 7) as usize) << 8);
-                let g = tab_u64(tab, GG_IQ1S, idx).to_le_bytes();
-                std::array::from_fn(|j| dl * (g[j] as i8 as f32 + delta))
+                let g = tab_iq1(tab, idx);
+                std::array::from_fn(|j| dl * (g[j] as f32 + delta))
             }
             29 => {
                 let s = |k: usize| u16::from_le_bytes([p[48 + 2 * k], p[49 + 2 * k]]);
@@ -4914,8 +4988,8 @@ mod tests {
                         }
                     }
                 };
-                let g = tab_u64(tab, GG_IQ1S, idx).to_le_bytes();
-                std::array::from_fn(|j| dl * (g[j] as i8 as f32 + delta))
+                let g = tab_iq1(tab, idx);
+                std::array::from_fn(|j| dl * (g[j] as f32 + delta))
             }
             16 => {
                 let d = f16(u16at(0));
@@ -4923,9 +4997,9 @@ mod tests {
                 let (a0, a1) = (u32at(2 + 8 * ib), u32at(6 + 8 * ib));
                 let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
                 let aux: Vec<u8> = a0.to_le_bytes().into_iter().chain(a1.to_le_bytes()).collect();
-                let g = tab_u64(tab, GG_IQ2XXS, aux[l] as usize).to_le_bytes();
-                let s = tab[GG_KSIGNS + ((a1 >> (7 * l)) & 127) as usize];
-                std::array::from_fn(|j| db * g[j] as f32 * sign(s, j))
+                let g = tab_iq2(tab, GG_IQ2XXS, aux[l] as usize);
+                let sidx = ((a1 >> (7 * l)) & 127) as usize;
+                std::array::from_fn(|j| db * g[j] as f32 * sign_p(sidx, j))
             }
             17 => {
                 let d = f16(u16at(0));
@@ -4933,9 +5007,9 @@ mod tests {
                 let sc = p[66 + ib];
                 let db = d * (0.5 + (if l < 2 { sc & 0xf } else { sc >> 4 }) as f32) * 0.25;
                 let v = u16at(2 + 2 * (4 * ib + l));
-                let g = tab_u64(tab, GG_IQ2XS, (v & 511) as usize).to_le_bytes();
-                let s = tab[GG_KSIGNS + (v >> 9) as usize];
-                std::array::from_fn(|j| db * g[j] as f32 * sign(s, j))
+                let g = tab_iq2(tab, GG_IQ2XS, (v & 511) as usize);
+                let sidx = (v >> 9) as usize;
+                std::array::from_fn(|j| db * g[j] as f32 * sign_p(sidx, j))
             }
             22 => {
                 let d = f16(u16at(0));
@@ -4943,7 +5017,7 @@ mod tests {
                 let sc = p[74 + ib];
                 let db = d * (0.5 + (if l < 2 { sc & 0xf } else { sc >> 4 }) as f32) * 0.25;
                 let idx = p[2 + 4 * ib + l] as usize | ((p[66 + ib] as usize) << (8 - 2 * l) & 0x300);
-                let g = tab_u64(tab, GG_IQ2S, idx).to_le_bytes();
+                let g = tab_iq2(tab, GG_IQ2S, idx);
                 let s = p[2 + 32 + 4 * ib + l];
                 std::array::from_fn(|j| db * g[j] as f32 * sign(s, j))
             }
@@ -5128,6 +5202,45 @@ mod tests {
             let lim = if matches!(ty, 42 | 20) { n } else { n / 256 * 256 };
             let want: f32 = w[..lim].iter().zip(&x[..lim]).map(|(a, b)| a * b).sum();
             assert!((got - want).abs() <= want.abs().max(1.0) * 1e-4, "ty {ty}: {got} != {want}");
+        }
+    }
+
+    #[test]
+    fn repack_planar_matches_decode() {
+        let mut seed = 0x1357_2468u64;
+        let mut rand = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        let (exps, rows, cols) = (2usize, 4usize, 128usize);
+        for ty in [20u32] {
+            let blk_elems = 32;
+            let nb = cols / blk_elems;
+            let row_bytes = nb * 18;
+            let exp_bytes = rows * row_bytes;
+            let mut raw: Vec<u8> = (0..exps * exp_bytes).map(|_| rand()).collect();
+            for b in raw.chunks_mut(18) {
+                b[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // f16 1.0
+            }
+            let planar = repack_planar(&raw, ty, rows, cols);
+            for e in 0..exps {
+                let w_exp = &planar[e * exp_bytes..];
+                let (qs_plane, d_plane) = w_exp.split_at(rows * nb * 16);
+                for r in 0..rows {
+                    let mut want = vec![0f32; cols];
+                    decode_row(ty, &raw[e * exp_bytes + r * row_bytes..][..row_bytes], &mut want, "planar_test");
+                    let qs = &qs_plane[r * nb * 16..];
+                    let ds = &d_plane[r * nb * 2..];
+                    for k in (0..cols).step_by(8) {
+                        let d = f16(u16::from_le_bytes([ds[(k / blk_elems) * 2], ds[(k / blk_elems) * 2 + 1]]));
+                        let w = u32::from_le_bytes(qs[(k / 8) * 4..][..4].try_into().unwrap());
+                        let got: [i8; 8] = core::array::from_fn(|j| KVALUES_IQ4NL[((w >> (4 * j)) & 15) as usize]);
+                        for j in 0..8 {
+                            assert_eq!(got[j] as f32 * d, want[k + j], "ty {ty} e {e} r {r} k {k} j {j}");
+                        }
+                    }
+                }
+            }
         }
     }
 }

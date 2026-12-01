@@ -7,7 +7,7 @@ use std::time::Instant;
 
 const USAGE: &str = "使い方:
   octoling serve <重みのディレクトリ> [待ち受けアドレス (既定 127.0.0.1:8080)]
-      OpenAI 互換の API (POST /v1/chat/completions, GET /v1/models)
+      OpenAI 互換の API (POST /v1/chat/completions, GET /v1/models)。同時ストリーム数は OCTO_STREAMS (既定 4、最大 8)、KV オフロードは OCTO_KV_GB / OCTO_KV_DISK_GB / OCTO_KV_DIR / OCTO_SWAP_TOKENS で調整できる
   octoling chat <重みのディレクトリ> <メッセージ> [reasoning_effort (既定 high)]
       1回だけ質問し、答えを流して表示する。思考は灰色で出す
   octoling bench <重みのディレクトリ> <トークンID,トークンID,...> [生成するトークン数]
@@ -25,7 +25,7 @@ fn main() {
     let model = Model::open(dir);
     match args[1].as_str() {
         "serve" => {
-            let mut engine = Engine::new(Gpu::new(model, n_ctx()), dir);
+            let mut engine = Engine::new(Gpu::new_streams(model, n_ctx(), n_streams()), dir);
             serve(&mut engine, args.get(3).map_or("127.0.0.1:8080", String::as_str)).expect("待ち受けできない");
         }
         "chat" if args.len() >= 4 => {
@@ -140,4 +140,9 @@ fn report(t: u32, logits: &[f32], ms: f64) {
 /// 文脈長の上限。OCTO_CTX で変えられる。VRAM_CTX (8192) より長くても、VRAM に余裕があれば global 層の KV は GPU に置く
 fn n_ctx() -> usize {
     std::env::var("OCTO_CTX").ok().map_or(octoling::gpu::VRAM_CTX, |s| s.parse().expect("OCTO_CTX は数"))
+}
+
+/// serve の同時ストリーム数の上限。OCTO_STREAMS で変えられる (既定 4、最大 SPEC_T = 8)
+fn n_streams() -> usize {
+    std::env::var("OCTO_STREAMS").ok().map_or(4, |s| s.parse().expect("OCTO_STREAMS は数"))
 }

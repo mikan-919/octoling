@@ -247,10 +247,12 @@ octoling bench <重みのディレクトリ> <トークンID,トークンID,...>
 ```text
 GPU に 11.47 GB 載せた (expert の枠 118 個、global 層の KV は f16)。残り 4.15 GB
 下書きモデル (DFlash2) に 0.65 GB 載せた。残り 2.95 GB
-http://127.0.0.1:8080/v1 で待ち受け中 (POST /v1/chat/completions, GET /v1/models)
+http://127.0.0.1:8080/ でチャットの画面、http://127.0.0.1:8080/v1 で API を待ち受け中 (POST /v1/chat/completions, GET /v1/models)
 ```
 
-エンドポイントは `GET /v1/models` と `POST /v1/chat/completions` の2つです。モデルの ID は `inkling-2-mini` です。
+ブラウザで `http://127.0.0.1:8080/` を開くと、チャットの画面を使えます。答えを流して表示し、思考は折りたためる欄に出します。思考の量・temperature・システムプロンプトなどは「設定」で変えられ、会話はブラウザ（localStorage）に保存します。画面は `src/chat.html` を実行ファイルに埋め込んだもので、外部のファイルは読みません。
+
+API のエンドポイントは `GET /v1/models` と `POST /v1/chat/completions` の2つです。モデルの ID は `inkling-2-mini` です。
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions \
@@ -367,6 +369,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 |---|---|
 | `src/main.rs` | コマンドの入口 |
 | `src/serve.rs` | チャットのテンプレート、サンプリング、ツール呼び出しの解釈、HTTP サーバー |
+| `src/chat.html` | serve が `GET /` で返すチャットの画面 |
 | `src/gpu.rs`・`src/gpu.cu` | GPU の順伝播と CUDA のカーネル |
 | `src/gpu/draft.rs` | 下書きモデル DSpark |
 | `src/gpu/dflash2.rs` | 下書きモデル DFlash2 |

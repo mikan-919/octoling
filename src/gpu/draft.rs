@@ -169,7 +169,7 @@ impl DSpark {
         }
         let hb = up.bytes(as_bytes(&bfv("markov_head.hidden_out.bias", &[D])));
         let fold_b = up.zeros(201024 * 4);
-        g.logits(hb, fold_b, 1);
+        g.logits(hb, fold_b, 1, 0);
         g.stream.synchronize().unwrap();
 
         let rnn = get("markov_head.rnn_proj.weight", &[768, 5120]);
@@ -260,7 +260,7 @@ impl DSpark {
                 k!(g, "tapmix", (m * D).div_ceil(256), 256, 0; taps + f4(c0 * D), (cap * D) as i32, a[0], a[1], a[2], a[3], m as i32, self.mix);
                 Self::rms(g, self.mix, l.dflare, self.mix, m);
                 self.mv(g, &l.kvc, self.mix, self.kv, m);
-                k!(g, "dr_ctx_store", (8, m), 128, 0; self.kv, l.knc, (self.ctx_end + c0) as i32, l.ring as i32, l.kc, l.vc, THETA);
+                k!(g, "dr_ctx_store", (8, m), 128, 0; self.kv, l.knc, (self.ctx_end + c0) as i32, l.ring as i32, l.kc, l.vc, THETA, 0u64);
             }
         }
         for j in 0..4 {
@@ -293,7 +293,7 @@ impl DSpark {
             let lo = p.saturating_sub(l.win);
             let ns = (p - lo + B).div_ceil(DR_SPLIT);
             k!(g, "dr_attn", (8, ns), 128, 0; self.qkv, l.kc, l.vc, l.ring as i32, lo as i32, p as i32, self.part);
-            k!(g, "dr_fin", (24, B), 128, 0; self.part, ns as i32, self.att, 3i32);
+            k!(g, "dr_fin", (24, B), 128, 0; self.part, ns as i32, self.att, 3i32, 0u64);
             self.mv(g, &l.wo, self.att, self.o, B);
             k!(g, "add", (B * D).div_ceil(256), 256, 0; self.x, self.o, self.x, (B * D) as i32);
             Self::rms(g, self.x, l.ffn_norm, self.h, B);
@@ -304,7 +304,7 @@ impl DSpark {
         }
         Self::rms(g, self.x, self.norm, self.hidden, B);
         // 行 0 の logits は使わない
-        g.logits(self.hidden + f4(D), self.base + f4(201024), B - 1);
+        g.logits(self.hidden + f4(D), self.base + f4(201024), B - 1, 0);
         let a = self.alpha[3];
         k!(g, "tapmix", D.div_ceil(256), 256, 0; self.anchor, D as i32, a[0], a[1], a[2], a[3], 1i32, self.frnn);
         Self::rms(g, self.frnn, self.markov_norm, self.frnn, 1);
