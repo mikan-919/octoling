@@ -3895,7 +3895,8 @@ template <unsigned TY> __device__ __forceinline__ void moe_down_gg_t(const u8* w
 
 // (GGUF) 選ばれた8 expert の gate/up を計算して SITU をかける。1ワープが UP_ROWS 行を受け持つ
 // x を quant_q8 で int8 にしたもの (xq, xs) も受け取り、格子の値が整数の形式は int8 の内積 (dp4a) で掛ける
-extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* ids, const float* x,
+// 指定しないとレジスタを 163 個使い、SM に 1 ブロック (8 ワープ) しか載らず読み込みの待ちを隠せない。2 ブロックにすると 128 個に収まる
+extern "C" __global__ void __launch_bounds__(256, 2) moe_up_gg(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* ids, const float* x,
                                      const signed char* xq, const float* xs, float* act, int T) {
     __shared__ __align__(16) u8 st[GG_SMEM];
 #define UP(TY) moe_up_gg_t<TY>(st, w13, tab, row13, ids, x, xq, xs, act, T)
@@ -3904,7 +3905,8 @@ extern "C" __global__ void moe_up_gg(const u8* w13, const u8* tab, unsigned ty13
 }
 
 // (GGUF) down 射影と8 expert の重み付き和。1ワープがトークン t の1行を受け持つ
-extern "C" __global__ void moe_down_gg(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* ids, const float* wts, const float* act, float* y, int T) {
+// SM に 5 ブロック載るようにレジスタを 48 個に抑える (6 ブロックではローカルメモリへの退避が増えて遅い)
+extern "C" __global__ void __launch_bounds__(256, 5) moe_down_gg(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* ids, const float* wts, const float* act, float* y, int T) {
 #define DOWN(TY) moe_down_gg_t<TY>(w2, tab, row2, ids, wts, act, y, T)
     GG_DISPATCH(ty2, DOWN)
 #undef DOWN
@@ -3919,7 +3921,8 @@ __device__ __forceinline__ float gg_dot8(const float* v, const float* x) {
 // (GGUF, 検証と prefill) 同じ expert を選んだトークンで dequant を再利用する。ブロックが expert e の 8 * UP_ROWS 行を受け持ち、
 // order[off[e]..off[e+1]] の割り当てを UPS_CAP 個ずつ処理する。各組の int8 の活性を shared memory に写してから、
 // 各ワープが UP_ROWS 行を dequant して組の全員に掛ける (行ごとに活性を L2 から読み直さない)。格子表と int8 の扱いは moe_up_gg と同じ
-#define UPS_CAP 8
+// 6 なら shared memory が 31 KB で、SM に 3 ブロック載る (8 では 36 KB で 2 ブロック)
+#define UPS_CAP 6
 template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st, signed char* xsm, float* ssm, const u8* w13, const u8* tab, int row13,
                                                               const int* order, const int* off, const float* x, const signed char* xq, const float* xs, float* act) {
     constexpr int LO = gg_lo(TY), HI = gg_hi(TY), GB = gg_group_bytes(TY), CAP = UPS_CAP;
@@ -3990,7 +3993,8 @@ template <unsigned TY> __device__ __forceinline__ void moe_up_gg_sorted_t(u8* st
 }
 
 // グリッドは (FF / (8 * UP_ROWS), N_EXP)、256 スレッド
-extern "C" __global__ void moe_up_gg_sorted(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* order, const int* off,
+// レジスタを 80 個に抑えて SM に 3 ブロック載せる
+extern "C" __global__ void __launch_bounds__(256, 3) moe_up_gg_sorted(const u8* w13, const u8* tab, unsigned ty13, int row13, const int* order, const int* off,
                                             const float* x, const signed char* xq, const float* xs, float* act) {
     __shared__ __align__(16) u8 st[GG_SMEM];
     __shared__ __align__(16) signed char xsm[UPS_CAP * D];
@@ -4037,7 +4041,8 @@ template <unsigned TY> __device__ __forceinline__ void moe_down_gg_sorted_t(cons
 }
 
 // グリッドは (D / 4, N_EXP)、128 スレッド
-extern "C" __global__ void moe_down_gg_sorted(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* order, const int* off, const float* act, float* yd) {
+// レジスタを 64 個に抑えて SM に 8 ブロック載せる (指定しないと 79 個で 6 ブロック)
+extern "C" __global__ void __launch_bounds__(128, 8) moe_down_gg_sorted(const u8* w2, const u8* tab, unsigned ty2, int row2, const int* order, const int* off, const float* act, float* yd) {
 #define DOWNS(TY) moe_down_gg_sorted_t<TY>(w2, tab, row2, order, off, act, yd)
     GG_DISPATCH(ty2, DOWNS)
 #undef DOWNS
