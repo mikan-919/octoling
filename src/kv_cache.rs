@@ -2,8 +2,8 @@
 //! アクティブストリーム退避 (Preemption) 用の RAM / SSD オフロード。
 //!
 //! - Tier 1 (VRAM): `Gpu` が保持する `n_streams` 本のライブスロット
-//! - Tier 2 (RAM): LRU キャッシュ (`OCTO_KV_GB`、既定 4.0 GB)。追い出されたエントリは非同期に SSD へ退避する
-//! - Tier 3 (SSD): モデル・KV レイアウト署名付きの永続キャッシュ (`OCTO_KV_DIR`, `OCTO_KV_DISK_GB`、既定 16.0 GB)
+//! - Tier 2 (RAM): LRU キャッシュ (`OCTO_KV_GB`、既定 4.0 GB)。SSD キャッシュ有効時は追い出されたエントリを非同期に SSD へ退避する
+//! - Tier 3 (SSD): モデル・KV レイアウト署名付きの永続キャッシュ (既定無効。`OCTO_KV_DISK_GB` > 0 または `OCTO_KV_DIR` 指定で有効化)
 
 use crate::gpu::KvSnap;
 use std::fs::{self, File};
@@ -109,10 +109,13 @@ pub struct KvStore {
 }
 
 impl KvStore {
-    /// 環境変数 (`OCTO_KV_GB`, `OCTO_KV_DISK_GB`, `OCTO_KV_DIR`) から設定を読んで構築する
+    /// 環境変数 (`OCTO_KV_GB`, `OCTO_KV_DISK_GB`, `OCTO_KV_DIR`) から設定を読んで構築する。
+    /// SSD キャッシュは既定で無効 (`OCTO_KV_DISK_GB > 0` または `OCTO_KV_DIR` 指定で有効化)
     pub fn from_env(sig: u64) -> Self {
         let ram_gb = std::env::var("OCTO_KV_GB").ok().map_or(4.0, |s| s.parse::<f64>().expect("OCTO_KV_GB は数"));
-        let disk_gb = std::env::var("OCTO_KV_DISK_GB").ok().map_or(16.0, |s| s.parse::<f64>().expect("OCTO_KV_DISK_GB は数"));
+        let has_dir = std::env::var("OCTO_KV_DIR").is_ok_and(|s| !s.trim().is_empty());
+        let default_disk = if has_dir { 16.0 } else { 0.0 };
+        let disk_gb = std::env::var("OCTO_KV_DISK_GB").ok().map_or(default_disk, |s| s.parse::<f64>().expect("OCTO_KV_DISK_GB は数"));
         let ram_max = (ram_gb.max(0.0) * 1e9) as usize;
         let disk_max = (disk_gb.max(0.0) * 1e9) as usize;
         let dir = (disk_max > 0).then(default_disk_dir);

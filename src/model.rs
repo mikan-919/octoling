@@ -709,7 +709,7 @@ impl Model {
                 e.s13,
                 ex * 2 * FF + r0,
                 D,
-                &lists[ex],
+                lists[ex].as_slice(),
                 |a| &xs[a / TOP_K * D..][..D],
                 |a, r, v| {
                     // SAFETY: (expert, 行) ごとに書く場所は重ならない
@@ -736,7 +736,7 @@ impl Model {
                 e.s2,
                 ex * D + r0,
                 FF,
-                &lists[ex],
+                lists[ex].as_slice(),
                 |a| &act[a * FF..][..FF],
                 |a, r, v| {
                     // SAFETY: 同上

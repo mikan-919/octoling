@@ -1,24 +1,27 @@
-//! 待機中もスピンし続けるスレッドプール。1トークンで約1000回並列処理を呼ぶので、
-//! rayon のようにスレッドを眠らせて起こすと、その往復が計算時間より長くなる。
-//! ponytail: 待機中も全スレッドが CPU を使い続ける。常駐サーバーにするなら一定時間後に眠らせる。
-
-use std::sync::LazyLock;
+//! 待機中にワーカーが condvar で寝るスレッドプール。1トークンに約1000回の並列処理を呼ぶので、
+//! 寝らせて起こす往復が計算時間より長くなってまで、ジョブ駆動時には全ワーカーを起こす。
+//!
+//! 常駐サーバー向けに、待機時にワーカーは condvar で寝る。
+//! ジョブ開始時に全ワーカーを起こし、処理を終えたら寝る。
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
-
 struct Job {
     f: *const (dyn Fn(usize) + Sync),
     n: usize,
     next: AtomicUsize,
     done: AtomicUsize,
 }
+use std::sync::{Condvar, LazyLock, Mutex};
 
 struct Shared {
     job: AtomicPtr<Job>,
     epoch: AtomicUsize,
     active: AtomicUsize,
+    gate: Mutex<()>,
+    wake: Condvar,
 }
 
-static SHARED: Shared = Shared { job: AtomicPtr::new(std::ptr::null_mut()), epoch: AtomicUsize::new(0), active: AtomicUsize::new(0) };
+static SHARED: Shared =
+    Shared { job: AtomicPtr::new(std::ptr::null_mut()), epoch: AtomicUsize::new(0), active: AtomicUsize::new(0), gate: Mutex::new(()), wake: Condvar::new() };
 
 static WORKERS: LazyLock<usize> = LazyLock::new(|| {
     let n = std::env::var("OCTO_THREADS").ok().and_then(|s| s.parse().ok());
@@ -43,14 +46,18 @@ fn drain(job: &Job) {
 }
 
 fn worker() {
+    let mut guard = SHARED.gate.lock().unwrap();
     let mut seen = 0;
     loop {
         let e = SHARED.epoch.load(SeqCst);
         if e == seen {
-            std::hint::spin_loop();
+            // 待機: 同じ epoch が保たれている間、条件を保たずに condvar で寝て続ける
+            guard = SHARED.wake.wait(guard).unwrap();
             continue;
         }
+        // epoch が変わった: 働く
         seen = e;
+        drop(guard);
         SHARED.active.fetch_add(1, SeqCst);
         let p = SHARED.job.load(SeqCst);
         if !p.is_null() {
@@ -58,6 +65,8 @@ fn worker() {
             drain(unsafe { &*p });
         }
         SHARED.active.fetch_sub(1, SeqCst);
+        guard = SHARED.gate.lock().unwrap();
+        continue;
     }
 }
 
@@ -73,6 +82,12 @@ pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
     let job = Job { f, n, next: AtomicUsize::new(0), done: AtomicUsize::new(0) };
     SHARED.job.store(&job as *const Job as *mut Job, SeqCst);
     SHARED.epoch.fetch_add(1, SeqCst);
+    // 全ワーカーを起こす
+    {
+        let guard = SHARED.gate.lock().unwrap();
+        SHARED.wake.notify_all();
+        drop(guard);
+    }
     drain(&job);
     while job.done.load(SeqCst) < n {
         std::hint::spin_loop();
@@ -97,11 +112,13 @@ pub fn chunks_mut<T: Send>(out: &mut [T], chunk: usize, f: impl Fn(usize, &mut [
 
 #[cfg(test)]
 mod tests {
+    use super::chunks_mut;
+
     #[test]
     fn covers_every_index_once() {
         let mut v = vec![0u32; 10_007];
         for _ in 0..100 {
-            super::chunks_mut(&mut v, 64, |_, c| c.iter_mut().for_each(|x| *x += 1));
+            chunks_mut(&mut v, 64, |_, c| c.iter_mut().for_each(|x| *x += 1));
         }
         assert!(v.iter().all(|&x| x == 100));
     }
