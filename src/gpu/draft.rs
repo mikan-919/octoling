@@ -239,9 +239,9 @@ impl DSpark {
         (self.cal, self.sent) = ((1.0, 1.0), None);
     }
 
-    /// 退避と復元で丸ごと写す場所 (場所, バイト数)
-    pub(super) fn kv_regions(&self) -> Vec<(P, usize)> {
-        let mut v: Vec<_> = self.layers.iter().flat_map(|l| [(l.kc, l.ring * 2048), (l.vc, l.ring * 2048)]).collect();
+    /// 文脈が n 位置のとき、退避と復元で写す場所 (場所, バイト数)。リングの行 (位置 % ring) のうち書いたものだけ
+    pub(super) fn kv_regions(&self, n: usize) -> Vec<(P, usize)> {
+        let mut v: Vec<_> = self.layers.iter().flat_map(|l| [(l.kc, l.ring.min(n) * 2048), (l.vc, l.ring.min(n) * 2048)]).collect();
         v.push((self.anchor, 4 * D * 4));
         v
     }

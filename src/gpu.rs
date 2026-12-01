@@ -96,7 +96,7 @@ struct GLayer {
     wq: M,    // [wq; wr; gate_attn; sink] (通常) または [wq; gate_attn] (Q8、wq_bf != 0 のとき)
     wq_bf: P, // global 層で wq/gate_attn が Q8、wr/sink が BF16 のときの [wr; sink] (408 行 BF16)。0 なら未使用
     wk: M,    // [wk; k_dyn]
-    wv: M, // [wv; v_dyn]
+    wv: M,    // [wv; v_dyn]
     wo: M,
     q_clip: P,
     rel_clip: P,
@@ -176,10 +176,10 @@ fn q8_bf16(parts: &[W], cols: usize) -> Vec<u8> {
 
 #[derive(Clone, Copy)]
 enum GExperts {
-    Fp4([P; 6]), // w13, s13, a13, w2, s2, a2
+    Fp4([P; 6]),                                                      // w13, s13, a13, w2, s2, a2
     Sk { tab: P, ixd: P, tq: bool, sf4_ids: P, n_sf4: usize }, // SQ 形式。tab は行列ごとの SkMat、ixd は活性の逆スケール [128][FF]。sf4_ids は SF4 expert の番号表
     Gg { w13: P, w2: P, ty13: u32, ty2: u32, row13: i32, row2: i32 }, // GGUF。量子化バイト列を GPU で直接読む
-    Host,        // MXFP8 など。CPU と分担する
+    Host,                                                      // MXFP8 など。CPU と分担する
 }
 
 struct GSlot {
@@ -1201,7 +1201,19 @@ impl Gpu {
     /// Q8 (GGUF) で T <= SPEC_T なら、出力に rmsnorm (重み nw、control j で wstride ずれる) までかける。
     /// さらに T = 1 で xq が 0 でなければ、quant_q8 と同じく int8 にした出力を xq, xs に書く
     #[allow(clippy::too_many_arguments)]
-    fn control(&self, cur: P, shared: bool, out: P, msg: P, cs: &[GCtrl], t: usize, cur_rms: P, msg_rms: P, (nw, wstride): (P, usize), (xq, xs, qmode): (P, P, i32)) {
+    fn control(
+        &self,
+        cur: P,
+        shared: bool,
+        out: P,
+        msg: P,
+        cs: &[GCtrl],
+        t: usize,
+        cur_rms: P,
+        msg_rms: P,
+        (nw, wstride): (P, usize),
+        (xq, xs, qmode): (P, P, i32),
+    ) {
         let b = self.bufs(t);
         let slab = |j: usize| f4(j * t * D);
         let w = |j: usize, f: fn(&GCtrl) -> P| cs.get(j).map_or(0, f);
@@ -1749,15 +1761,18 @@ impl Gpu {
                 *h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        let (rows, fixed) = self.kv_regions_stream(0, None);
+        let (rows, fixed) = self.kv_regions_stream(0, None, usize::MAX);
         let fixed_gpu: u64 = fixed.iter().map(|r| r.1 as u64).sum();
         let (draft_kind, draft_bytes): (u64, u64) = match draft {
             None => (0, 0),
-            Some(d @ Drafter::DSpark(_)) => (1, d.kv_regions().iter().map(|r| r.1 as u64).sum()),
-            Some(d @ Drafter::DFlash2(_)) => (2, d.kv_regions().iter().map(|r| r.1 as u64).sum()),
+            Some(d @ Drafter::DSpark(_)) => (1, d.kv_regions(usize::MAX).iter().map(|r| r.1 as u64).sum()),
+            Some(d @ Drafter::DFlash2(_)) => (2, d.kv_regions(usize::MAX).iter().map(|r| r.1 as u64).sum()),
         };
         let qsa_fp = self.cpu.qsa.map_or(0u64, crate::qsa::QsaIndexer::fingerprint);
-        for v in [self.ring as u64, self.kv_bytes as u64, rows.len() as u64, fixed_gpu, self.sq() as u64, self.gguf() as u64, draft_kind, draft_bytes, qsa_fp] {
+        // 先頭の 2 は形式の版。SWA のリングを書いた行だけ写すようにしたので 2 にした
+        for v in
+            [2, self.ring as u64, self.kv_bytes as u64, rows.len() as u64, fixed_gpu, self.sq() as u64, self.gguf() as u64, draft_kind, draft_bytes, qsa_fp]
+        {
             mix(&mut h, &v.to_le_bytes());
         }
         let sample = |w: W| {
@@ -1770,8 +1785,9 @@ impl Gpu {
         h
     }
 
-    /// ストリーム si の文脈を作る VRAM の場所。(位置で読む global の KV, 丸ごと写す (場所, バイト数))
-    fn kv_regions_stream(&self, si: usize, d: Option<&Drafter>) -> (Vec<P>, Vec<(P, usize)>) {
+    /// 文脈が n 位置のストリーム si の文脈を作る VRAM の場所。(位置で読む global の KV, 丸ごと写す (場所, バイト数))。
+    /// SWA のリングは位置 % ring の行に書くので、n < ring なら先頭 n 行だけ写せばよい
+    fn kv_regions_stream(&self, si: usize, d: Option<&Drafter>, n: usize) -> (Vec<P>, Vec<(P, usize)>) {
         let (mut rows, mut fixed) = (vec![], vec![]);
         for i in 0..self.slots.len() {
             let global = GLOBAL_LAYERS.contains(&phys(i));
@@ -1780,7 +1796,7 @@ impl Gpu {
             if global {
                 rows.extend([kc, vc]);
             } else {
-                fixed.extend([(kc, self.ring * 2048), (vc, self.ring * 2048)]);
+                fixed.extend([(kc, self.ring.min(n) * 2048), (vc, self.ring.min(n) * 2048)]);
             }
             fixed.extend((0..4).zip([1024, 1024, D, D]).map(|(k, ch)| (self.slot_hist(i, si, k), ch * 3 * 4)));
         }
@@ -1789,7 +1805,7 @@ impl Gpu {
                 fixed.push((l.k_tail + (si * 4 * D * 4) as u64, 4 * D * 4));
             }
         }
-        fixed.extend(d.into_iter().flat_map(Drafter::kv_regions));
+        fixed.extend(d.into_iter().flat_map(|d| d.kv_regions(n)));
         (rows, fixed)
     }
 
@@ -1820,7 +1836,7 @@ impl Gpu {
     /// ストリーム si の文脈を s に写す。s.tokens が tokens の先頭なら、global の KV はその続きだけを読む
     pub fn save_kv_stream(&self, si: usize, d: Option<&Drafter>, s: &mut KvSnap, tokens: &[u32]) {
         assert_eq!(tokens.len(), self.pos[si]);
-        let (rows, fixed) = self.kv_regions_stream(si, d);
+        let (rows, fixed) = self.kv_regions_stream(si, d, self.pos[si]);
         let from = s.tokens.len() * self.kv_bytes;
         s.rows.resize_with(rows.len(), Vec::new);
         for (v, &p) in s.rows.iter_mut().zip(&rows) {
@@ -1860,7 +1876,7 @@ impl Gpu {
     /// ストリーム si を s の文脈に戻す。d が Some かつ s.has_draft なら下書きモデルの文脈も戻し、true を返す
     pub fn load_kv_stream(&mut self, si: usize, d: Option<&mut Drafter>, s: &KvSnap, keep: usize) -> bool {
         let restore_draft = s.has_draft && d.is_some();
-        let (rows, fixed) = self.kv_regions_stream(si, if restore_draft { d.as_deref() } else { None });
+        let (rows, fixed) = self.kv_regions_stream(si, if restore_draft { d.as_deref() } else { None }, s.tokens.len());
         for (v, &p) in s.rows.iter().zip(&rows) {
             self.kv_write(p + (keep * self.kv_bytes) as u64, &v[keep * self.kv_bytes..]);
         }
@@ -3241,10 +3257,10 @@ impl Drafter {
         }
     }
 
-    fn kv_regions(&self) -> Vec<(P, usize)> {
+    fn kv_regions(&self, n: usize) -> Vec<(P, usize)> {
         match self {
-            Self::DSpark(d) => d.kv_regions(),
-            Self::DFlash2(d) => d.kv_regions(),
+            Self::DSpark(d) => d.kv_regions(n),
+            Self::DFlash2(d) => d.kv_regions(n),
         }
     }
 
