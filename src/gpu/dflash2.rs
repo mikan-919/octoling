@@ -218,9 +218,10 @@ impl DFlash2 {
         (self.cal, self.sent) = ((1.0, 1.0), None);
     }
 
-    /// 退避と復元で丸ごと写す場所 (場所, バイト数)
-    pub(super) fn kv_regions(&self) -> Vec<(P, usize)> {
-        self.layers.iter().flat_map(|l| [(l.kc, WIN * 2048), (l.vc, WIN * 2048)]).collect()
+    /// 文脈が n 位置のとき、退避と復元で写す場所 (場所, バイト数)。リングの行 (位置 % WIN) のうち書いたものだけ
+    pub(super) fn kv_regions(&self, n: usize) -> Vec<(P, usize)> {
+        let b = WIN.min(n) * 2048;
+        self.layers.iter().flat_map(|l| [(l.kc, b), (l.vc, b)]).collect()
     }
 
     fn ctx_chunk(&self, g: &Gpu, taps: P, cap: usize, c0: usize, m: usize, pos0: i32, posp: P) {
