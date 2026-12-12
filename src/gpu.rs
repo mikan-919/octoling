@@ -448,17 +448,140 @@ enum Io {
     Vhio,
 }
 
+/// Strata 0.2.23 (MIT) の `ink_expert_policy.hpp` / `adapt_coverage_rules.hpp` に基づく
+/// 適応型 expert VRAM 配置ポリシー (`OCTO_ADAPT_FETCH=2` / `1` で有効化、既定 off)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AdaptCfg {
+    every: usize,
+    decay: f32,
+    min_gain: f32,
+    usage_floor: f32,
+    swaps_cap: usize,
+    pin_target: usize,
+}
+
+impl AdaptCfg {
+    fn from_slots(n_slots: usize, reserved: usize, mode: u8) -> Option<Self> {
+        if mode == 0 {
+            return None;
+        }
+        let total = 4 * N_EXP; // 20〜23層の合計 512 expert
+        let coverage = n_slots as f64 / total as f64;
+        // CUDA の mid-coverage 規則 (15%〜65%: RTX 5060 Ti 16 GB の ~121/512 = 23.6% が該当)
+        let mid = (0.15..=0.65).contains(&coverage);
+        let (every, decay, base_cap) = if mid { (2, 0.92, 16) } else { (4, 0.70, 8) };
+        let swaps_cap = if coverage < 0.125 {
+            base_cap.min(4)
+        } else if coverage < 0.25 {
+            base_cap.min(8)
+        } else {
+            base_cap
+        };
+        let movable = n_slots.saturating_sub(reserved);
+        let pin_target = if movable == 0 { 0 } else { ((movable as f64 * 0.25) as usize).max(1) };
+        Some(Self { every, decay, min_gain: 1.5, usage_floor: 2.0, swaps_cap, pin_target })
+    }
+}
+
 /// 生成で、20〜23層 (MXFP8) のよく選ばれる expert を VRAM に置いておく枠。選ばれた expert が枠にあれば GPU で、なければ CPU で計算する。
 /// 枠 j は base + j * XSLOT。先頭の 2 * GROUP 枠は prefill の置き場 (staging) と同じ場所なので、prefill で使ったら空にする
 struct XCache {
     base: P,
     reserved: usize,                    // 先頭のこの数の枠は、prefill の置き場と作業領域を兼ねる
     owner: Vec<Option<(usize, usize)>>, // 枠 → (層 - 20, expert)
+    pinned: Vec<bool>,                  // ADAPT_FETCH 有効時、初期ウォーム枠の上位 25% を固定する
+    pinned_count: usize,
+    step: usize,
+    adapt: Option<AdaptCfg>,
     slot: [[Option<usize>; N_EXP]; 4],
-    cnt: [[f32; N_EXP]; 4],              // 選ばれた回数 (XDECAY で減らす)
+    cnt: [[f32; N_EXP]; 4],              // 選ばれた回数 (XDECAY または adapt.decay で減らす)
     pending: Vec<(usize, usize, usize)>, // このトークンで入れ替えると決めた (層 - 20, expert, 枠)。23層のあとにまとめて送る
     ready: Vec<bool>,                    // 枠の中身が届いているか。入れ替えると決めた枠は、転送が終わるまで使わない
     issued: Vec<usize>,                  // 転送を出したが、届いたのをまだ確かめていない枠
+}
+
+impl XCache {
+    fn new(base: P, reserved: usize, n_slots: usize, adapt_mode: u8) -> Self {
+        Self {
+            base,
+            reserved,
+            owner: vec![None; n_slots],
+            pinned: vec![false; n_slots],
+            pinned_count: 0,
+            step: 0,
+            adapt: AdaptCfg::from_slots(n_slots, reserved, adapt_mode),
+            slot: [[None; N_EXP]; 4],
+            cnt: [[0.0; N_EXP]; 4],
+            pending: vec![],
+            ready: vec![false; n_slots],
+            issued: vec![],
+        }
+    }
+
+    /// 1 層分の CPU ミス `on_cpu` から VRAM 枠への昇格を計画する
+    fn plan_layer(&mut self, li: usize, mut on_cpu: Vec<usize>) {
+        on_cpu.sort_by(|&a, &c| self.cnt[li][c].total_cmp(&self.cnt[li][a]));
+        if let Some(cfg) = self.adapt {
+            let on_round = self.step.is_multiple_of(cfg.every);
+            for &ex in &on_cpu {
+                if self.slot[li][ex].is_some() {
+                    continue;
+                }
+                // 空き枠は reserved 以降の永続枠を優先して即時充填する
+                let empty = (self.reserved..self.owner.len()).chain(0..self.reserved.min(self.owner.len())).find(|&s| self.owner[s].is_none());
+                if let Some(s) = empty {
+                    self.owner[s] = Some((li, ex));
+                    self.slot[li][ex] = Some(s);
+                    self.ready[s] = false;
+                    if s >= self.reserved && self.pinned_count < cfg.pin_target {
+                        self.pinned[s] = true;
+                        self.pinned_count += 1;
+                    }
+                    self.pending.push((li, ex, s));
+                    continue;
+                }
+                if !on_round || self.pending.len() >= cfg.swaps_cap || self.cnt[li][ex] < cfg.usage_floor {
+                    break;
+                }
+                let Some(victim) = (0..self.owner.len()).filter(|&s| !self.pinned[s]).min_by(|&a, &c| {
+                    let sa = self.owner[a].map_or(-1.0, |(l2, e2)| self.cnt[l2][e2]);
+                    let sc = self.owner[c].map_or(-1.0, |(l2, e2)| self.cnt[l2][e2]);
+                    sa.total_cmp(&sc)
+                }) else {
+                    break;
+                };
+                let v_score = self.owner[victim].map_or(-1.0, |(l2, e2)| self.cnt[l2][e2]);
+                if self.cnt[li][ex] <= v_score + cfg.min_gain {
+                    break;
+                }
+                if let Some((l2, e2)) = self.owner[victim] {
+                    self.slot[l2][e2] = None;
+                }
+                self.owner[victim] = Some((li, ex));
+                self.slot[li][ex] = Some(victim);
+                self.ready[victim] = false;
+                self.pending.push((li, ex, victim));
+            }
+            if li == N_LAYER - MXFP8_FROM - 1 && on_round {
+                self.cnt.iter_mut().flatten().for_each(|c| *c *= cfg.decay);
+            }
+            return;
+        }
+        for &ex in on_cpu.iter().take(XFILLS) {
+            let score = |xc: &XCache, s: usize| xc.owner[s].map_or(-1.0, |(l2, e2)| xc.cnt[l2][e2]);
+            let victim = (0..self.owner.len()).min_by(|&a, &c| score(self, a).total_cmp(&score(self, c))).unwrap();
+            if score(self, victim) >= self.cnt[li][ex] {
+                break;
+            }
+            if let Some((l2, e2)) = self.owner[victim] {
+                self.slot[l2][e2] = None;
+            }
+            self.owner[victim] = Some((li, ex));
+            self.slot[li][ex] = Some(victim);
+            self.ready[victim] = false;
+            self.pending.push((li, ex, victim));
+        }
+    }
 }
 
 /// GPU と CPU の分担を釣り合わせるための見積もり (秒)。expert 8個 (66 MB) を PCIe で送る時間と、CPU で割り当て1つを計算する時間。
@@ -624,11 +747,15 @@ const KERNELS: &[&str] = &[
     "moe_down_gg_sorted_20",
     "situ_q8_32",
     "moe_gg_gemm_i8",
+    "qsa_k_proj_small",
+    "qsa_k_commit_small",
     "qsa_k_update_small",
     "qsa_k_update_batch",
     "qsa_rewind",
     "qsa_mean4",
     "qsa_k_norm_rope",
+    "qsa_q_raw_small",
+    "qsa_q_norm_small",
     "qsa_q_proj_small",
     "qsa_q_norm_rope",
     "qsa_score_groups",
@@ -991,6 +1118,7 @@ impl Gpu {
             up.total as f64 / 1e9,
             free as f64 / 1e9
         );
+        let adapt_mode = std::env::var("OCTO_ADAPT_FETCH").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
         let ev = || ctx.new_event(None).unwrap();
         Self {
             cpu,
@@ -998,16 +1126,7 @@ impl Gpu {
             staging,
             up_done: [ev(), ev()],
             comp_done: [ev(), ev()],
-            xc: RefCell::new(XCache {
-                base: xbase,
-                reserved,
-                owner: vec![None; n_slots],
-                slot: [[None; N_EXP]; 4],
-                cnt: [[0.0; N_EXP]; 4],
-                pending: vec![],
-                ready: vec![false; n_slots],
-                issued: vec![],
-            }),
+            xc: RefCell::new(XCache::new(xbase, reserved, n_slots, adapt_mode)),
             fill_done: ev(),
             hx: mapped(N_LAYER * HX),
             hio: mapped(HIO_LOGITS + VOCAB * 4),
@@ -1747,6 +1866,11 @@ impl Gpu {
         self.gg_tab != 0
     }
 
+    /// 現在の空き VRAM (バイト)
+    pub fn vram_free(&self) -> usize {
+        result::mem_get_info().map_or(usize::MAX, |(free, _)| free)
+    }
+
     /// global 層の KV が主記憶にあるか
     pub fn host_kv(&self) -> bool {
         self.slots.iter().any(|s| s.host.is_some())
@@ -1999,7 +2123,10 @@ impl Gpu {
     /// 1トークン (1回の検証) の最初の層で、選ばれた回数を減らし、届いた枠を使えるようにする
     fn xc_tick(&self, xc: &mut XCache, li: usize) {
         if li == 0 {
-            xc.cnt.iter_mut().flatten().for_each(|c| *c *= XDECAY);
+            xc.step = xc.step.wrapping_add(1);
+            if xc.adapt.is_none() {
+                xc.cnt.iter_mut().flatten().for_each(|c| *c *= XDECAY);
+            }
             if !xc.issued.is_empty() && self.fill_done.is_complete() {
                 for s in std::mem::take(&mut xc.issued) {
                     xc.ready[s] = true;
@@ -2010,22 +2137,8 @@ impl Gpu {
 
     /// CPU で計算した expert のうち選ばれた回数の多いものを、空いた枠か回数の最も少ない枠へ送ると決める。
     /// 転送は、GPU がまだ枠を読んでいるかもしれないので、token_done のあとにまとめて出す
-    fn plan_fills(&self, xc: &mut XCache, li: usize, mut on_cpu: Vec<usize>) {
-        on_cpu.sort_by(|&a, &c| xc.cnt[li][c].total_cmp(&xc.cnt[li][a]));
-        for &ex in on_cpu.iter().take(XFILLS) {
-            let score = |xc: &XCache, s: usize| xc.owner[s].map_or(-1.0, |(l2, e2)| xc.cnt[l2][e2]);
-            let victim = (0..xc.owner.len()).min_by(|&a, &c| score(xc, a).total_cmp(&score(xc, c))).unwrap();
-            if score(xc, victim) >= xc.cnt[li][ex] {
-                break;
-            }
-            if let Some((l2, e2)) = xc.owner[victim] {
-                xc.slot[l2][e2] = None;
-            }
-            xc.owner[victim] = Some((li, ex));
-            xc.slot[li][ex] = Some(victim);
-            xc.ready[victim] = false;
-            xc.pending.push((li, ex, victim));
-        }
+    fn plan_fills(&self, xc: &mut XCache, li: usize, on_cpu: Vec<usize>) {
+        xc.plan_layer(li, on_cpu);
         if li == N_LAYER - MXFP8_FROM - 1 && !xc.pending.is_empty() {
             self.copy.wait(&self.token_done).unwrap();
             for (li, ex, victim) in std::mem::take(&mut xc.pending) {
@@ -2582,8 +2695,10 @@ impl Gpu {
         if batch {
             k!(self, "qsa_k_update_batch", (1, t), 128, 0;
                 xk, lq.k_tail, lq.wk, lq.k_norm_w, lq.k_comp, b.pos, sids, qsa.max_blocks as i32, qsa.rope_theta);
-            k!(self, "qsa_q_proj_small", (4, t), 128, 0;
-                xq, lq.wq, lq.q_norm_w, qsa.s_qidx, b.pos, t as i32, qsa.k_blocks as i32, 1i32, qsa.rope_theta);
+            k!(self, "qsa_q_raw_small", (32, t), 128, 0;
+                xq, lq.wq, qsa.b_qraw, b.pos, t as i32, qsa.k_blocks as i32, 1i32);
+            k!(self, "qsa_q_norm_small", (4, t), 128, 0;
+                qsa.b_qraw, lq.q_norm_w, qsa.s_qidx, b.pos, t as i32, qsa.k_blocks as i32, 1i32, qsa.rope_theta);
             k!(self, "qsa_score_batch", (bx, t), 128, 0;
                 qsa.s_qidx, lq.k_comp, lq.w_head, qsa.s_scores, b.pos, sids,
                 qsa.max_blocks as i32, qsa.max_blocks as i32, qsa.k_blocks as i32, qsa.sink_blocks as i32, qsa.local_blocks as i32);
@@ -2593,9 +2708,12 @@ impl Gpu {
         let k_tail = lq.k_tail + (si * 4 * D * 4) as u64;
         let k_comp = lq.k_comp + (si * qsa.max_blocks * 128 * 2) as u64;
         if t <= SPEC_T {
-            k!(self, "qsa_k_update_small", 1, 128, 0; xk, k_tail, lq.k_seq, lq.wk, lq.k_norm_w, k_comp, b.pos, t as i32, qsa.rope_theta);
-            k!(self, "qsa_q_proj_small", (4, t), 128, 0;
-                xq, lq.wq, lq.q_norm_w, qsa.s_qidx, b.pos, t as i32, qsa.k_blocks as i32, 0i32, qsa.rope_theta);
+            k!(self, "qsa_k_proj_small", 32, 128, 0; xk, k_tail, lq.wk, qsa.b_kraw, b.pos, t as i32);
+            k!(self, "qsa_k_commit_small", 3, 128, 0; xk, k_tail, lq.k_seq, qsa.b_kraw, lq.k_norm_w, k_comp, b.pos, t as i32, qsa.rope_theta);
+            k!(self, "qsa_q_raw_small", (32, t), 128, 0;
+                xq, lq.wq, qsa.b_qraw, b.pos, t as i32, qsa.k_blocks as i32, 0i32);
+            k!(self, "qsa_q_norm_small", (4, t), 128, 0;
+                qsa.b_qraw, lq.q_norm_w, qsa.s_qidx, b.pos, t as i32, qsa.k_blocks as i32, 0i32, qsa.rope_theta);
             k!(self, "qsa_score_groups", (bx, 1), 128, 0;
                 qsa.s_qidx, k_comp, lq.w_head, qsa.s_scores, b.pos, t as i32, 0i32,
                 qsa.max_blocks as i32, qsa.k_blocks as i32, qsa.sink_blocks as i32, qsa.local_blocks as i32);
@@ -3803,6 +3921,7 @@ mod tests {
         let pos_d = up.zeros(4);
         let kmean_d = up.zeros(40 * D * 4);
         let kraw_d = up.zeros(40 * 128 * 4);
+        let qraw_d = up.zeros(512 * 4);
         let qidx_d = up.zeros(512 * 4);
         let scores_d = up.zeros(max_blocks * 4);
         let sel_d = up.zeros(k_blk * 4);
@@ -3839,15 +3958,18 @@ mod tests {
         fake5.extend((0..3 * D).map(|_| 99.0f32));
         let fake5_d = up.bytes(as_bytes(&fake5));
         unsafe { result::memcpy_htod_async(pos_d, as_bytes(&[117i32]), stream.cu_stream()) }.unwrap();
-        launch_k("qsa_k_update_small", 1, 1, 128, &mut [fake5_d, k_tail_d, k_seq_d, wk_d, kn_d, k_comp_d, pos_d, 5i32.bits(), 0.0f32.bits()]);
+        launch_k("qsa_k_proj_small", 32, 1, 128, &mut [fake5_d, k_tail_d, wk_d, kraw_d, pos_d, 5i32.bits()]);
+        launch_k("qsa_k_commit_small", 3, 1, 128, &mut [fake5_d, k_tail_d, k_seq_d, kraw_d, kn_d, k_comp_d, pos_d, 5i32.bits(), 0.0f32.bits()]);
         launch_k("qsa_rewind", D.div_ceil(256), 1, 256, &mut [tab_d, (117i32 & 3).bits(), 2i32.bits()]);
         // 4) rewind 後 (pos=119, head=3) から残り 3 トークン (119, 120, 121) を進める
         unsafe { result::memcpy_htod_async(pos_d, as_bytes(&[119i32]), stream.cu_stream()) }.unwrap();
-        launch_k("qsa_k_update_small", 1, 1, 128, &mut [xks_d + f4(119 * D), k_tail_d, k_seq_d, wk_d, kn_d, k_comp_d, pos_d, 3i32.bits(), 0.0f32.bits()]);
+        launch_k("qsa_k_proj_small", 32, 1, 128, &mut [xks_d + f4(119 * D), k_tail_d, wk_d, kraw_d, pos_d, 3i32.bits()]);
+        launch_k("qsa_k_commit_small", 3, 1, 128, &mut [xks_d + f4(119 * D), k_tail_d, k_seq_d, kraw_d, kn_d, k_comp_d, pos_d, 3i32.bits(), 0.0f32.bits()]);
 
         // Q 射影・スコア・Top-K (pos = 121)
         unsafe { result::memcpy_htod_async(pos_d, as_bytes(&[121i32]), stream.cu_stream()) }.unwrap();
-        launch_k("qsa_q_proj_small", 4, 1, 128, &mut [xq_d, wq_d, qn_d, qidx_d, pos_d, 1i32.bits(), (k_blk as i32).bits(), 0i32.bits(), 0.0f32.bits()]);
+        launch_k("qsa_q_raw_small", 32, 1, 128, &mut [xq_d, wq_d, qraw_d, pos_d, 1i32.bits(), (k_blk as i32).bits(), 0i32.bits()]);
+        launch_k("qsa_q_norm_small", 4, 1, 128, &mut [qraw_d, qn_d, qidx_d, pos_d, 1i32.bits(), (k_blk as i32).bits(), 0i32.bits(), 0.0f32.bits()]);
         launch_k(
             "qsa_score_groups",
             max_blocks.div_ceil(4),
@@ -4212,5 +4334,42 @@ mod tests {
         unsafe {
             assert_eq!(std::ptr::read_volatile((ha_h + HA_NSEL) as *const i32), 0);
         }
+    }
+
+    #[test]
+    fn adapt_fetch_mid_coverage_hysteresis_and_pinning() {
+        // RTX 5060 Ti 16 GB の典型値: 121 / 512 = 23.6% (15%〜65% の mid-coverage 帯)
+        let cfg = AdaptCfg::from_slots(121, 32, 2).unwrap();
+        assert_eq!(cfg.every, 2);
+        assert!((cfg.decay - 0.92).abs() < 1e-6);
+        assert_eq!(cfg.swaps_cap, 8);
+        assert_eq!(cfg.pin_target, 22);
+        assert!(AdaptCfg::from_slots(121, 32, 0).is_none());
+
+        // 小規模キャッシュ (6 / 512 < 15% → every = 4、予約 2、永続 4 → pin_target = 1) で空き枠充填・ピン固定・ヒステリシスを検証
+        let mut xc = XCache::new(0, 2, 6, 2);
+        assert_eq!(xc.adapt.unwrap().every, 4);
+        assert_eq!(xc.adapt.unwrap().pin_target, 1);
+        xc.step = 4; // adapt round
+        for e in 0..6 {
+            xc.cnt[0][e] = 1.0;
+        }
+        xc.plan_layer(0, (0..6).collect());
+        // 最初の永続枠 (slot 2) がピン固定され、全 6 枠が埋まる
+        assert!(xc.pinned[2]);
+        assert!(!xc.pinned[3]);
+        assert_eq!(xc.pending.len(), 6);
+        xc.pending.clear();
+
+        // 単発ヒット (cnt = 2.0) はヒステリシス (1.0 + min_gain 1.5 = 2.5) を超えないため入れ替わらない
+        xc.cnt[1][10] = 2.0;
+        xc.plan_layer(1, vec![10]);
+        assert!(xc.pending.is_empty());
+
+        // 継続ヒット (cnt = 3.0 > 1.0 + 1.5) は非ピン枠を置換し、ピン枠 (slot 2) は保護される
+        xc.cnt[1][10] = 3.0;
+        xc.plan_layer(1, vec![10]);
+        assert_eq!(xc.pending.len(), 1);
+        assert_ne!(xc.pending[0].2, 2);
     }
 }
