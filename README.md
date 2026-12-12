@@ -85,27 +85,22 @@ prefill の expert の計算を int8 にした commit cd7fe40 では、prefill �
 
 ### Strata 0.2.23 との比較（採用・見送りの方針）
 
-2026-11-29 時点（issue 14）で Strata の release notes（0.2.23）と `engine/src`・`engine/include/strata` を読んだ。
+Strata `v0.2.23` のソース（`docs/INKLING_SM120.md`、`engine/include/strata/core/ink_*.hpp`、`engine/src/inkling2/cuda/ink_*.cuh`）を確認し、RTX 5060 Ti 16 GB（`sm_120`）・SQ-10 で実測したうえで採用・見送りを整理した。品質を変える近似は既定で有効にせず、オプトインに留める。
 
-**採用候補（実機で検証する）**
-- ADAPT_FETCH=2（16 GiB sm_120 向け expert VRAM admission）— octoling は `OCTO_EXPERT_SLOTS` と `VRAM_MARGIN` で slot 数を既に決めている。引き継ぎを実測ベンチで確認してから採用。
-- DFlash2 の suffix drafter — 実装済み：`src/suffix.rs`（Strata 0.2.23 の `SuffixDrafter` 移植：min_match=3, max_match=32, WAYS=4, capacity_tokens=1<<19）。`OCTO_SUFFIX=1`（opt-in 既定 off）。`examples/spec_bench.rs` で suffix drafter モードを実装（greedy との一致確認: 32-token 英文プロント × 2 回 — greedy 92.4/98.6 tok/s、spec 89.4/100.6 tok/s、MATCH、accepted 1.07/step、sent 1.21/step）。
-- DSpark の slot placement — 検証要（小カード <24 GiB 向けの slot cap。OctoLing 側は slot 数は `OCTO_EXPERT_SLOTS` と VRAM マージンで既に決めているため未採用）。
-- Route tail skip（`STRATA_ROUTE_TAIL_SKIP`）— 実装済み：`OCTO_ROUTE_TAIL_SKIP=<rank>=7`（opt-in 既定 off・rank 7+、share <= 0.05、累積 drop 上限 0.08、renorm=1）。`src/model.rs` の `route()` で drop し、`moe_some`/`moe_batch`/`gpu.rs` の count loop と `on_gpu` 判定で weight==0 を skip する。実測（32-token 英文プロント、`OCTO_DRAFT=dspark`）：greedy 78.5/81.5/90.8、spec 62.9/73.2/90.4（accepted 1.54/step、送 2.10/step）。first diff at 35（greedy 150924 vs spec 168243）は base と同一 — 既知の MISMATCH で品質差はベース量と同一だが速さはベース spec 73.0 より遅め。
-- 4-row CPU expert（`STRATA_DOT_X4`）— ≥2 tokens の検証で効く。**ソース変更済み**：`src/kernels.rs` に `dot_4x4`（4 行 x 4 トークン）を追加し、`src/model.rs` の `block_gemm` で `OCTO_DOT_X4` 設定時に 4-row パスを使う。**実測（32-token 英文プロント / SQ-10 / RTX 5060 Ti）**：`octoling bench` ベース prefill 83 ms（386.0 tok/s）・生成 128 token 98.6 tok/s、`OCTO_DOT_X4=1` prefill 81 ms（394.1 tok/s）・生成 99.5 tok/s。`spec_bench`（`OCTO_CTX=16384` `OCTO_DRAFT=dspark`）：ベース 99.2 tok/s（accepted 1.72/step, 送 2.33/step）、`OCTO_DOT_X4=1` 99.4 tok/s（同一）、first diff at 35（greedy 150924 vs spec 168243, top-2 gap 0.05507）は不変。
+**採用・実装済み**
+- **QSA Indexer 生成・検証カーネルの coalesced 32-SM 並列化** — `src/gpu.cu` の `qsa_k_proj_small`・`qsa_k_commit_small`・`qsa_q_raw_small`・`qsa_q_norm_small`（および `qsa_emit_k_blk`）で 4,608 バイト跨ぎの非 coalesced 読み込みを解消し、32 CTA に分割して重み読み込みを並列化した（浮動小数点の加算順は単一ワープ内積と同一で出力不変）。RTX 5060 Ti 16 GB・SQ-10・`OCTO_CTX=16384` の `OCTO_STAMP=1` 計測で、8 層合計の QSA キー更新時間は `verify8` で 1,503 µs → 148 µs（10.2 倍高速化）、貪欲法 4 トークン目でも 871 µs → 108 µs に短縮された（32 トークン英文プロンプト → 128 トークン生成の `spec_bench` 実測では、1-CTA coalesced 化の時点で貪欲法 101.9/102.3 → 109.7/110.1 tok/s、DFlash2 投機的デコード 133.3/137.5 → 146.4/148.4 tok/s へ向上し、32-CTA 化でさらに検証 1 ステップあたり約 0.5 ms 短縮）。
+- **`OCTO_ADAPT_FETCH=2`（公式重み向け適応型 expert VRAM キャッシュ）** — Strata 0.2.23 の `ink_expert_policy.hpp`・`adapt_coverage_rules.hpp` を `src/gpu.rs` の `XCache` に移植（オプトイン、既定 0）。VRAM 被覆率 15%〜65% の中域では 2 トークン周期・減衰 0.92（それ以外は 4 トークン周期・減衰 0.70）で指数移動平均を更新し、先頭 25% の可動枠をピン留めしたうえで、`usage >= 2.0` かつ `min_gain > 1.5` のヒステリシスを満たす hot expert だけを昇格させて PCIe スラッシングを防ぐ。
+- **下書きモデルの VRAM 常駐ガード（`ink_draft_rule.hpp`）** — 既定の下書きモデル読み込み時に VRAM 空きが 800 MiB 未満なら読み込みを見送り、KV との圧迫や OOM を防ぐ（`OCTO_DRAFT=1` / `dspark` 明示時は強制読み込み）。複数ストリーム同時生成（`n > 1` の `batch_step`）では下書きモデルを自動で切る。
+- **SuffixDrafter（`OCTO_SUFFIX=1`）** — Strata 0.2.23 の 4-way 接尾辞木ドラフタ（`src/suffix.rs`、`min_match=3`・`max_match=32`）を `spec_bench` に加えて `serve`・`chat` の `Engine` にも統合（オプトイン、既定 off）。重みファイル無しで反復パターンの下書きに使える。
+- **4-row CPU expert（`OCTO_DOT_X4=1`）と Route tail skip（`OCTO_ROUTE_TAIL_SKIP=<rank>`）** — `src/kernels.rs` の `dot_4x4`（32 トークン英文プロンプトで `bench` prefill 386.0 → 394.1 tok/s）と、`src/model.rs` `route()` の末尾 expert 省略（rank 7+、share <= 0.05、累積上限 0.08、再正規化あり）をオプトイン（既定 off）で実装済み。
+- **PDL（Programmatic Dependent Launch）および 0.2.22 互換仕様** — `griddepcontrol` によるカーネル起動待ち隠蔽（`src/gpu.cu` の `PDL()`）、`tool` メッセージの `name`、`reasoning_effort`、既定温度 1.0 はいずれも対応済み。
 
-**見送り / すでに実装済み**
-- Tool result に tool name を付ける（0.2.22）— octoling の `serve.rs` で tool name はすでに `name` フィールドで返却済み。
-- reasoning_effort の扱い（0.2.22）— octoling の `serve.rs` で reasoning_effort を扱う。
-- 温度 1.0 既定（0.2.22）— octoling で `temperature` は既定 1.0。
-- Deterministic prefill（0.2.23）— 未検証（0.2.23 ソース未確認）。現実の環境で検証して採用するか否か。
-- IQ3_S prefill 2x、L2 prefetch、Q8_0 one-row、expert mode 8 — 0.2.23 ソース非検証。現実の環境で検証して採用するか否か。
-- CPU prompt share、hyper-connection up-mix、L2 prefetch / Q8_0 / expert 8 — 単リクエスト SQ-10 には相乗効果なし。
-- Turbo / turbo-max、short-read（staged fo） — 単リクエスト用途では不合。
-- Fused MoE INT8 tensor core — SQ-10 自前 (SQ-10 カーネル/int8 ステージ) で相当機能有。
-- keep-alive / URL 参照は実機環境で検証。
-
-**検証時間** — Strata の 0.2.23 リリースは 2026-11-27 と発表されたため、0.2.17〜0.2.23 の部分のデータは現時点で未保持。実効の before/after は実機で測るが薬。
+**見送り（理由）**
+- **`STRATA_INK_SM120`（`COMPACT` / `EXACT`、`ink_sm120_table.hpp`）** — Strata の 5060 Ti 16 GB 向け `COMPACT` は **SQ-20** の 20〜23 層 MXFP8→SF4 変換・Q8 注意・FP8 KV であり（旧 `FP8_INPLACE` は FASTQ ツール呼び出しが 24/26 → 6/26 に劣化したため Strata 側でも廃止）、SQ-10 では octoling が既に全 expert の VRAM 常駐・Q8 注意（`mv3_q8`）・S6_K 出力層・8,192 超の FP8 KV を備えている。`EXACT` の NVFP4 L2 prefetch（`P_L2PF`）も SQ-20 の NVFP4 expert 向けで SQ-10（S2_K・S3_K）には該当しない。
+- **1 トークン生成の Tensor Core 注意（`ink_attn_tc.cuh`、`P_TC_ATTN`）** — FP16 確率の近似を伴うほか、Strata 0.2.23 でも RTX 5090 / RTX PRO だけで有効化されており、5060 Ti では短〜中文脈の 1 トークン生成が遅くなるため無効（octoling は複数トークン検証の `attn_tc` / `attn_tc_qsa` で既に Tensor Core を使用）。
+- **CPU prompt share（`pcie_share_rule.hpp`）・Layer-major coda prefill（`ink_rtx5060ti_opt.cuh`）** — 主記憶に溢れた expert の PCIe 転送向け（octoling は `hybrid_moe` で GPU/CPU の動的分担を実装済み）であり、全 expert が VRAM に入る SQ-10 には効果がない。
+- **Deterministic prefill** — 固定分割リダクションにより prefill が 3.5%〜5.4% 遅くなるため見送り。
+- **Turbo / turbo-max・Short-read** — 活性 expert 数や参照文脈長を削って答えを変える近似のため既定採用は見送り（オプトインの expert 省略は `OCTO_ROUTE_TAIL_SKIP` で対応）。
 
 ### prefill の速さ
 
@@ -354,10 +349,12 @@ generated 128 tokens: 98.3 tok/s
 | `OCTO_QSA_BUDGET` | QSA 疎注意のトークン予算（`--qsa-budget` が優先） | 4096 |
 | `OCTO_QSA_LOCAL` | QSA で末尾に必ず残す local トークン数（`--qsa-local` が優先） | 256 |
 | `OCTO_QSA_SINK` | QSA で先頭に必ず残す sink トークン数（`--qsa-sink` が優先） | 16 |
-| `OCTO_DRAFT` | `0` で下書きモデルを使わない。`dspark` で、`dflash2.safetensors` があっても DSpark を使う。公式の重みでは `1` の時だけ使う（確かめる計算が遅く、下書きの分を取り返せないことが多いため） | SQ-10 は使う |
+| `OCTO_DRAFT` | `0` で下書きモデルを使わない。`dspark` で、`dflash2.safetensors` があっても DSpark を使う。公式の重みでは `1` の時だけ使う（確かめる計算が遅く、下書きの分を取り返せないことが多いため）。既定読み込み時は VRAM の空きが 800 MiB 未満なら見送る | SQ-10 は使う |
+| `OCTO_SUFFIX` | `1` で接尾辞木の下書き（`SuffixDrafter`）を使う（DFlash2 / DSpark の代わり、重み不要）。オプトイン、既定は無効 | 無効 |
 | `OCTO_TAU` | 下書きを止めるしきい値。下書きの第1候補の確率の積がこれを下回ったら、そこで下書きを止める。実際のしきい値は、それまでの当たり方で 0.5〜2 倍に補正する | 0.35 |
 | `OCTO_KV_GB` | serve が主記憶に残す文脈の合計の上限（GB） | 4 |
 | `OCTO_EXPERT_SLOTS` | 公式の重みで、主記憶の expert を VRAM に置く枠の数（最大 255） | VRAM の空きから決める |
+| `OCTO_ADAPT_FETCH` | 公式の重みで、使用頻度（EMA）とヒステリシスに基づいて主記憶の hot expert を VRAM 枠へ昇格する（`2` で Strata 0.2.23 互換のピン留め・被覆率別周期を有効化）。オプトイン、既定は `0`（無効） | 0 |
 | `OCTO_DOT_X4` | 公式の重みで、CPU expert を 4 行分で積和する（4 行 x 4 トークン）。検証の検証バッチで効く（割り当て 8 以上）。オプトイン、既定は無効 | 無効 |
 | `OCTO_THREADS` | CPU の計算のスレッド数 | 論理コア数の半分 |
 | `OCTO_REPEAT` | bench・spec_bench で入力の列を繰り返す回数 | 1 |

@@ -6785,25 +6785,158 @@ __device__ __forceinline__ void qsa_rope_128(float& v0, float& v1, int i, int po
 
 __device__ __forceinline__ void qsa_emit_k_blk(const float* r0, const float* r1, const float* r2, const float* r3, const half_t* wk, const float* k_norm_w,
                                                half_t* k_comp, int blk, float rope_theta) {
+    __shared__ float4 smean[D / 4];
     __shared__ float sx[128];
     __shared__ float sred[4];
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const uint2* w4 = (const uint2*)(wk + (size_t)tid * D);
     const float4 *p0 = (const float4*)r0, *p1 = (const float4*)r1, *p2 = (const float4*)r2, *p3 = (const float4*)r3;
-    float acc = 0.f;
-    for (int i = 0; i < D / 4; i++) {
+    for (int i = tid; i < D / 4; i += 128) {
         float4 a = p0[i], b = p1[i], c = p2[i], d = p3[i];
-        uint2 wv = w4[i];
-        float2 fw0 = h2f2(wv.x), fw1 = h2f2(wv.y);
-        acc += 0.25f * ((a.x + b.x + c.x + d.x) * fw0.x + (a.y + b.y + c.y + d.y) * fw0.y +
-                        (a.z + b.z + c.z + d.z) * fw1.x + (a.w + b.w + c.w + d.w) * fw1.y);
+        smean[i] = make_float4(0.25f * (a.x + b.x + c.x + d.x), 0.25f * (a.y + b.y + c.y + d.y),
+                               0.25f * (a.z + b.z + c.z + d.z), 0.25f * (a.w + b.w + c.w + d.w));
     }
+    __syncthreads();
+    for (int g = 0; g < 8; g++) {
+        int r = warp * 32 + g * 4;
+        const uint2* w0 = (const uint2*)(wk + (size_t)(r + 0) * D);
+        const uint2* w1 = (const uint2*)(wk + (size_t)(r + 1) * D);
+        const uint2* w2 = (const uint2*)(wk + (size_t)(r + 2) * D);
+        const uint2* w3 = (const uint2*)(wk + (size_t)(r + 3) * D);
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        for (int i = lane; i < D / 4; i += 32) {
+            float4 xv = smean[i];
+            uint2 u0 = w0[i], u1 = w1[i], u2 = w2[i], u3 = w3[i];
+            float2 f00 = h2f2(u0.x), f01 = h2f2(u0.y);
+            float2 f10 = h2f2(u1.x), f11 = h2f2(u1.y);
+            float2 f20 = h2f2(u2.x), f21 = h2f2(u2.y);
+            float2 f30 = h2f2(u3.x), f31 = h2f2(u3.y);
+            a0 += xv.x * f00.x + xv.y * f00.y + xv.z * f01.x + xv.w * f01.y;
+            a1 += xv.x * f10.x + xv.y * f10.y + xv.z * f11.x + xv.w * f11.y;
+            a2 += xv.x * f20.x + xv.y * f20.y + xv.z * f21.x + xv.w * f21.y;
+            a3 += xv.x * f30.x + xv.y * f30.y + xv.z * f31.x + xv.w * f31.y;
+        }
+        a0 = warp_sum(a0);
+        a1 = warp_sum(a1);
+        a2 = warp_sum(a2);
+        a3 = warp_sum(a3);
+        if (lane == 0) {
+            sx[r + 0] = a0;
+            sx[r + 1] = a1;
+            sx[r + 2] = a2;
+            sx[r + 3] = a3;
+        }
+    }
+    __syncthreads();
+    float acc = sx[tid];
     float sq = warp_sum(acc * acc);
     if (lane == 0) sred[warp] = sq;
     __syncthreads();
     if (tid == 0) sred[0] = rsqrtf((sred[0] + sred[1] + sred[2] + sred[3]) * (1.f / 128.f) + 1e-6f);
     __syncthreads();
     sx[tid] = acc * sred[0] * k_norm_w[tid];
+    __syncthreads();
+    if (tid < 64) {
+        float v0 = sx[tid], v1 = sx[tid + 64];
+        qsa_rope_128(v0, v1, tid, blk * 4, rope_theta);
+        half_t* dst = k_comp + (size_t)blk * 128;
+        dst[tid] = f2h(v0);
+        dst[tid + 64] = f2h(v1);
+    }
+}
+
+// (T <= SPEC_T、単一ストリーム) 4 トークン塊ごとの平均と wk [128][D] 射影を 32 ブロック並列で k_raw [n_emit][128] に書く。グリッド (32, 1)、128 スレッド
+extern "C" __global__ void qsa_k_proj_small(const float* xk, const float* k_tail, const half_t* wk, float* k_raw,
+                                            const int* posp, int T) {
+    PDL();
+    int pos0 = *posp, head = pos0 & 3, total = head + T, n_emit = total >> 2;
+    if (n_emit == 0) return;
+    __shared__ float4 smean[2][D / 4];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int e = 0; e < n_emit; e++) {
+        int r0 = e * 4;
+        const float4* p0 = (const float4*)(r0 + 0 < head ? k_tail + (size_t)(r0 + 0) * D : xk + (size_t)(r0 + 0 - head) * D);
+        const float4* p1 = (const float4*)(r0 + 1 < head ? k_tail + (size_t)(r0 + 1) * D : xk + (size_t)(r0 + 1 - head) * D);
+        const float4* p2 = (const float4*)(r0 + 2 < head ? k_tail + (size_t)(r0 + 2) * D : xk + (size_t)(r0 + 2 - head) * D);
+        const float4* p3 = (const float4*)(r0 + 3 < head ? k_tail + (size_t)(r0 + 3) * D : xk + (size_t)(r0 + 3 - head) * D);
+        for (int i = tid; i < D / 4; i += 128) {
+            float4 a = p0[i], b = p1[i], c = p2[i], d = p3[i];
+            smean[e][i] = make_float4(0.25f * (a.x + b.x + c.x + d.x), 0.25f * (a.y + b.y + c.y + d.y),
+                                      0.25f * (a.z + b.z + c.z + d.z), 0.25f * (a.w + b.w + c.w + d.w));
+        }
+    }
+    __syncthreads();
+    int row = blockIdx.x * 4 + warp;
+    const uint2* w = (const uint2*)(wk + (size_t)row * D);
+    float a0 = 0.f, a1 = 0.f;
+    if (n_emit == 1) {
+        for (int i = lane; i < D / 4; i += 32) {
+            float4 x0 = smean[0][i];
+            uint2 u = w[i];
+            float2 f0 = h2f2(u.x), f1 = h2f2(u.y);
+            a0 += x0.x * f0.x + x0.y * f0.y + x0.z * f1.x + x0.w * f1.y;
+        }
+        a0 = warp_sum(a0);
+        if (lane == 0) k_raw[row] = a0;
+    } else {
+        for (int i = lane; i < D / 4; i += 32) {
+            float4 x0 = smean[0][i], x1 = smean[1][i];
+            uint2 u = w[i];
+            float2 f0 = h2f2(u.x), f1 = h2f2(u.y);
+            a0 += x0.x * f0.x + x0.y * f0.y + x0.z * f1.x + x0.w * f1.y;
+            a1 += x1.x * f0.x + x1.y * f0.y + x1.z * f1.x + x1.w * f1.y;
+        }
+        a0 = warp_sum(a0);
+        a1 = warp_sum(a1);
+        if (lane == 0) {
+            k_raw[row] = a0;
+            k_raw[128 + row] = a1;
+        }
+    }
+}
+
+// (T <= SPEC_T、単一ストリーム) qsa_k_proj_small の後に k_seq / k_tail を更新し、k_raw [n_emit][128] を正規化して k_comp に書く。グリッド (3, 1)、128 スレッド
+extern "C" __global__ void qsa_k_commit_small(const float* xk, float* k_tail, float* k_seq, const float* k_raw,
+                                              const float* k_norm_w, half_t* k_comp, const int* posp, int T, float rope_theta) {
+    PDL();
+    int tid = threadIdx.x, pos0 = *posp, head = pos0 & 3, total = head + T, n_emit = total >> 2;
+    if (blockIdx.x == 0) {
+        if (!k_seq && T == 1) {
+            float4* dst = (float4*)(k_tail + (size_t)head * D);
+            const float4* src = (const float4*)xk;
+            for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+            return;
+        }
+        for (int r = 0; r < head; r++) {
+            float4* dst = (float4*)(k_seq + (size_t)r * D);
+            const float4* src = (const float4*)(k_tail + (size_t)r * D);
+            for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+        }
+        for (int t = 0; t < T; t++) {
+            float4* dst = (float4*)(k_seq + (size_t)(head + t) * D);
+            const float4* src = (const float4*)(xk + (size_t)t * D);
+            for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+        }
+        __syncthreads();
+        int new_head = total & 3, off = n_emit * 4;
+        for (int r = 0; r < new_head; r++) {
+            float4* dst = (float4*)(k_tail + (size_t)r * D);
+            const float4* src = (const float4*)(k_seq + (size_t)(off + r) * D);
+            for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+        }
+        return;
+    }
+    int e = blockIdx.x - 1;
+    if (e >= n_emit) return;
+    __shared__ float sx[128];
+    __shared__ float sred[4];
+    int warp = tid >> 5, lane = tid & 31, blk = (pos0 >> 2) + e;
+    float x = k_raw[(size_t)e * 128 + tid];
+    float sq = warp_sum(x * x);
+    if (lane == 0) sred[warp] = sq;
+    __syncthreads();
+    if (tid == 0) sred[0] = rsqrtf((sred[0] + sred[1] + sred[2] + sred[3]) * (1.f / 128.f) + 1e-6f);
+    __syncthreads();
+    sx[tid] = x * sred[0] * k_norm_w[tid];
     __syncthreads();
     if (tid < 64) {
         float v0 = sx[tid], v1 = sx[tid + 64];
@@ -6921,10 +7054,83 @@ extern "C" __global__ void qsa_k_norm_rope(const float* k_raw, const float* k_no
     }
 }
 
+// (T <= SPEC_T) Q 射影 wq [512][D] を 32 ブロック並列で q_raw [T][512] に書く。予算以下なら即終了する。グリッド (32, T)、128 スレッド
+extern "C" __global__ void qsa_q_raw_small(const float* xq, const half_t* wq, float* q_raw,
+                                           const int* posp, int T, int k_blk, int batch) {
+    PDL();
+    int t = blockIdx.y;
+    int pos = batch ? posp[t] : (*posp + t);
+    int n_blk = batch ? ((pos + 1) >> 2) : ((*posp + T) >> 2);
+    if (n_blk <= k_blk) return;
+    __shared__ float4 sx_in[D / 4];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float4* x4 = (const float4*)(xq + (size_t)t * D);
+    for (int i = tid; i < D / 4; i += 128) sx_in[i] = x4[i];
+    __syncthreads();
+    int r = (blockIdx.x * 4 + warp) * 4;
+    const uint2* w0 = (const uint2*)(wq + (size_t)(r + 0) * D);
+    const uint2* w1 = (const uint2*)(wq + (size_t)(r + 1) * D);
+    const uint2* w2 = (const uint2*)(wq + (size_t)(r + 2) * D);
+    const uint2* w3 = (const uint2*)(wq + (size_t)(r + 3) * D);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    for (int i = lane; i < D / 4; i += 32) {
+        float4 xv = sx_in[i];
+        uint2 u0 = w0[i], u1 = w1[i], u2 = w2[i], u3 = w3[i];
+        float2 f00 = h2f2(u0.x), f01 = h2f2(u0.y);
+        float2 f10 = h2f2(u1.x), f11 = h2f2(u1.y);
+        float2 f20 = h2f2(u2.x), f21 = h2f2(u2.y);
+        float2 f30 = h2f2(u3.x), f31 = h2f2(u3.y);
+        a0 += xv.x * f00.x + xv.y * f00.y + xv.z * f01.x + xv.w * f01.y;
+        a1 += xv.x * f10.x + xv.y * f10.y + xv.z * f11.x + xv.w * f11.y;
+        a2 += xv.x * f20.x + xv.y * f20.y + xv.z * f21.x + xv.w * f21.y;
+        a3 += xv.x * f30.x + xv.y * f30.y + xv.z * f31.x + xv.w * f31.y;
+    }
+    a0 = warp_sum(a0);
+    a1 = warp_sum(a1);
+    a2 = warp_sum(a2);
+    a3 = warp_sum(a3);
+    if (lane == 0) {
+        float* dst = q_raw + (size_t)t * 512 + r;
+        dst[0] = a0;
+        dst[1] = a1;
+        dst[2] = a2;
+        dst[3] = a3;
+    }
+}
+
+// (T <= SPEC_T) qsa_q_raw_small の後に RMSNorm + optional RoPE をかけて q_out [T, 4, 128] に書く。グリッド (4, T)、128 スレッド
+extern "C" __global__ void qsa_q_norm_small(const float* q_raw, const float* q_norm_w, float* q_out,
+                                            const int* posp, int T, int k_blk, int batch, float rope_theta) {
+    PDL();
+    int h = blockIdx.x, t = blockIdx.y;
+    int pos = batch ? posp[t] : (*posp + t);
+    int n_blk = batch ? ((pos + 1) >> 2) : ((*posp + T) >> 2);
+    if (n_blk <= k_blk) return;
+    __shared__ float sx[128];
+    __shared__ float sred[4];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float acc = q_raw[((size_t)t * 4 + h) * 128 + tid];
+    float sq = warp_sum(acc * acc);
+    if (lane == 0) sred[warp] = sq;
+    __syncthreads();
+    if (tid == 0) sred[0] = rsqrtf((sred[0] + sred[1] + sred[2] + sred[3]) * (1.f / 128.f) + 1e-6f);
+    __syncthreads();
+    sx[tid] = acc * sred[0] * q_norm_w[tid];
+    __syncthreads();
+    if (tid < 64) {
+        float v0 = sx[tid], v1 = sx[tid + 64];
+        qsa_rope_128(v0, v1, tid, pos, rope_theta);
+        float* dst = q_out + ((size_t)t * 4 + h) * 128;
+        dst[tid] = v0;
+        dst[tid + 64] = v1;
+    }
+}
+
 // (T <= SPEC_T) Q 射影 + RMSNorm + optional RoPE。予算以下なら即終了する。グリッド (4, T)、128 スレッド
 extern "C" __global__ void qsa_q_proj_small(const float* xq, const half_t* wq, const float* q_norm_w, float* q_out,
                                             const int* posp, int T, int k_blk, int batch, float rope_theta) {
     PDL();
+    __shared__ float4 sx_in[D / 4];
     __shared__ float sx[128];
     __shared__ float sred[4];
     int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -6932,14 +7138,40 @@ extern "C" __global__ void qsa_q_proj_small(const float* xq, const half_t* wq, c
     int n_blk = batch ? ((pos + 1) >> 2) : ((*posp + T) >> 2);
     if (n_blk <= k_blk) return;
     const float4* x4 = (const float4*)(xq + (size_t)t * D);
-    const uint2* w4 = (const uint2*)(wq + (size_t)(h * 128 + tid) * D);
-    float acc = 0.f;
-    for (int i = 0; i < D / 4; i++) {
-        float4 xv = x4[i];
-        uint2 wv = w4[i];
-        float2 fw0 = h2f2(wv.x), fw1 = h2f2(wv.y);
-        acc += xv.x * fw0.x + xv.y * fw0.y + xv.z * fw1.x + xv.w * fw1.y;
+    for (int i = tid; i < D / 4; i += 128) sx_in[i] = x4[i];
+    __syncthreads();
+    for (int g = 0; g < 8; g++) {
+        int r = warp * 32 + g * 4;
+        const uint2* w0 = (const uint2*)(wq + (size_t)(h * 128 + r + 0) * D);
+        const uint2* w1 = (const uint2*)(wq + (size_t)(h * 128 + r + 1) * D);
+        const uint2* w2 = (const uint2*)(wq + (size_t)(h * 128 + r + 2) * D);
+        const uint2* w3 = (const uint2*)(wq + (size_t)(h * 128 + r + 3) * D);
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        for (int i = lane; i < D / 4; i += 32) {
+            float4 xv = sx_in[i];
+            uint2 u0 = w0[i], u1 = w1[i], u2 = w2[i], u3 = w3[i];
+            float2 f00 = h2f2(u0.x), f01 = h2f2(u0.y);
+            float2 f10 = h2f2(u1.x), f11 = h2f2(u1.y);
+            float2 f20 = h2f2(u2.x), f21 = h2f2(u2.y);
+            float2 f30 = h2f2(u3.x), f31 = h2f2(u3.y);
+            a0 += xv.x * f00.x + xv.y * f00.y + xv.z * f01.x + xv.w * f01.y;
+            a1 += xv.x * f10.x + xv.y * f10.y + xv.z * f11.x + xv.w * f11.y;
+            a2 += xv.x * f20.x + xv.y * f20.y + xv.z * f21.x + xv.w * f21.y;
+            a3 += xv.x * f30.x + xv.y * f30.y + xv.z * f31.x + xv.w * f31.y;
+        }
+        a0 = warp_sum(a0);
+        a1 = warp_sum(a1);
+        a2 = warp_sum(a2);
+        a3 = warp_sum(a3);
+        if (lane == 0) {
+            sx[r + 0] = a0;
+            sx[r + 1] = a1;
+            sx[r + 2] = a2;
+            sx[r + 3] = a3;
+        }
     }
+    __syncthreads();
+    float acc = sx[tid];
     float sq = warp_sum(acc * acc);
     if (lane == 0) sred[warp] = sq;
     __syncthreads();

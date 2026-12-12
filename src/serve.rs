@@ -4,6 +4,7 @@
 
 use crate::gpu::{Drafter, Gpu, KvSnap, SPEC_T};
 use crate::kv_cache::{KvStore, KvTier, PausedKv};
+use crate::suffix::SuffixDrafter;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -329,21 +330,38 @@ pub struct Engine {
     /// RAM + SSD の 2 階層 KV キャッシュ。上限は OCTO_KV_GB / OCTO_KV_DISK_GB で変えられる
     kv: KvStore,
     draft: Option<Drafter>,
+    /// OCTO_SUFFIX=1 のとき、重みも VRAM も使わない SuffixDrafter (Strata 0.2.23) で投機的デコードする
+    suffix: Option<SuffixDrafter>,
     /// 下書きモデルが現在保持している文脈 (ストリーム番号, 位置)。複数ストリーム同時生成に入ると無効になる
     draft_owner: Option<(usize, usize)>,
 }
+
+/// 下書きモデル (DFlash2 ~0.65 GB / DSpark ~0.50 GB) + 作業領域と VRAM_MARGIN を安全に確保できる最小空き VRAM
+const DRAFT_VRAM_FLOOR: usize = 800 << 20;
 
 impl Engine {
     /// dir の tokenizer.json を読む。下書きモデル (dflash2.safetensors か mtp.safetensors) があれば読み、生成を投機的デコードにする。
     /// SQ 形式と GGUF では既定で使い (OCTO_DRAFT=0 で止める)、公式の重みでは検証が遅く下書きの時間を取り返せないことが多いので OCTO_DRAFT=1 のときだけ使う
     pub fn new(gpu: Gpu, dir: &std::path::Path) -> Self {
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer.json を読めない");
+        let suffix_on = std::env::var("OCTO_SUFFIX").is_ok_and(|v| v != "0");
+        let draft_env = std::env::var("OCTO_DRAFT").ok();
+        let explicit_on = draft_env.as_deref().is_some_and(|v| v != "0");
         let file = Drafter::file(dir);
-        let want = file.is_some() && std::env::var("OCTO_DRAFT").map_or(gpu.sq() || gpu.gguf(), |v| v != "0");
+        let mut want = !suffix_on && file.is_some() && draft_env.as_deref().map_or(gpu.sq() || gpu.gguf(), |v| v != "0");
         if want && gpu.host_kv() {
             eprintln!("global 層の KV が主記憶にあるので下書きモデルは使わない");
+            want = false;
+        } else if want && !explicit_on {
+            // Strata 0.2.23 ink_draft_rule.hpp Principle 1 (Residency First): 空き VRAM が足りないときは OOM を避けて下書きなしで起動する
+            let free = gpu.vram_free();
+            if free < DRAFT_VRAM_FLOOR {
+                eprintln!("VRAM の空きが {:.2} GB のため下書きモデルを読まない (OCTO_DRAFT=1 で強制読み込み)", free as f64 / 1e9);
+                want = false;
+            }
         }
-        let draft = file.filter(|_| want && !gpu.host_kv()).map(|f| Drafter::load(&gpu, &f));
+        let draft = file.filter(|_| want).map(|f| Drafter::load(&gpu, &f));
+        let suffix = (suffix_on && !gpu.host_kv()).then(SuffixDrafter::default);
         let kv = KvStore::from_env(gpu.kv_sig(draft.as_ref()));
         let id = |s: &str| tok.token_to_id(s).unwrap_or_else(|| panic!("{s} がない"));
         let sp = Special {
@@ -359,7 +377,7 @@ impl Engine {
             invoke_tool: id("<|content_invoke_tool_json|>"),
         };
         let n_streams = gpu.n_streams();
-        Self { gpu, tok, sp, cached: vec![vec![]; n_streams], kv, draft, draft_owner: None }
+        Self { gpu, tok, sp, cached: vec![vec![]; n_streams], kv, draft, suffix, draft_owner: None }
     }
 
     fn encode(&self, s: &str) -> Vec<u32> {
@@ -548,10 +566,16 @@ impl Engine {
         let (mut n, mut steps, mut t_draft, mut t_verify) = (0, 0, 0f64, 0f64);
         let greedy = p.temperature <= 0.0 || p.top_k == 1;
         let mut rng = p.seed | 1;
-        let use_draft = self.draft.is_some() && self.draft_owner == Some((0, self.gpu.stream_pos(0)));
+        let use_model_draft = self.draft.is_some() && self.draft_owner == Some((0, self.gpu.stream_pos(0)));
+        let use_suffix = !use_model_draft && self.suffix.is_some();
+        if use_suffix && let Some(sfx) = self.suffix.as_mut() {
+            sfx.reset();
+            let hist: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+            sfx.append(&hist);
+        }
         // if let で self.draft を借りたままにすると、中の self.emit を呼べない
         #[allow(clippy::unnecessary_unwrap)]
-        let mut finish = if use_draft {
+        let mut finish = if use_model_draft || use_suffix {
             // 投機的デコード: 下書きをまとめて検証し、本体の分布から選んだトークンと一致した先頭までを受け入れる。
             // 1行ごとの選び方は1トークンずつ生成するときと同じなので、出力の分布は変わらない
             let (mut next, mut next_lp) = pick_with_logprob(&self.tok, &logits, p, greedy, &mut rng);
@@ -568,7 +592,12 @@ impl Engine {
                 let mut chunk_lps: Vec<Option<TokenLogprob>> = Vec::with_capacity(SPEC_T);
                 chunk_lps.push(next_lp.take());
                 let tm = Instant::now();
-                chunk.extend(self.draft.as_mut().unwrap().draft(&self.gpu, next, room - 1));
+                if use_model_draft {
+                    chunk.extend(self.draft.as_mut().unwrap().draft(&self.gpu, next, room - 1));
+                } else if let Some(sfx) = self.suffix.as_mut() {
+                    sfx.append(&[next as i32]);
+                    chunk.extend(sfx.propose(room - 1).into_iter().map(|t| t as u32));
+                }
                 t_draft += tm.elapsed().as_secs_f64();
                 let tm = Instant::now();
                 let amax = self.gpu.verify_stream(0, &chunk);
@@ -592,8 +621,13 @@ impl Engine {
                 };
                 t_verify += tm.elapsed().as_secs_f64();
                 self.gpu.rewind_stream(0, a, chunk.len());
-                self.draft.as_mut().unwrap().add_ctx(&self.gpu, a);
-                self.draft_owner = Some((0, self.gpu.stream_pos(0)));
+                if use_model_draft {
+                    self.draft.as_mut().unwrap().add_ctx(&self.gpu, a);
+                    self.draft_owner = Some((0, self.gpu.stream_pos(0)));
+                } else if let Some(sfx) = self.suffix.as_mut() {
+                    let acc: Vec<i32> = chunk[1..a].iter().map(|&t| t as i32).collect();
+                    sfx.append(&acc);
+                }
                 self.cached[0].extend_from_slice(&chunk[..a]);
                 steps += 1;
                 let mut stop = false;
@@ -2033,6 +2067,17 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 let (next, next_lp) = active[pidx].pick(&engine.tok, &logits);
                 active[pidx].phase = Phase::Decode { next, next_lp, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 };
                 let siblings = std::mem::take(&mut active[pidx].siblings);
+                if siblings.is_empty()
+                    && active.len() == 1
+                    && paused.is_empty()
+                    && pending_siblings.is_empty()
+                    && let Some(sfx) = engine.suffix.as_mut()
+                {
+                    sfx.reset();
+                    let hist: Vec<i32> = full_prompt.iter().map(|&t| t as i32).collect();
+                    sfx.append(&hist);
+                    engine.draft_owner = Some((si, full_prompt.len()));
+                }
                 if !siblings.is_empty() {
                     let mut snap = KvSnap::default();
                     engine.gpu.save_kv_stream(si, None, &mut snap, &full_prompt);
@@ -2052,10 +2097,10 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             }
         }
 
-        // 1 本だけ稼働中で下書きモデルが同期済みなら、従来どおり投機的デコードを 1 ステップ進める
+        // 1 本だけ稼働中で下書きモデル (または SuffixDrafter) が同期済みなら、投機的デコードを 1 ステップ進める
         if active.len() == 1
             && matches!(active[0].phase, Phase::Decode { .. })
-            && engine.draft.is_some()
+            && (engine.draft.is_some() || engine.suffix.is_some())
             && engine.draft_owner == Some((active[0].si, engine.gpu.stream_pos(active[0].si)))
         {
             let si = active[0].si;
@@ -2095,6 +2140,9 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             let tm = Instant::now();
             if let Some(d) = engine.draft.as_mut() {
                 chunk.extend(d.draft(&engine.gpu, next, room - 1));
+            } else if let Some(sfx) = engine.suffix.as_mut() {
+                sfx.append(&[next as i32]);
+                chunk.extend(sfx.propose(room - 1).into_iter().map(|t| t as u32));
             }
             let dt_draft = tm.elapsed().as_secs_f64();
             let tm = Instant::now();
@@ -2120,6 +2168,9 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             engine.gpu.rewind_stream(si, a, chunk.len());
             if let Some(d) = engine.draft.as_mut() {
                 d.add_ctx(&engine.gpu, a);
+            } else if let Some(sfx) = engine.suffix.as_mut() {
+                let acc: Vec<i32> = chunk[1..a].iter().map(|&t| t as i32).collect();
+                sfx.append(&acc);
             }
             engine.draft_owner = Some((si, engine.gpu.stream_pos(si)));
             engine.cached[si].extend_from_slice(&chunk[..a]);
