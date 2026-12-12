@@ -80,6 +80,36 @@ fn parse_stop(v: &Value) -> Result<Vec<String>, String> {
     }
 }
 
+/// response_format の指定。json_schema は無視せず明示的にエラーにする
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseFormat {
+    Text,
+    JsonObject,
+}
+
+fn parse_response_format(v: &Value) -> Result<ResponseFormat, String> {
+    match v {
+        Value::Null => Ok(ResponseFormat::Text),
+        Value::Object(map) => match map.get("type").and_then(Value::as_str) {
+            Some("text") => Ok(ResponseFormat::Text),
+            Some("json_object") => Ok(ResponseFormat::JsonObject),
+            Some("json_schema") => Err("response_format の json_schema は未対応 (type は text か json_object)".into()),
+            Some(other) => Err(format!("response_format の type {other} は使えない")),
+            None => Err("response_format に type がない".into()),
+        },
+        _ => Err("response_format はオブジェクト".into()),
+    }
+}
+
+/// response_format が json_object のとき、生成した本文を JSON オブジェクトとして検証する
+fn validate_json_object(text: &str) -> Result<(), String> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(_)) => Ok(()),
+        Ok(_) => Err("invalid JSON: JSON オブジェクトではない".into()),
+        Err(e) => Err(format!("invalid JSON: {e}")),
+    }
+}
+
 /// 生成した文章の断片。思考 (reasoning_content) と本文 (content) を分けて返す
 pub enum Piece {
     Thinking(String),
@@ -824,6 +854,7 @@ struct ParsedReq {
     prompt: Vec<u32>,
     params: Params,
     forced: Option<String>,
+    response_format: ResponseFormat,
     stream: bool,
     include_usage: bool,
     created: u64,
@@ -831,6 +862,7 @@ struct ParsedReq {
 }
 
 fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String> {
+    let response_format = parse_response_format(&req["response_format"])?;
     let choice = parse_tool_choice(&req["tool_choice"])?;
     let mut tools = req["tools"].as_array().cloned().unwrap_or_default();
     match &choice {
@@ -884,6 +916,7 @@ fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String>
         prompt,
         params,
         forced,
+        response_format,
         stream: req["stream"].as_bool() == Some(true),
         include_usage: req["stream_options"]["include_usage"].as_bool() == Some(true),
         created,
@@ -896,27 +929,57 @@ enum Phase {
     Decode { next: u32, t0: Instant, steps: usize, t_draft: f64, t_verify: f64 },
 }
 
+const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+
 enum Sink {
-    Stream { s: TcpStream, id: String, created: u64, seed_low: u64, include_usage: bool, calls: usize },
-    Buffered { s: TcpStream, id: String, created: u64, seed_low: u64, thinking: String, text: String, calls: Vec<Value> },
+    Stream {
+        s: TcpStream,
+        id: String,
+        created: u64,
+        seed_low: u64,
+        include_usage: bool,
+        response_format: ResponseFormat,
+        text: String,
+        deferred: Vec<Value>,
+        calls: usize,
+    },
+    Buffered {
+        s: TcpStream,
+        id: String,
+        created: u64,
+        seed_low: u64,
+        response_format: ResponseFormat,
+        thinking: String,
+        text: String,
+        calls: Vec<Value>,
+    },
 }
 
 impl Sink {
-    fn open_stream(mut s: TcpStream, id: String, created: u64, seed_low: u64, include_usage: bool) -> std::io::Result<Self> {
-        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
-        let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+    fn open_stream(mut s: TcpStream, id: String, created: u64, seed_low: u64, include_usage: bool, response_format: ResponseFormat) -> std::io::Result<Self> {
+        let first = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null}]});
-        write!(s, "data: {chunk}\n\n")?;
-        s.flush()?;
-        Ok(Self::Stream { s, id, created, seed_low, include_usage, calls: 0 })
+        let mut deferred = Vec::new();
+        if response_format == ResponseFormat::JsonObject {
+            deferred.push(first);
+        } else {
+            write!(s, "{SSE_HEAD}data: {first}\n\n")?;
+            s.flush()?;
+        }
+        Ok(Self::Stream { s, id, created, seed_low, include_usage, response_format, text: String::new(), deferred, calls: 0 })
     }
 
     fn emit_piece(&mut self, piece: Piece, forced: Option<&str>) -> bool {
         match self {
-            Self::Stream { s, id, created, seed_low, calls, .. } => {
+            Self::Stream { s, id, created, seed_low, response_format, text, deferred, calls, .. } => {
                 let delta = match piece {
                     Piece::Thinking(t) => json!({"reasoning_content": t}),
-                    Piece::Text(t) => json!({"content": t}),
+                    Piece::Text(t) => {
+                        if *response_format == ResponseFormat::JsonObject {
+                            *text += &t;
+                        }
+                        json!({"content": t})
+                    }
                     Piece::Tool(t) => {
                         let cid = format!("call_{created:x}{seed_low:x}_{calls}");
                         match tool_call(&t, cid, *calls, forced) {
@@ -924,13 +987,23 @@ impl Sink {
                                 *calls += 1;
                                 json!({"tool_calls": [c]})
                             }
-                            None => json!({"content": t}),
+                            None => {
+                                if *response_format == ResponseFormat::JsonObject {
+                                    *text += &t;
+                                }
+                                json!({"content": t})
+                            }
                         }
                     }
                 };
                 let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": Value::Null}]});
-                write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_ok()
+                if *response_format == ResponseFormat::JsonObject {
+                    deferred.push(chunk);
+                    true
+                } else {
+                    write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_ok()
+                }
             }
             Self::Buffered { created, seed_low, thinking, text, calls, .. } => {
                 match piece {
@@ -952,7 +1025,17 @@ impl Sink {
     fn finish(self, finish: &str, n_prompt: usize, n_gen: usize) {
         let usage = json!({"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen});
         match self {
-            Self::Stream { mut s, id, created, include_usage, calls, .. } => {
+            Self::Stream { mut s, id, created, include_usage, response_format, text, deferred, calls, .. } => {
+                if response_format == ResponseFormat::JsonObject && (calls == 0 || !text.trim().is_empty()) {
+                    if let Err(msg) = validate_json_object(&text) {
+                        let _ = respond(&mut s, 400, &err_json(&msg));
+                        return;
+                    }
+                    let _ = write!(s, "{SSE_HEAD}");
+                    for chunk in deferred {
+                        let _ = write!(s, "data: {chunk}\n\n");
+                    }
+                }
                 let finish = if calls > 0 && finish == "stop" { "tool_calls" } else { finish };
                 let end = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]});
@@ -964,7 +1047,14 @@ impl Sink {
                 let _ = write!(s, "data: [DONE]\n\n");
                 let _ = s.flush();
             }
-            Self::Buffered { mut s, id, created, thinking, text, calls, .. } => {
+            Self::Buffered { mut s, id, created, response_format, thinking, text, calls, .. } => {
+                if response_format == ResponseFormat::JsonObject
+                    && (calls.is_empty() || !text.trim().is_empty())
+                    && let Err(msg) = validate_json_object(&text)
+                {
+                    let _ = respond(&mut s, 400, &err_json(&msg));
+                    return;
+                }
                 let mut msg = json!({"role": "assistant", "content": text});
                 if !thinking.is_empty() {
                     msg["reasoning_content"] = json!(thinking);
@@ -1130,7 +1220,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 };
                 let seed_low = parsed.params.seed & 0xffffff;
                 let sink = if parsed.stream {
-                    match Sink::open_stream(s, parsed.id, parsed.created, seed_low, parsed.include_usage) {
+                    match Sink::open_stream(s, parsed.id, parsed.created, seed_low, parsed.include_usage, parsed.response_format) {
                         Ok(sk) => sk,
                         Err(e) => {
                             eprintln!("接続のエラー: {e}");
@@ -1138,7 +1228,16 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                         }
                     }
                 } else {
-                    Sink::Buffered { s, id: parsed.id, created: parsed.created, seed_low, thinking: String::new(), text: String::new(), calls: vec![] }
+                    Sink::Buffered {
+                        s,
+                        id: parsed.id,
+                        created: parsed.created,
+                        seed_low,
+                        response_format: parsed.response_format,
+                        thinking: String::new(),
+                        text: String::new(),
+                        calls: vec![],
+                    }
                 };
                 let si = pick_free_slot(engine, &active, &parsed.prompt);
                 let (reused, reused_tier) = engine.prepare_slot(si, &parsed.prompt, active.is_empty() && paused.is_empty());
@@ -1534,5 +1633,99 @@ mod stop_tests {
         assert_eq!(emitted, "abc");
         assert_eq!(hold, "E");
         assert!(!matched);
+    }
+}
+
+#[cfg(test)]
+mod response_format_tests {
+    use super::*;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let s = l.accept().unwrap().0;
+        (s, c)
+    }
+
+    #[test]
+    fn parses_response_format() {
+        assert_eq!(parse_response_format(&Value::Null).unwrap(), ResponseFormat::Text);
+        assert_eq!(parse_response_format(&json!({"type": "text"})).unwrap(), ResponseFormat::Text);
+        assert_eq!(parse_response_format(&json!({"type": "json_object"})).unwrap(), ResponseFormat::JsonObject);
+        assert!(parse_response_format(&json!({"type": "json_schema", "json_schema": {"name": "x"}})).is_err());
+        assert!(parse_response_format(&json!({"type": "xml"})).is_err());
+        assert!(parse_response_format(&json!({})).is_err());
+        assert!(parse_response_format(&json!("json_object")).is_err());
+    }
+
+    #[test]
+    fn validates_json_object() {
+        assert!(validate_json_object(r#"{"city":"東京","pop":14000000}"#).is_ok());
+        assert!(validate_json_object("  \n{\"ok\": true}\n ").is_ok());
+        let err_plain = validate_json_object("東京").unwrap_err();
+        assert!(err_plain.contains("invalid JSON"), "{err_plain}");
+        let err_arr = validate_json_object("[1, 2, 3]").unwrap_err();
+        assert!(err_arr.contains("invalid JSON"), "{err_arr}");
+        let err_empty = validate_json_object("").unwrap_err();
+        assert!(err_empty.contains("invalid JSON"), "{err_empty}");
+    }
+
+    #[test]
+    fn buffered_and_stream_sink_enforce_json_object() {
+        // Buffered: 不正な JSON は HTTP 400 + invalid JSON
+        let (s, mut c) = pair();
+        let mut sink = Sink::Buffered {
+            s,
+            id: "chatcmpl-1".into(),
+            created: 1,
+            seed_low: 1,
+            response_format: ResponseFormat::JsonObject,
+            thinking: String::new(),
+            text: String::new(),
+            calls: vec![],
+        };
+        sink.emit_piece(Piece::Text("not json".into()), None);
+        sink.finish("stop", 10, 2);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 400 Bad Request"), "{raw}");
+        assert!(raw.contains("invalid JSON"), "{raw}");
+
+        // Buffered: 正常な JSON オブジェクトは HTTP 200
+        let (s, mut c) = pair();
+        let mut sink = Sink::Buffered {
+            s,
+            id: "chatcmpl-2".into(),
+            created: 1,
+            seed_low: 1,
+            response_format: ResponseFormat::JsonObject,
+            thinking: String::new(),
+            text: String::new(),
+            calls: vec![],
+        };
+        sink.emit_piece(Piece::Text(r#"{"ok":1}"#.into()), None);
+        sink.finish("stop", 10, 4);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+
+        // Stream: json_object で不正なら HTTP 400 を返し、正常なら SSE を流す
+        let (s, mut c) = pair();
+        let mut sink = Sink::open_stream(s, "chatcmpl-3".into(), 1, 1, false, ResponseFormat::JsonObject).unwrap();
+        sink.emit_piece(Piece::Text("{broken".into()), None);
+        sink.finish("stop", 5, 2);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 400 Bad Request"), "{raw}");
+        assert!(raw.contains("invalid JSON"), "{raw}");
+
+        let (s, mut c) = pair();
+        let mut sink = Sink::open_stream(s, "chatcmpl-4".into(), 1, 1, true, ResponseFormat::JsonObject).unwrap();
+        sink.emit_piece(Piece::Text(r#"{"a":2}"#.into()), None);
+        sink.finish("stop", 5, 3);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        assert!(raw.contains("data: [DONE]"), "{raw}");
     }
 }
