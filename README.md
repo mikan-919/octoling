@@ -298,6 +298,7 @@ prompt 22 tokens (10 reused, prefill 58 ms), generated 101 tokens (126.2 tok/s, 
 | `reasoning_effort` | 思考の量。下の表 | `high`（0.9） |
 | `max_tokens`・`max_completion_tokens` | 生成するトークン数の上限 | 文脈長の上限 |
 | `temperature`・`top_p`・`top_k` | サンプリングの設定。`temperature` が 0 なら貪欲法 | 1.0・1.0・0（使わない） |
+| `n` | 1 回のリクエストで生成する候補の数（1〜128）。各候補は独立な種（`seed` から派生）で生成して `choices` に返す | 1 |
 | `seed` | 乱数の種 | 時刻から決める |
 | `stream` | `true` で Server-Sent Events で流す | `false` |
 | `stream_options.include_usage` | 流す時に、最後にトークン数を送る | `false` |
@@ -409,7 +410,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 - 文章だけを扱います。`content` に画像などの文章以外の部分があると HTTP 400 を返します。
 - モデルは Inkling-2 Mini だけです。
 - リクエストは1つずつ処理します。
-- サンプリングは `temperature`・`top_p`・`top_k`・`seed`・`stop` だけです。`stop` は文字列か配列で、その文字列が出たら生成を止め、`finish_reason` は `stop` にします。`n`・`logprobs` などは無視します。
+- サンプリングと生成数の指定は `temperature`・`top_p`・`top_k`・`seed`・`stop`・`n` です。`stop` は文字列か配列で、その文字列が出たら生成を止め、`finish_reason` は `stop` にします。`logprobs` などは無視します。
 - `response_format` は `{"type": "text"}` と `{"type": "json_object"}` を受け付けます。`json_object` は生成後の本文を JSON オブジェクトとして検証し、検証に失敗したときは HTTP 400（`invalid JSON: ...`）を返します（トークン選択の文法強制はしないため、プロンプトでも JSON 出力を指示してください）。`{"type": "json_schema", ...}` は無視せず HTTP 400 を返します。
 - 投機的デコードの出力は、下書きなしの貪欲法の出力と同じとは限りません。確かめる計算（複数トークン）と1トークンずつの計算で足し算の順番が違い、第1候補と第2候補の差が小さい所で選ぶトークンが変わることがあります。
 - 認証はありません。外から接続できるアドレスで待ち受ける時は注意してください。
