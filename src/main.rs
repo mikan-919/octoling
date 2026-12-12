@@ -10,10 +10,12 @@ const USAGE: &str = "使い方:
   octoling [オプション] serve <重みのディレクトリ> [待ち受けアドレス (既定 127.0.0.1:8080)]
       OpenAI 互換の API (POST /v1/chat/completions, GET /v1/models)。同時ストリーム数は OCTO_STREAMS (既定 4、最大 8)、KV オフロードは OCTO_KV_GB / OCTO_KV_DISK_GB / OCTO_KV_DIR / OCTO_SWAP_TOKENS で調整できる
   octoling [オプション] chat <重みのディレクトリ> <メッセージ> [reasoning_effort (既定 high)]
-      1回だけ質問し、答えを流して表示する。思考は灰色で出す
+      1回だけ質問し、答えを流して表示する。思考は灰色で出す。--logprobs / --top-logprobs <数> で各トークンの対数確率を標準エラーに出す
   octoling [オプション] bench <重みのディレクトリ> <トークンID,トークンID,...> [生成するトークン数]
       prefill と貪欲法の生成の速さを測る。@ファイル名 でファイルから読む。; で区切ると複数のプロンプトを続けて測る (読み込みは1回、OCTO_REPEAT 回繰り返す)。OCTO_STEP=1 で1トークンずつ、OCTO_CPU=1 で CPU だけで処理する
-オプション (QSA Indexer):
+オプション (chat / QSA Indexer):
+  --logprobs             chat で各生成トークンの対数確率を出す
+  --top-logprobs <数>    chat で各トークン位置の上位候補も出す (0〜20、--logprobs を有効化)
   --qsa-indexer <パス>   QSAW v1 ファイルまたはディレクトリのパス (環境変数 OCTO_QSA でも指定可。重みディレクトリ内の QSAW は自動検出、OCTO_QSA=0 で無効化)
   --qsa-budget <数>      疎注意のトークン予算 (既定 4096、OCTO_QSA_BUDGET)
   --qsa-local <数>       末尾に必ず残す local トークン数 (既定 256、OCTO_QSA_LOCAL)
@@ -21,17 +23,30 @@ const USAGE: &str = "使い方:
 重みのディレクトリには tokenizer.json と、公式の model-00001-of-00001.safetensors、GSQ-RCO の .gguf、または Strata の SQ-10 (.strata) を置く
 文脈長の上限は OCTO_CTX (既定 8192)。それより長くすると VRAM に空きがないとき global 層の KV を主記憶に置く (1 トークン 32 KB)";
 
-fn parse_args(raw: Vec<String>) -> (Vec<String>, Option<PathBuf>, QsaConfig) {
+fn parse_args(raw: Vec<String>) -> (Vec<String>, Option<PathBuf>, QsaConfig, bool, usize) {
     let mut pos = Vec::with_capacity(raw.len());
     let mut qsa_path = None;
     let mut qsa_cfg = QsaConfig::from_env();
+    let mut logprobs = false;
+    let mut top_logprobs = 0usize;
     let mut it = raw.into_iter();
     if let Some(prog) = it.next() {
         pos.push(prog);
     }
     while let Some(arg) = it.next() {
         let next_val = |it: &mut std::vec::IntoIter<String>, flag: &str| -> String { it.next().unwrap_or_else(|| panic!("{flag} に値が必要")) };
-        if let Some(v) = arg.strip_prefix("--qsa-indexer=") {
+        if arg == "--logprobs" {
+            logprobs = true;
+        } else if let Some(v) = arg.strip_prefix("--top-logprobs=") {
+            top_logprobs = v.parse().unwrap_or_else(|_| panic!("--top-logprobs は 0〜20 の整数 ({v})"));
+            assert!(top_logprobs <= 20, "--top-logprobs は 0〜20 の整数 ({top_logprobs})");
+            logprobs = true;
+        } else if arg == "--top-logprobs" {
+            let v = next_val(&mut it, "--top-logprobs");
+            top_logprobs = v.parse().unwrap_or_else(|_| panic!("--top-logprobs は 0〜20 の整数 ({v})"));
+            assert!(top_logprobs <= 20, "--top-logprobs は 0〜20 の整数 ({top_logprobs})");
+            logprobs = true;
+        } else if let Some(v) = arg.strip_prefix("--qsa-indexer=") {
             qsa_path = Some(PathBuf::from(v));
         } else if arg == "--qsa-indexer" {
             qsa_path = Some(PathBuf::from(next_val(&mut it, "--qsa-indexer")));
@@ -54,11 +69,11 @@ fn parse_args(raw: Vec<String>) -> (Vec<String>, Option<PathBuf>, QsaConfig) {
             pos.push(arg);
         }
     }
-    (pos, qsa_path, qsa_cfg)
+    (pos, qsa_path, qsa_cfg, logprobs, top_logprobs)
 }
 
 fn main() {
-    let (args, qsa_path, qsa_cfg) = parse_args(std::env::args().collect());
+    let (args, qsa_path, qsa_cfg, logprobs, top_logprobs) = parse_args(std::env::args().collect());
     if args.len() < 3 {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -76,20 +91,42 @@ fn main() {
             let msgs = [Msg { role: "user".into(), content: vec![args[3].clone()], ..Default::default() }];
             let prompt = engine.prompt(&msgs, &[], e).unwrap();
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
-            let p = Params { max_tokens: usize::MAX, temperature: 1.0, top_p: 1.0, top_k: 0, seed, first_tokens: None, stop: Vec::new() };
+            let p =
+                Params { max_tokens: usize::MAX, temperature: 1.0, top_p: 1.0, top_k: 0, seed, first_tokens: None, stop: Vec::new(), logprobs, top_logprobs };
+            let mut collected = Vec::new();
             let t0 = Instant::now();
             let (finish, n) = engine
-                .generate(&prompt, &p, |piece| {
-                    match piece {
-                        Piece::Thinking(t) => print!("\x1b[90m{t}\x1b[0m"),
-                        Piece::Text(t) => print!("{t}"),
-                        Piece::Tool(_) => {}
+                .generate_with_logprobs(&prompt, &p, |piece, lps| {
+                    let kind = match &piece {
+                        Piece::Thinking(t) => {
+                            print!("\x1b[90m{t}\x1b[0m");
+                            "thinking"
+                        }
+                        Piece::Text(t) => {
+                            print!("{t}");
+                            "content"
+                        }
+                        Piece::Tool(_) => "tool",
+                    };
+                    if logprobs {
+                        for lp in lps {
+                            collected.push((kind, lp));
+                        }
                     }
                     std::io::stdout().flush().is_ok()
                 })
                 .unwrap_or_else(|e| panic!("{e}"));
             let dt = t0.elapsed().as_secs_f64();
             eprintln!("\n[{finish}: プロンプト {} トークン、生成 {n} トークン、{dt:.1} 秒、{:.1} tok/s]", prompt.len(), n as f64 / dt);
+            for (idx, (kind, lp)) in collected.iter().enumerate() {
+                let top_str = if lp.top.is_empty() {
+                    String::new()
+                } else {
+                    let items: Vec<String> = lp.top.iter().map(|c| format!("{:?}:{:.4}", c.token, c.logprob)).collect();
+                    format!(" | top: {}", items.join(" "))
+                };
+                eprintln!("  [{idx:>4} {kind:<8}] id={:<6} {:?} logprob={:.4}{top_str}", lp.chosen.id, lp.chosen.token, lp.chosen.logprob);
+            }
         }
         "bench" if args.len() >= 4 => bench(model, &args[3], args.get(4).map_or(0, |n| n.parse().unwrap())),
         _ => {

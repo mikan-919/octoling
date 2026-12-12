@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 
@@ -36,6 +36,48 @@ pub struct Params {
     pub first_tokens: Option<Vec<u32>>,
     /// stop になったら生成をやめる。文字列または配列はすべて。空の文字列は除く
     pub stop: Vec<String>,
+    /// 各トークン位置の対数確率を返すか
+    pub logprobs: bool,
+    /// 各トークン位置で返す上位候補の数 (0〜20)
+    pub top_logprobs: usize,
+}
+
+/// 1 トークン候補の文字列・UTF-8 バイト列・対数確率
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenCandidate {
+    pub id: u32,
+    pub token: String,
+    pub bytes: Option<Vec<u8>>,
+    pub logprob: f64,
+}
+
+impl TokenCandidate {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "token": self.token,
+            "logprob": self.logprob,
+            "bytes": self.bytes,
+        })
+    }
+}
+
+/// 生成した 1 トークン位置の対数確率と上位候補
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprob {
+    pub chosen: TokenCandidate,
+    pub top: Vec<TokenCandidate>,
+}
+
+impl TokenLogprob {
+    pub fn to_json(&self) -> Value {
+        let top: Vec<Value> = self.top.iter().map(TokenCandidate::to_json).collect();
+        json!({
+            "token": self.chosen.token,
+            "logprob": self.chosen.logprob,
+            "bytes": self.chosen.bytes,
+            "top_logprobs": top,
+        })
+    }
 }
 
 /// tool_choice の指定
@@ -136,6 +178,126 @@ fn derive_seed(base_seed: u64, index: usize) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
     z ^ (z >> 31)
+}
+
+const MAX_TOP_LOGPROBS: u64 = 20;
+
+/// logprobs と top_logprobs の指定を読む
+fn parse_logprobs(v_lp: &Value, v_top: &Value) -> Result<(bool, usize), String> {
+    let logprobs = match v_lp {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err("logprobs は真偽値".into()),
+    };
+    let top_logprobs = match v_top {
+        Value::Null => 0,
+        Value::Number(num) => match num.as_u64() {
+            Some(k) if k <= MAX_TOP_LOGPROBS => {
+                if !logprobs && k > 0 {
+                    return Err("top_logprobs を使うには logprobs を true にする".into());
+                }
+                k as usize
+            }
+            _ => return Err(format!("top_logprobs は 0〜{MAX_TOP_LOGPROBS} の整数")),
+        },
+        _ => return Err(format!("top_logprobs は 0〜{MAX_TOP_LOGPROBS} の整数")),
+    };
+    Ok((logprobs, top_logprobs))
+}
+
+/// GPT-2 ByteLevel BPE の文字 → 元バイト逆引き表
+static GPT2_CHAR_TO_BYTE: LazyLock<HashMap<char, u8>> = LazyLock::new(|| {
+    let mut map = HashMap::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u8..=255 {
+        let direct = (b'!'..=b'~').contains(&b) || (0xA1..=0xAC).contains(&b) || b >= 0xAE;
+        let ch = if direct {
+            char::from(b)
+        } else {
+            let c = char::from_u32(256 + extra).unwrap();
+            extra += 1;
+            c
+        };
+        map.insert(ch, b);
+    }
+    map
+});
+
+fn decode_token_repr(tok: Option<&Tokenizer>, id: u32) -> (String, Option<Vec<u8>>) {
+    let Some(tok) = tok else {
+        return (format!("tok_{id}"), None);
+    };
+    if id >= 199998 {
+        let s = tok.id_to_token(id).unwrap_or_else(|| format!("<|{id}|>"));
+        return (s, None);
+    }
+    if let Some(piece) = tok.id_to_token(id) {
+        let mut raw = Vec::with_capacity(piece.len());
+        let mut all_mapped = true;
+        for ch in piece.chars() {
+            if let Some(&b) = GPT2_CHAR_TO_BYTE.get(&ch) {
+                raw.push(b);
+            } else {
+                all_mapped = false;
+                break;
+            }
+        }
+        if all_mapped {
+            let text = match std::str::from_utf8(&raw) {
+                Ok(s) => s.to_string(),
+                Err(_) => raw.iter().map(|b| format!("\\x{b:02x}")).collect(),
+            };
+            return (text, Some(raw));
+        }
+    }
+    let s = tok.decode(&[id], false).unwrap_or_default();
+    let bytes = s.as_bytes().to_vec();
+    (s, Some(bytes))
+}
+
+/// softcap 後の logits から log_softmax を計算し、選ばれたトークンと上位 top_k 個の対数確率を返す
+pub fn compute_token_logprob(tok: Option<&Tokenizer>, logits: &[f32], chosen_id: u32, top_k: usize) -> TokenLogprob {
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_z = if max_l.is_finite() {
+        let max_d = max_l as f64;
+        let sum_exp: f64 = logits.iter().map(|&x| if x.is_finite() { (x as f64 - max_d).exp() } else { 0.0 }).sum();
+        max_d + sum_exp.ln()
+    } else {
+        f64::NAN
+    };
+    let lp_of = |id: u32| -> f64 {
+        let v = logits.get(id as usize).copied().unwrap_or(f32::NEG_INFINITY);
+        if v.is_finite() && log_z.is_finite() {
+            let lp = (v as f64) - log_z;
+            if lp.is_finite() { lp } else { -9999.0 }
+        } else {
+            -9999.0
+        }
+    };
+    let make_cand = |id: u32| -> TokenCandidate {
+        let (token, bytes) = decode_token_repr(tok, id);
+        TokenCandidate { id, token, bytes, logprob: lp_of(id) }
+    };
+    let k = top_k.min(logits.len());
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+    if k > 0 {
+        for (i, &x) in logits.iter().enumerate() {
+            if best.len() < k || x > best[best.len() - 1].1 {
+                let pos = best.iter().position(|&(_, bx)| x > bx).unwrap_or(best.len());
+                best.insert(pos, (i as u32, x));
+                if best.len() > k {
+                    best.pop();
+                }
+            }
+        }
+    }
+    TokenLogprob { chosen: make_cand(chosen_id), top: best.into_iter().map(|(id, _)| make_cand(id)).collect() }
+}
+
+fn pick_with_logprob(tok: &Tokenizer, logits: &[f32], p: &Params, greedy: bool, rng: &mut u64) -> (u32, Option<TokenLogprob>) {
+    let id = if greedy { argmax(logits) } else { sample(logits, p, rng) };
+    let lp = p.logprobs.then(|| compute_token_logprob(Some(tok), logits, id, p.top_logprobs));
+    (id, lp)
 }
 
 /// 生成した文章の断片。思考 (reasoning_content) と本文 (content) を分けて返す
@@ -348,6 +510,17 @@ impl Engine {
     /// プロンプトの続きを生成し、断片ができるたびに on に渡す。on が false を返したら止める。
     /// 返り値は (終わった理由 "stop" か "length", 生成したトークン数)
     pub fn generate(&mut self, prompt: &[u32], p: &Params, mut on: impl FnMut(Piece) -> bool) -> Result<(&'static str, usize), String> {
+        self.generate_with_logprobs(prompt, p, |piece, _| on(piece))
+    }
+
+    /// プロンプトの続きを生成し、断片とその区間に対応するトークンごとの対数確率 (p.logprobs が true のとき) を on に渡す。
+    /// 投機的デコード経路でも、確定した各トークン位置の対数確率を 1 トークンずつの経路と同じ形で計算する
+    pub fn generate_with_logprobs(
+        &mut self,
+        prompt: &[u32],
+        p: &Params,
+        mut on: impl FnMut(Piece, Vec<TokenLogprob>) -> bool,
+    ) -> Result<(&'static str, usize), String> {
         let max_ctx = self.gpu.max_ctx();
         if prompt.len() >= max_ctx {
             return Err(format!("プロンプトが {} トークンあり、文脈長の上限 {max_ctx} を超えている", prompt.len()));
@@ -371,13 +544,7 @@ impl Engine {
         self.remember_stream(0, prompt, false);
         let t0 = Instant::now();
 
-        let mut out = Out {
-            mode: if prompt.last() == Some(&self.sp.invoke_tool) { Mode::Tool } else { Mode::None },
-            pending: vec![],
-            hold: String::new(),
-            stops: p.stop.clone(),
-            stop_matched: false,
-        };
+        let mut out = Out::new(if prompt.last() == Some(&self.sp.invoke_tool) { Mode::Tool } else { Mode::None }, p.stop.clone());
         let (mut n, mut steps, mut t_draft, mut t_verify) = (0, 0, 0f64, 0f64);
         let greedy = p.temperature <= 0.0 || p.top_k == 1;
         let mut rng = p.seed | 1;
@@ -387,7 +554,7 @@ impl Engine {
         let mut finish = if use_draft {
             // 投機的デコード: 下書きをまとめて検証し、本体の分布から選んだトークンと一致した先頭までを受け入れる。
             // 1行ごとの選び方は1トークンずつ生成するときと同じなので、出力の分布は変わらない
-            let mut next = sample(&logits, p, &mut rng);
+            let (mut next, mut next_lp) = pick_with_logprob(&self.tok, &logits, p, greedy, &mut rng);
             loop {
                 if n >= p.max_tokens || self.gpu.stream_pos(0) >= max_ctx {
                     break "length";
@@ -398,6 +565,8 @@ impl Engine {
                 }
                 let room = (p.max_tokens - n).min(max_ctx - self.gpu.stream_pos(0)).min(SPEC_T);
                 let mut chunk = vec![next];
+                let mut chunk_lps: Vec<Option<TokenLogprob>> = Vec::with_capacity(SPEC_T);
+                chunk_lps.push(next_lp.take());
                 let tm = Instant::now();
                 chunk.extend(self.draft.as_mut().unwrap().draft(&self.gpu, next, room - 1));
                 t_draft += tm.elapsed().as_secs_f64();
@@ -406,10 +575,20 @@ impl Engine {
                 let mut a = 0;
                 next = loop {
                     a += 1;
-                    let pick = if greedy { amax[a - 1] } else { sample(&self.gpu.verify_logits(a - 1), p, &mut rng) };
+                    let (pick, pick_lp) = if !greedy || p.logprobs {
+                        // verify_logits は GPU バッファに in-place で softcap を掛けるので、行ごとに 1 回だけ読む
+                        let l = self.gpu.verify_logits(a - 1);
+                        let id = if greedy { amax[a - 1] } else { sample(&l, p, &mut rng) };
+                        let lp = p.logprobs.then(|| compute_token_logprob(Some(&self.tok), &l, id, p.top_logprobs));
+                        (id, lp)
+                    } else {
+                        (amax[a - 1], None)
+                    };
                     if a == chunk.len() || pick != chunk[a] || chunk[a - 1] == self.sp.end_sampling {
+                        next_lp = pick_lp;
                         break pick;
                     }
+                    chunk_lps.push(pick_lp);
                 };
                 t_verify += tm.elapsed().as_secs_f64();
                 self.gpu.rewind_stream(0, a, chunk.len());
@@ -418,9 +597,9 @@ impl Engine {
                 self.cached[0].extend_from_slice(&chunk[..a]);
                 steps += 1;
                 let mut stop = false;
-                for &t in &chunk[..a] {
+                for (&t, lp) in chunk[..a].iter().zip(chunk_lps) {
                     n += 1;
-                    if t == self.sp.end_sampling || !self.emit(t, &mut out, &mut on) {
+                    if t == self.sp.end_sampling || !self.emit(t, lp, &mut out, &mut on) {
                         stop = true;
                         break;
                     }
@@ -430,28 +609,28 @@ impl Engine {
                 }
             }
         } else {
-            // 貪欲法なら、次のトークンは GPU が logits から選ぶ
-            let mut next = greedy.then(|| argmax(&logits));
+            // 貪欲法で logprobs 不要なら、次のトークンは GPU が logits から選ぶ
+            let mut cur = Some(pick_with_logprob(&self.tok, &logits, p, greedy, &mut rng));
             loop {
                 if n == p.max_tokens || self.gpu.stream_pos(0) >= max_ctx {
                     break "length";
                 }
-                let t = next.take().unwrap_or_else(|| sample(&logits, p, &mut rng));
+                let (t, lp) = cur.take().unwrap();
                 n += 1;
-                if t == self.sp.end_sampling || !self.emit(t, &mut out, &mut on) {
+                if t == self.sp.end_sampling || !self.emit(t, lp, &mut out, &mut on) {
                     break "stop";
                 }
-                if greedy {
-                    next = Some(self.gpu.forward_greedy_stream(0, t));
+                cur = if greedy && !p.logprobs {
+                    Some((self.gpu.forward_greedy_stream(0, t), None))
                 } else {
                     logits = self.gpu.forward_stream(0, t);
-                }
+                    Some(pick_with_logprob(&self.tok, &logits, p, greedy, &mut rng))
+                };
                 self.cached[0].push(t);
             }
         };
         if out.stop_matched {
-            out.pending.clear();
-            out.hold = String::new();
+            out.clear_unemitted();
         }
         self.flush(&mut out, true, &mut on);
         if out.stop_matched {
@@ -503,13 +682,13 @@ impl Engine {
 
     /// 生成したトークン t を断片として渡す。特殊トークンで、思考と本文のどちらを書いているかが切り替わる。
     /// 受け手が止めたら false。stop に当て付けられたら false
-    fn emit(&self, t: u32, out: &mut Out, on: &mut impl FnMut(Piece) -> bool) -> bool {
+    fn emit(&self, t: u32, lp: Option<TokenLogprob>, out: &mut Out, on: &mut impl FnMut(Piece, Vec<TokenLogprob>) -> bool) -> bool {
         if t >= 199998 {
             let ok = if matches!(out.mode, Mode::Tool) {
                 let s = self.tok.decode(&out.pending, false).unwrap();
-                out.pending.clear();
-                out.hold.clear();
-                on(Piece::Tool(s))
+                let lps = std::mem::take(&mut out.pending_lps);
+                out.clear_unemitted();
+                on(Piece::Tool(s), lps)
             } else {
                 self.flush(out, true, on)
             };
@@ -517,30 +696,34 @@ impl Engine {
                 _ if t == self.sp.thinking => Mode::Thinking,
                 _ if t == self.sp.invoke_tool => Mode::Tool,
                 _ if t == self.sp.end_message || t == self.sp.model => Mode::None,
-                _ => Mode::Text, //  と、本文として扱うその他の内容
+                _ => Mode::Text, // <|content_text|> と、本文として扱うその他の内容
             };
             ok
         } else {
             out.pending.push(t);
+            if !matches!(out.mode, Mode::None)
+                && let Some(lp) = lp
+            {
+                out.pending_lps.push(lp);
+            }
             matches!(out.mode, Mode::Tool) || self.flush(out, false, on)
         }
     }
 
     /// まだ渡していないトークンと hold の文字列を文字列にして渡す。UTF-8 途中の切れは待つ (force でなければ)。
     /// stop に当て付けたら止める (戻り値 false)
-    fn flush(&self, out: &mut Out, force: bool, on: &mut impl FnMut(Piece) -> bool) -> bool {
+    fn flush(&self, out: &mut Out, force: bool, on: &mut impl FnMut(Piece, Vec<TokenLogprob>) -> bool) -> bool {
         if matches!(out.mode, Mode::Tool) {
-            return true; // Tool 模式の途中の断片は捨てる (emit が Tool 文を送る)
+            return true; // Tool モードの途中の断片は溜めておき、特殊トークン到達時に emit がまとめて送る
         }
         let ok = if out.pending.is_empty() {
             if force && !out.hold.is_empty() {
-                let s = out.hold.clone();
-                out.hold.clear();
+                let s = std::mem::take(&mut out.hold);
+                let lps: Vec<TokenLogprob> = std::mem::take(&mut out.hold_lps).into_iter().map(|(_, lp)| lp).collect();
                 match out.mode {
-                    Mode::Thinking => on(Piece::Thinking(s)),
-                    Mode::Text => on(Piece::Text(s)),
-                    Mode::None => true,
-                    Mode::Tool => true,
+                    Mode::Thinking => on(Piece::Thinking(s), lps),
+                    Mode::Text => on(Piece::Text(s), lps),
+                    Mode::None | Mode::Tool => true,
                 }
             } else {
                 true
@@ -551,16 +734,32 @@ impl Engine {
                 return true;
             }
             out.pending.clear();
+            let hold_len = out.hold.len();
+            let mut combined_lps = std::mem::take(&mut out.hold_lps);
+            let mut cursor = hold_len;
+            for lp in std::mem::take(&mut out.pending_lps) {
+                let step = lp.chosen.bytes.as_ref().map_or_else(|| lp.chosen.token.len(), Vec::len);
+                combined_lps.push((cursor, lp));
+                cursor += step;
+            }
             let (emitted, new_hold, matched) = flush_piece(&out.hold, &s, &out.stops, force);
             out.stop_matched |= matched;
             out.hold = new_hold;
+            let emit_len = emitted.len();
+            let mut emit_lps = Vec::new();
+            for (off, lp) in combined_lps {
+                if off < emit_len {
+                    emit_lps.push(lp);
+                } else if !matched {
+                    out.hold_lps.push((off - emit_len, lp));
+                }
+            }
             let mode = out.mode;
             if !emitted.is_empty() {
                 match mode {
-                    Mode::Thinking => on(Piece::Thinking(emitted)),
-                    Mode::Text => on(Piece::Text(emitted)),
-                    Mode::None => true,
-                    Mode::Tool => true,
+                    Mode::Thinking => on(Piece::Thinking(emitted), emit_lps),
+                    Mode::Text => on(Piece::Text(emitted), emit_lps),
+                    Mode::None | Mode::Tool => true,
                 }
             } else {
                 true
@@ -610,9 +809,24 @@ fn flush_piece(hold: &str, decoded: &str, stops: &[String], force: bool) -> (Str
 struct Out {
     mode: Mode,
     pending: Vec<u32>,
+    pending_lps: Vec<TokenLogprob>,
     hold: String,
+    hold_lps: Vec<(usize, TokenLogprob)>,
     stops: Vec<String>,
     stop_matched: bool,
+}
+
+impl Out {
+    fn new(mode: Mode, stops: Vec<String>) -> Self {
+        Self { mode, pending: Vec::new(), pending_lps: Vec::new(), hold: String::new(), hold_lps: Vec::new(), stops, stop_matched: false }
+    }
+
+    fn clear_unemitted(&mut self) {
+        self.pending.clear();
+        self.pending_lps.clear();
+        self.hold.clear();
+        self.hold_lps.clear();
+    }
 }
 
 /// allowed にない位置を -∞ にして、最初のトークンを allowed の中から選ばせる
@@ -893,6 +1107,7 @@ struct ParsedReq {
 fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String> {
     let response_format = parse_response_format(&req["response_format"])?;
     let n = parse_n(&req["n"])?;
+    let (logprobs, top_logprobs) = parse_logprobs(&req["logprobs"], &req["top_logprobs"])?;
     let choice = parse_tool_choice(&req["tool_choice"])?;
     let mut tools = req["tools"].as_array().cloned().unwrap_or_default();
     match &choice {
@@ -939,6 +1154,8 @@ fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String>
         seed,
         first_tokens,
         stop,
+        logprobs,
+        top_logprobs,
     };
     let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let id = format!("chatcmpl-{created}{:x}", seed & 0xffffff);
@@ -957,15 +1174,40 @@ fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String>
 
 enum Phase {
     Prefill { prompt: Vec<u32>, head: usize, head_saved: bool, t0: Instant },
-    Decode { next: u32, t0: Instant, steps: usize, t_draft: f64, t_verify: f64 },
+    Decode { next: u32, next_lp: Option<TokenLogprob>, t0: Instant, steps: usize, t_draft: f64, t_verify: f64 },
 }
 
 const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+
+fn format_choice_logprobs(content: &[TokenLogprob], reasoning: &[TokenLogprob]) -> Value {
+    let mut obj = json!({
+        "content": content.iter().map(TokenLogprob::to_json).collect::<Vec<_>>(),
+    });
+    if !reasoning.is_empty() {
+        obj["reasoning_content"] = json!(reasoning.iter().map(TokenLogprob::to_json).collect::<Vec<_>>());
+    }
+    obj
+}
+
+fn format_stream_logprobs(is_thinking: bool, lps: &[TokenLogprob]) -> Value {
+    if is_thinking {
+        json!({
+            "content": Value::Null,
+            "reasoning_content": lps.iter().map(TokenLogprob::to_json).collect::<Vec<_>>(),
+        })
+    } else {
+        json!({
+            "content": lps.iter().map(TokenLogprob::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
 
 struct FinishedChoice {
     thinking: String,
     text: String,
     calls: Vec<Value>,
+    content_lps: Vec<TokenLogprob>,
+    reasoning_lps: Vec<TokenLogprob>,
     finish: String,
 }
 
@@ -976,6 +1218,7 @@ struct MultiReply {
     created: u64,
     include_usage: bool,
     stream: bool,
+    want_logprobs: bool,
     response_format: ResponseFormat,
     n_total: usize,
     done: usize,
@@ -994,6 +1237,7 @@ impl MultiReply {
         n_total: usize,
         include_usage: bool,
         stream: bool,
+        want_logprobs: bool,
         response_format: ResponseFormat,
     ) -> std::io::Result<Rc<RefCell<Self>>> {
         let mut deferred = Vec::new();
@@ -1002,8 +1246,12 @@ impl MultiReply {
                 write!(s, "{SSE_HEAD}")?;
             }
             for idx in 0..n_total {
+                let mut choice = json!({"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
+                if want_logprobs {
+                    choice["logprobs"] = Value::Null;
+                }
                 let first = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
-                    "choices": [{"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null}]});
+                    "choices": [choice]});
                 if response_format == ResponseFormat::JsonObject {
                     deferred.push(first);
                 } else {
@@ -1020,6 +1268,7 @@ impl MultiReply {
             created,
             include_usage,
             stream,
+            want_logprobs,
             response_format,
             n_total,
             done: 0,
@@ -1039,6 +1288,7 @@ enum Sink {
         created: u64,
         seed_low: u64,
         include_usage: bool,
+        want_logprobs: bool,
         response_format: ResponseFormat,
         text: String,
         deferred: Vec<Value>,
@@ -1049,10 +1299,13 @@ enum Sink {
         id: String,
         created: u64,
         seed_low: u64,
+        want_logprobs: bool,
         response_format: ResponseFormat,
         thinking: String,
         text: String,
         calls: Vec<Value>,
+        content_lps: Vec<TokenLogprob>,
+        reasoning_lps: Vec<TokenLogprob>,
     },
     MultiChoice {
         choice_index: usize,
@@ -1060,15 +1313,29 @@ enum Sink {
         thinking: String,
         text: String,
         calls: Vec<Value>,
+        content_lps: Vec<TokenLogprob>,
+        reasoning_lps: Vec<TokenLogprob>,
         stream_calls: usize,
         shared: Rc<RefCell<MultiReply>>,
     },
 }
 
 impl Sink {
-    fn open_stream(mut s: TcpStream, id: String, created: u64, seed_low: u64, include_usage: bool, response_format: ResponseFormat) -> std::io::Result<Self> {
+    fn open_stream(
+        mut s: TcpStream,
+        id: String,
+        created: u64,
+        seed_low: u64,
+        include_usage: bool,
+        want_logprobs: bool,
+        response_format: ResponseFormat,
+    ) -> std::io::Result<Self> {
+        let mut choice = json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
+        if want_logprobs {
+            choice["logprobs"] = Value::Null;
+        }
         let first = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
-            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null}]});
+            "choices": [choice]});
         let mut deferred = Vec::new();
         if response_format == ResponseFormat::JsonObject {
             deferred.push(first);
@@ -1076,18 +1343,32 @@ impl Sink {
             write!(s, "{SSE_HEAD}data: {first}\n\n")?;
             s.flush()?;
         }
-        Ok(Self::Stream { s, id, created, seed_low, include_usage, response_format, text: String::new(), deferred, calls: 0 })
+        Ok(Self::Stream { s, id, created, seed_low, include_usage, want_logprobs, response_format, text: String::new(), deferred, calls: 0 })
     }
 
     fn new_multi_choice(choice_index: usize, seed_low: u64, shared: Rc<RefCell<MultiReply>>) -> Self {
-        Self::MultiChoice { choice_index, seed_low, thinking: String::new(), text: String::new(), calls: Vec::new(), stream_calls: 0, shared }
+        Self::MultiChoice {
+            choice_index,
+            seed_low,
+            thinking: String::new(),
+            text: String::new(),
+            calls: Vec::new(),
+            content_lps: Vec::new(),
+            reasoning_lps: Vec::new(),
+            stream_calls: 0,
+            shared,
+        }
     }
 
-    fn emit_piece(&mut self, piece: Piece, forced: Option<&str>) -> bool {
+    fn emit_piece(&mut self, piece: Piece, lps: Vec<TokenLogprob>, forced: Option<&str>) -> bool {
         match self {
-            Self::Stream { s, id, created, seed_low, response_format, text, deferred, calls, .. } => {
+            Self::Stream { s, id, created, seed_low, want_logprobs, response_format, text, deferred, calls, .. } => {
+                let mut is_thinking = false;
                 let delta = match piece {
-                    Piece::Thinking(t) => json!({"reasoning_content": t}),
+                    Piece::Thinking(t) => {
+                        is_thinking = true;
+                        json!({"reasoning_content": t})
+                    }
                     Piece::Text(t) => {
                         if *response_format == ResponseFormat::JsonObject {
                             *text += &t;
@@ -1110,8 +1391,12 @@ impl Sink {
                         }
                     }
                 };
+                let mut choice = json!({"index": 0, "delta": delta, "finish_reason": Value::Null});
+                if *want_logprobs {
+                    choice["logprobs"] = format_stream_logprobs(is_thinking, &lps);
+                }
                 let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": Value::Null}]});
+                    "choices": [choice]});
                 if *response_format == ResponseFormat::JsonObject {
                     deferred.push(chunk);
                     true
@@ -1119,28 +1404,45 @@ impl Sink {
                     write!(s, "data: {chunk}\n\n").and_then(|_| s.flush()).is_ok()
                 }
             }
-            Self::Buffered { created, seed_low, thinking, text, calls, .. } => {
+            Self::Buffered { created, seed_low, want_logprobs, thinking, text, calls, content_lps, reasoning_lps, .. } => {
                 match piece {
-                    Piece::Thinking(t) => *thinking += &t,
-                    Piece::Text(t) => *text += &t,
+                    Piece::Thinking(t) => {
+                        *thinking += &t;
+                        if *want_logprobs {
+                            reasoning_lps.extend(lps);
+                        }
+                    }
+                    Piece::Text(t) => {
+                        *text += &t;
+                        if *want_logprobs {
+                            content_lps.extend(lps);
+                        }
+                    }
                     Piece::Tool(t) => {
                         let cid = format!("call_{created:x}{seed_low:x}_{}", calls.len());
                         match tool_call(&t, cid, calls.len(), forced) {
                             Some(c) => calls.push(c),
                             None => *text += &t,
                         }
+                        if *want_logprobs {
+                            content_lps.extend(lps);
+                        }
                     }
                 }
                 true
             }
-            Self::MultiChoice { choice_index, seed_low, thinking, text, calls, stream_calls, shared } => {
+            Self::MultiChoice { choice_index, seed_low, thinking, text, calls, content_lps, reasoning_lps, stream_calls, shared } => {
                 let mut sh = shared.borrow_mut();
                 if sh.broken {
                     return false;
                 }
                 if sh.stream {
+                    let mut is_thinking = false;
                     let delta = match piece {
-                        Piece::Thinking(t) => json!({"reasoning_content": t}),
+                        Piece::Thinking(t) => {
+                            is_thinking = true;
+                            json!({"reasoning_content": t})
+                        }
                         Piece::Text(t) => {
                             if sh.response_format == ResponseFormat::JsonObject {
                                 *text += &t;
@@ -1163,8 +1465,12 @@ impl Sink {
                             }
                         }
                     };
+                    let mut choice = json!({"index": *choice_index, "delta": delta, "finish_reason": Value::Null});
+                    if sh.want_logprobs {
+                        choice["logprobs"] = format_stream_logprobs(is_thinking, &lps);
+                    }
                     let chunk = json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID,
-                        "choices": [{"index": *choice_index, "delta": delta, "finish_reason": Value::Null}]});
+                        "choices": [choice]});
                     if sh.response_format == ResponseFormat::JsonObject {
                         sh.deferred.push(chunk);
                         true
@@ -1176,13 +1482,26 @@ impl Sink {
                     }
                 } else {
                     match piece {
-                        Piece::Thinking(t) => *thinking += &t,
-                        Piece::Text(t) => *text += &t,
+                        Piece::Thinking(t) => {
+                            *thinking += &t;
+                            if sh.want_logprobs {
+                                reasoning_lps.extend(lps);
+                            }
+                        }
+                        Piece::Text(t) => {
+                            *text += &t;
+                            if sh.want_logprobs {
+                                content_lps.extend(lps);
+                            }
+                        }
                         Piece::Tool(t) => {
                             let cid = format!("call_{:x}{seed_low:x}_{choice_index}_{}", sh.created, calls.len());
                             match tool_call(&t, cid, calls.len(), forced) {
                                 Some(c) => calls.push(c),
                                 None => *text += &t,
+                            }
+                            if sh.want_logprobs {
+                                content_lps.extend(lps);
                             }
                         }
                     }
@@ -1195,7 +1514,7 @@ impl Sink {
     fn finish(self, finish: &str, n_prompt: usize, n_gen: usize) {
         let usage = json!({"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen});
         match self {
-            Self::Stream { mut s, id, created, include_usage, response_format, text, deferred, calls, .. } => {
+            Self::Stream { mut s, id, created, include_usage, want_logprobs, response_format, text, deferred, calls, .. } => {
                 if response_format == ResponseFormat::JsonObject && (calls == 0 || !text.trim().is_empty()) {
                     if let Err(msg) = validate_json_object(&text) {
                         let _ = respond(&mut s, 400, &err_json(&msg));
@@ -1207,8 +1526,12 @@ impl Sink {
                     }
                 }
                 let finish = if calls > 0 && finish == "stop" { "tool_calls" } else { finish };
+                let mut choice = json!({"index": 0, "delta": {}, "finish_reason": finish});
+                if want_logprobs {
+                    choice["logprobs"] = Value::Null;
+                }
                 let end = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]});
+                    "choices": [choice]});
                 let _ = write!(s, "data: {end}\n\n");
                 if include_usage {
                     let u = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID, "choices": [], "usage": usage});
@@ -1217,7 +1540,7 @@ impl Sink {
                 let _ = write!(s, "data: [DONE]\n\n");
                 let _ = s.flush();
             }
-            Self::Buffered { mut s, id, created, response_format, thinking, text, calls, .. } => {
+            Self::Buffered { mut s, id, created, want_logprobs, response_format, thinking, text, calls, content_lps, reasoning_lps, .. } => {
                 if response_format == ResponseFormat::JsonObject
                     && (calls.is_empty() || !text.trim().is_empty())
                     && let Err(msg) = validate_json_object(&text)
@@ -1233,21 +1556,29 @@ impl Sink {
                 if !calls.is_empty() {
                     msg["tool_calls"] = json!(calls);
                 }
+                let mut choice = json!({"index": 0, "message": msg, "finish_reason": finish});
+                if want_logprobs {
+                    choice["logprobs"] = format_choice_logprobs(&content_lps, &reasoning_lps);
+                }
                 let _ = respond(
                     &mut s,
                     200,
                     &json!({"id": id, "object": "chat.completion", "created": created, "model": MODEL_ID,
-                    "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}),
+                    "choices": [choice], "usage": usage}),
                 );
             }
-            Self::MultiChoice { choice_index, thinking, text, calls, stream_calls, shared, .. } => {
+            Self::MultiChoice { choice_index, thinking, text, calls, content_lps, reasoning_lps, stream_calls, shared, .. } => {
                 let mut sh = shared.borrow_mut();
                 sh.completion_tokens += n_gen;
                 sh.done += 1;
                 if sh.stream {
                     let finish_reason = if stream_calls > 0 && finish == "stop" { "tool_calls" } else { finish };
+                    let mut choice = json!({"index": choice_index, "delta": {}, "finish_reason": finish_reason});
+                    if sh.want_logprobs {
+                        choice["logprobs"] = Value::Null;
+                    }
                     let end = json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID,
-                        "choices": [{"index": choice_index, "delta": {}, "finish_reason": finish_reason}]});
+                        "choices": [choice]});
                     if sh.response_format == ResponseFormat::JsonObject {
                         sh.stream_texts[choice_index] = (stream_calls, text);
                         sh.deferred.push(end);
@@ -1283,7 +1614,7 @@ impl Sink {
                         let _ = sh.s.flush();
                     }
                 } else {
-                    sh.choices[choice_index] = Some(FinishedChoice { thinking, text, calls, finish: finish.to_string() });
+                    sh.choices[choice_index] = Some(FinishedChoice { thinking, text, calls, content_lps, reasoning_lps, finish: finish.to_string() });
                     if sh.done == sh.n_total {
                         if sh.response_format == ResponseFormat::JsonObject {
                             for ch in sh.choices.iter().flatten() {
@@ -1295,6 +1626,7 @@ impl Sink {
                                 }
                             }
                         }
+                        let want_lp = sh.want_logprobs;
                         let mut out_choices = Vec::with_capacity(sh.n_total);
                         for (idx, item) in sh.choices.iter_mut().enumerate() {
                             let ch = item.take().expect("候補が欠けている");
@@ -1306,7 +1638,11 @@ impl Sink {
                             if !ch.calls.is_empty() {
                                 msg["tool_calls"] = json!(ch.calls);
                             }
-                            out_choices.push(json!({"index": idx, "message": msg, "finish_reason": finish_reason}));
+                            let mut c_obj = json!({"index": idx, "message": msg, "finish_reason": finish_reason});
+                            if want_lp {
+                                c_obj["logprobs"] = format_choice_logprobs(&ch.content_lps, &ch.reasoning_lps);
+                            }
+                            out_choices.push(c_obj);
                         }
                         let total_usage = json!({
                             "prompt_tokens": n_prompt,
@@ -1366,10 +1702,15 @@ struct PausedSession {
 }
 
 impl Session {
-    fn set_next(&mut self, tok: u32) {
-        if let Phase::Decode { next, .. } = &mut self.phase {
+    fn set_next(&mut self, tok: u32, lp: Option<TokenLogprob>) {
+        if let Phase::Decode { next, next_lp, .. } = &mut self.phase {
             *next = tok;
+            *next_lp = lp;
         }
+    }
+
+    fn pick(&mut self, tok: &Tokenizer, logits: &[f32]) -> (u32, Option<TokenLogprob>) {
+        pick_with_logprob(tok, logits, &self.params, self.greedy, &mut self.rng)
     }
 
     fn sample(&mut self, logits: &[f32]) -> u32 {
@@ -1394,12 +1735,11 @@ fn pick_free_slot(engine: &Engine, active: &[Session], prompt: &[u32]) -> usize 
 
 fn finalize_session(engine: &Engine, mut sess: Session, mut finish: &'static str) {
     if sess.out.stop_matched {
-        sess.out.pending.clear();
-        sess.out.hold = String::new();
+        sess.out.clear_unemitted();
     }
     let forced = sess.forced.as_deref();
     let sink = &mut sess.sink;
-    engine.flush(&mut sess.out, true, &mut |p| sink.emit_piece(p, forced));
+    engine.flush(&mut sess.out, true, &mut |p, lps| sink.emit_piece(p, lps, forced));
     if sess.out.stop_matched {
         finish = "stop";
     }
@@ -1441,14 +1781,8 @@ fn activate_sibling(engine: &mut Engine, active: &mut Vec<Session>, sib: ReadySi
     let n_prompt = sib.base.tokens.len();
     let greedy = sib.spec.params.temperature <= 0.0 || sib.spec.params.top_k == 1;
     let mut rng = sib.spec.params.seed | 1;
-    let next = sample(&sib.base.logits, &sib.spec.params, &mut rng);
-    let out = Out {
-        mode: if sib.spec.tool_mode { Mode::Tool } else { Mode::None },
-        pending: vec![],
-        hold: String::new(),
-        stops: sib.spec.params.stop.clone(),
-        stop_matched: false,
-    };
+    let (next, next_lp) = pick_with_logprob(&engine.tok, &sib.base.logits, &sib.spec.params, greedy, &mut rng);
+    let out = Out::new(if sib.spec.tool_mode { Mode::Tool } else { Mode::None }, sib.spec.params.stop.clone());
     active.push(Session {
         si,
         params: sib.spec.params,
@@ -1462,7 +1796,7 @@ fn activate_sibling(engine: &mut Engine, active: &mut Vec<Session>, sib: ReadySi
         greedy,
         n_gen: 0,
         tokens_since_resume: 0,
-        phase: Phase::Decode { next, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 },
+        phase: Phase::Decode { next, next_lp, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 },
         siblings: Vec::new(),
         sink: sib.spec.sink,
     });
@@ -1530,10 +1864,11 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 };
                 let base_seed = parsed.params.seed;
                 let seed_low = base_seed & 0xffffff;
+                let want_lp = parsed.params.logprobs;
                 let tool_mode = parsed.prompt.last() == Some(&engine.sp.invoke_tool);
                 let (sink, siblings) = if parsed.n == 1 {
                     let sk = if parsed.stream {
-                        match Sink::open_stream(s, parsed.id, parsed.created, seed_low, parsed.include_usage, parsed.response_format) {
+                        match Sink::open_stream(s, parsed.id, parsed.created, seed_low, parsed.include_usage, want_lp, parsed.response_format) {
                             Ok(sk) => sk,
                             Err(e) => {
                                 eprintln!("接続のエラー: {e}");
@@ -1546,21 +1881,25 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                             id: parsed.id,
                             created: parsed.created,
                             seed_low,
+                            want_logprobs: want_lp,
                             response_format: parsed.response_format,
                             thinking: String::new(),
                             text: String::new(),
                             calls: vec![],
+                            content_lps: vec![],
+                            reasoning_lps: vec![],
                         }
                     };
                     (sk, Vec::new())
                 } else {
-                    let shared = match MultiReply::open(s, parsed.id, parsed.created, parsed.n, parsed.include_usage, parsed.stream, parsed.response_format) {
-                        Ok(sh) => sh,
-                        Err(e) => {
-                            eprintln!("接続のエラー: {e}");
-                            continue;
-                        }
-                    };
+                    let shared =
+                        match MultiReply::open(s, parsed.id, parsed.created, parsed.n, parsed.include_usage, parsed.stream, want_lp, parsed.response_format) {
+                            Ok(sh) => sh,
+                            Err(e) => {
+                                eprintln!("接続のエラー: {e}");
+                                continue;
+                            }
+                        };
                     let mut sibs = Vec::with_capacity(parsed.n - 1);
                     for idx in 1..parsed.n {
                         let mut p_i = parsed.params.clone();
@@ -1579,13 +1918,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 let si = pick_free_slot(engine, &active, &parsed.prompt);
                 let (reused, reused_tier) = engine.prepare_slot(si, &parsed.prompt, allow_draft);
                 let head = parsed.prompt.iter().position(|&t| t == engine.sp.user).unwrap_or(0);
-                let out = Out {
-                    mode: if tool_mode { Mode::Tool } else { Mode::None },
-                    pending: vec![],
-                    hold: String::new(),
-                    stops: parsed.params.stop.clone(),
-                    stop_matched: false,
-                };
+                let out = Out::new(if tool_mode { Mode::Tool } else { Mode::None }, parsed.params.stop.clone());
                 let greedy = parsed.params.temperature <= 0.0 || parsed.params.top_k == 1;
                 let rng = parsed.params.seed | 1;
                 let n_prompt = parsed.prompt.len();
@@ -1697,8 +2030,8 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 active[pidx].t_prefill = t_prefill;
                 let full_prompt = engine.cached[si].clone();
                 engine.remember_stream(si, &full_prompt, false);
-                let next = active[pidx].sample(&logits);
-                active[pidx].phase = Phase::Decode { next, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 };
+                let (next, next_lp) = active[pidx].pick(&engine.tok, &logits);
+                active[pidx].phase = Phase::Decode { next, next_lp, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 };
                 let siblings = std::mem::take(&mut active[pidx].siblings);
                 if !siblings.is_empty() {
                     let mut snap = KvSnap::default();
@@ -1747,16 +2080,18 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 finalize_session(engine, sess, reason);
                 continue;
             }
-            let (next, room, greedy) = {
-                let sess = &active[0];
-                let next = match sess.phase {
-                    Phase::Decode { next, .. } => next,
+            let (next, first_lp, room, greedy, want_lp, top_lp) = {
+                let sess = &mut active[0];
+                let (next, first_lp) = match &mut sess.phase {
+                    Phase::Decode { next, next_lp, .. } => (*next, next_lp.take()),
                     Phase::Prefill { .. } => unreachable!(),
                 };
                 let room = (sess.params.max_tokens - sess.n_gen).min(max_ctx - pos).min(SPEC_T);
-                (next, room, sess.greedy)
+                (next, first_lp, room, sess.greedy, sess.params.logprobs, sess.params.top_logprobs)
             };
             let mut chunk = vec![next];
+            let mut chunk_lps: Vec<Option<TokenLogprob>> = Vec::with_capacity(SPEC_T);
+            chunk_lps.push(first_lp);
             let tm = Instant::now();
             if let Some(d) = engine.draft.as_mut() {
                 chunk.extend(d.draft(&engine.gpu, next, room - 1));
@@ -1765,12 +2100,21 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             let tm = Instant::now();
             let amax = engine.gpu.verify_stream(si, &chunk);
             let mut a = 0;
-            let pick_next = loop {
+            let (pick_next, pick_next_lp) = loop {
                 a += 1;
-                let pick = if greedy { amax[a - 1] } else { active[0].sample(&engine.gpu.verify_logits(a - 1)) };
+                let (pick, pick_lp) = if !greedy || want_lp {
+                    // verify_logits は GPU 上で softcap を in-place 適用するので 1 行につき 1 回だけ呼ぶ
+                    let l = engine.gpu.verify_logits(a - 1);
+                    let id = if greedy { amax[a - 1] } else { active[0].sample(&l) };
+                    let lp = want_lp.then(|| compute_token_logprob(Some(&engine.tok), &l, id, top_lp));
+                    (id, lp)
+                } else {
+                    (amax[a - 1], None)
+                };
                 if a == chunk.len() || pick != chunk[a] || chunk[a - 1] == engine.sp.end_sampling {
-                    break pick;
+                    break (pick, pick_lp);
                 }
+                chunk_lps.push(pick_lp);
             };
             let dt_verify = tm.elapsed().as_secs_f64();
             engine.gpu.rewind_stream(si, a, chunk.len());
@@ -1782,17 +2126,18 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             let mut stopped = false;
             {
                 let sess = &mut active[0];
-                if let Phase::Decode { next, steps, t_draft, t_verify, .. } = &mut sess.phase {
+                if let Phase::Decode { next, next_lp, steps, t_draft, t_verify, .. } = &mut sess.phase {
                     *next = pick_next;
+                    *next_lp = pick_next_lp;
                     *steps += 1;
                     *t_draft += dt_draft;
                     *t_verify += dt_verify;
                 }
                 let forced = sess.forced.as_deref();
-                for &t in &chunk[..a] {
+                for (&t, lp) in chunk[..a].iter().zip(chunk_lps) {
                     sess.n_gen += 1;
                     sess.tokens_since_resume += 1;
-                    if t == engine.sp.end_sampling || !engine.emit(t, &mut sess.out, &mut |p| sess.sink.emit_piece(p, forced)) {
+                    if t == engine.sp.end_sampling || !engine.emit(t, lp, &mut sess.out, &mut |p, lps| sess.sink.emit_piece(p, lps, forced)) {
                         stopped = true;
                         break;
                     }
@@ -1809,8 +2154,8 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
         let mut finished: Vec<(usize, &'static str)> = Vec::new();
         let mut to_step: Vec<(usize, usize, u32)> = Vec::new();
         for (idx, sess) in active.iter_mut().enumerate() {
-            let tok = match sess.phase {
-                Phase::Decode { next, .. } => next,
+            let (tok, tok_lp) = match &mut sess.phase {
+                Phase::Decode { next, next_lp, .. } => (*next, next_lp.take()),
                 Phase::Prefill { .. } => continue,
             };
             if sess.n_gen >= sess.params.max_tokens || engine.gpu.stream_pos(sess.si) >= max_ctx {
@@ -1820,7 +2165,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             sess.n_gen += 1;
             sess.tokens_since_resume += 1;
             let forced = sess.forced.as_deref();
-            if tok == engine.sp.end_sampling || !engine.emit(tok, &mut sess.out, &mut |p| sess.sink.emit_piece(p, forced)) {
+            if tok == engine.sp.end_sampling || !engine.emit(tok, tok_lp, &mut sess.out, &mut |p, lps| sess.sink.emit_piece(p, lps, forced)) {
                 finished.push((idx, "stop"));
                 continue;
             }
@@ -1833,30 +2178,32 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
 
         if to_step.len() == 1 {
             let (idx, si, tok) = to_step[0];
-            let next = if active[idx].greedy {
-                engine.gpu.forward_greedy_stream(si, tok)
+            let (next, next_lp) = if active[idx].greedy && !active[idx].params.logprobs {
+                (engine.gpu.forward_greedy_stream(si, tok), None)
             } else {
                 let logits = engine.gpu.forward_stream(si, tok);
-                active[idx].sample(&logits)
+                active[idx].pick(&engine.tok, &logits)
             };
             engine.cached[si].push(tok);
             if engine.draft_owner.is_some_and(|(o, _)| o == si) {
                 engine.draft_owner = None;
             }
-            active[idx].set_next(next);
+            active[idx].set_next(next, next_lp);
         } else if to_step.len() >= 2 {
             let items: Vec<(usize, u32)> = to_step.iter().map(|&(_, si, tok)| (si, tok)).collect();
             let amax = engine.gpu.batch_step(&items);
             engine.draft_owner = None;
             for (row, &(idx, si, tok)) in to_step.iter().enumerate() {
                 engine.cached[si].push(tok);
-                let next = if active[idx].greedy {
-                    amax[row]
+                let (next, next_lp) = if active[idx].greedy && !active[idx].params.logprobs {
+                    (amax[row], None)
                 } else {
                     let logits = engine.gpu.verify_logits(row);
-                    active[idx].sample(&logits)
+                    let id = if active[idx].greedy { amax[row] } else { active[idx].sample(&logits) };
+                    let lp = active[idx].params.logprobs.then(|| compute_token_logprob(Some(&engine.tok), &logits, id, active[idx].params.top_logprobs));
+                    (id, lp)
                 };
-                active[idx].set_next(next);
+                active[idx].set_next(next, next_lp);
             }
         }
 
@@ -2036,12 +2383,15 @@ mod response_format_tests {
             id: "chatcmpl-1".into(),
             created: 1,
             seed_low: 1,
+            want_logprobs: false,
             response_format: ResponseFormat::JsonObject,
             thinking: String::new(),
             text: String::new(),
             calls: vec![],
+            content_lps: vec![],
+            reasoning_lps: vec![],
         };
-        sink.emit_piece(Piece::Text("not json".into()), None);
+        sink.emit_piece(Piece::Text("not json".into()), vec![], None);
         sink.finish("stop", 10, 2);
         let mut raw = String::new();
         c.read_to_string(&mut raw).unwrap();
@@ -2055,12 +2405,15 @@ mod response_format_tests {
             id: "chatcmpl-2".into(),
             created: 1,
             seed_low: 1,
+            want_logprobs: false,
             response_format: ResponseFormat::JsonObject,
             thinking: String::new(),
             text: String::new(),
             calls: vec![],
+            content_lps: vec![],
+            reasoning_lps: vec![],
         };
-        sink.emit_piece(Piece::Text(r#"{"ok":1}"#.into()), None);
+        sink.emit_piece(Piece::Text(r#"{"ok":1}"#.into()), vec![], None);
         sink.finish("stop", 10, 4);
         let mut raw = String::new();
         c.read_to_string(&mut raw).unwrap();
@@ -2068,8 +2421,8 @@ mod response_format_tests {
 
         // Stream: json_object で不正なら HTTP 400 を返し、正常なら SSE を流す
         let (s, mut c) = pair();
-        let mut sink = Sink::open_stream(s, "chatcmpl-3".into(), 1, 1, false, ResponseFormat::JsonObject).unwrap();
-        sink.emit_piece(Piece::Text("{broken".into()), None);
+        let mut sink = Sink::open_stream(s, "chatcmpl-3".into(), 1, 1, false, false, ResponseFormat::JsonObject).unwrap();
+        sink.emit_piece(Piece::Text("{broken".into()), vec![], None);
         sink.finish("stop", 5, 2);
         let mut raw = String::new();
         c.read_to_string(&mut raw).unwrap();
@@ -2077,8 +2430,8 @@ mod response_format_tests {
         assert!(raw.contains("invalid JSON"), "{raw}");
 
         let (s, mut c) = pair();
-        let mut sink = Sink::open_stream(s, "chatcmpl-4".into(), 1, 1, true, ResponseFormat::JsonObject).unwrap();
-        sink.emit_piece(Piece::Text(r#"{"a":2}"#.into()), None);
+        let mut sink = Sink::open_stream(s, "chatcmpl-4".into(), 1, 1, true, false, ResponseFormat::JsonObject).unwrap();
+        sink.emit_piece(Piece::Text(r#"{"a":2}"#.into()), vec![], None);
         sink.finish("stop", 5, 3);
         let mut raw = String::new();
         c.read_to_string(&mut raw).unwrap();
@@ -2124,20 +2477,20 @@ mod multi_n_tests {
     #[test]
     fn multi_choice_buffered_orders_choices_and_sums_usage() {
         let (s, mut c) = pair();
-        let shared = MultiReply::open(s, "chatcmpl-n".into(), 100, 3, false, false, ResponseFormat::Text).unwrap();
+        let shared = MultiReply::open(s, "chatcmpl-n".into(), 100, 3, false, false, false, ResponseFormat::Text).unwrap();
         let mut c0 = Sink::new_multi_choice(0, 10, Rc::clone(&shared));
         let mut c1 = Sink::new_multi_choice(1, 20, Rc::clone(&shared));
         let mut c2 = Sink::new_multi_choice(2, 30, shared);
 
         // 完了順序が 2 → 0 → 1 でも choices は index 0, 1, 2 の順になる
-        c2.emit_piece(Piece::Text("third".into()), None);
+        c2.emit_piece(Piece::Text("third".into()), vec![], None);
         c2.finish("length", 12, 7);
 
-        c0.emit_piece(Piece::Thinking("think0".into()), None);
-        c0.emit_piece(Piece::Text("first".into()), None);
+        c0.emit_piece(Piece::Thinking("think0".into()), vec![], None);
+        c0.emit_piece(Piece::Text("first".into()), vec![], None);
         c0.finish("stop", 12, 5);
 
-        c1.emit_piece(Piece::Text("second".into()), None);
+        c1.emit_piece(Piece::Text("second".into()), vec![], None);
         c1.finish("stop", 12, 6);
 
         let mut raw = String::new();
@@ -2162,11 +2515,11 @@ mod multi_n_tests {
     #[test]
     fn multi_choice_stream_and_json_object_validation() {
         let (s, mut c) = pair();
-        let shared = MultiReply::open(s, "chatcmpl-s".into(), 100, 2, true, true, ResponseFormat::Text).unwrap();
+        let shared = MultiReply::open(s, "chatcmpl-s".into(), 100, 2, true, true, false, ResponseFormat::Text).unwrap();
         let mut c0 = Sink::new_multi_choice(0, 1, Rc::clone(&shared));
         let mut c1 = Sink::new_multi_choice(1, 2, shared);
-        c1.emit_piece(Piece::Text("B".into()), None);
-        c0.emit_piece(Piece::Text("A".into()), None);
+        c1.emit_piece(Piece::Text("B".into()), vec![], None);
+        c0.emit_piece(Piece::Text("A".into()), vec![], None);
         c1.finish("stop", 8, 3);
         c0.finish("stop", 8, 4);
         let mut raw = String::new();
@@ -2179,16 +2532,111 @@ mod multi_n_tests {
 
         // json_object で候補の1つでも不正なら HTTP 400
         let (s, mut c) = pair();
-        let shared = MultiReply::open(s, "chatcmpl-j".into(), 100, 2, false, false, ResponseFormat::JsonObject).unwrap();
+        let shared = MultiReply::open(s, "chatcmpl-j".into(), 100, 2, false, false, false, ResponseFormat::JsonObject).unwrap();
         let mut c0 = Sink::new_multi_choice(0, 1, Rc::clone(&shared));
         let mut c1 = Sink::new_multi_choice(1, 2, shared);
-        c0.emit_piece(Piece::Text(r#"{"ok":true}"#.into()), None);
-        c1.emit_piece(Piece::Text("invalid".into()), None);
+        c0.emit_piece(Piece::Text(r#"{"ok":true}"#.into()), vec![], None);
+        c1.emit_piece(Piece::Text("invalid".into()), vec![], None);
         c0.finish("stop", 8, 3);
         c1.finish("stop", 8, 2);
         let mut raw = String::new();
         c.read_to_string(&mut raw).unwrap();
         assert!(raw.starts_with("HTTP/1.1 400 Bad Request"), "{raw}");
         assert!(raw.contains("invalid JSON"), "{raw}");
+    }
+}
+
+#[cfg(test)]
+mod logprobs_tests {
+    use super::*;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let s = l.accept().unwrap().0;
+        (s, c)
+    }
+
+    #[test]
+    fn parses_logprobs_and_top_logprobs() {
+        assert_eq!(parse_logprobs(&Value::Null, &Value::Null).unwrap(), (false, 0));
+        assert_eq!(parse_logprobs(&json!(false), &Value::Null).unwrap(), (false, 0));
+        assert_eq!(parse_logprobs(&json!(false), &json!(0)).unwrap(), (false, 0));
+        assert_eq!(parse_logprobs(&json!(true), &Value::Null).unwrap(), (true, 0));
+        assert_eq!(parse_logprobs(&json!(true), &json!(5)).unwrap(), (true, 5));
+        assert_eq!(parse_logprobs(&json!(true), &json!(20)).unwrap(), (true, 20));
+        assert!(parse_logprobs(&json!(false), &json!(3)).is_err());
+        assert!(parse_logprobs(&Value::Null, &json!(1)).is_err());
+        assert!(parse_logprobs(&json!(true), &json!(21)).is_err());
+        assert!(parse_logprobs(&json!(true), &json!(-1)).is_err());
+        assert!(parse_logprobs(&json!("true"), &Value::Null).is_err());
+    }
+
+    #[test]
+    fn computes_exact_log_softmax_and_top_k_with_tie_break() {
+        let logits = vec![1.0f32, 3.0, 3.0, f32::NEG_INFINITY];
+        let lp = compute_token_logprob(None, &logits, 1, 3);
+        let z = (1.0f64.exp() + 3.0f64.exp() + 3.0f64.exp()).ln();
+        assert!((lp.chosen.logprob - (3.0 - z)).abs() < 1e-12);
+        assert_eq!(lp.top.len(), 3);
+        // 同値 3.0 のタイブレークは小さいトークン ID (1 → 2) の順で argmax と一致
+        assert_eq!(lp.top[0].id, 1);
+        assert_eq!(lp.top[1].id, 2);
+        assert_eq!(lp.top[2].id, 0);
+        assert!((lp.top[2].logprob - (1.0 - z)).abs() < 1e-12);
+        // マスクされた -inf トークンも有限値 (-9999.0) になり JSON シリアライズで null にならない
+        let masked = compute_token_logprob(None, &logits, 3, 4);
+        assert_eq!(masked.chosen.logprob, -9999.0);
+        assert!(masked.to_json()["logprob"].is_number());
+    }
+
+    #[test]
+    fn gpt2_byte_table_covers_all_256_bytes() {
+        assert_eq!(GPT2_CHAR_TO_BYTE.len(), 256);
+        assert_eq!(GPT2_CHAR_TO_BYTE.get(&'Ġ').copied(), Some(b' '));
+        assert_eq!(GPT2_CHAR_TO_BYTE.get(&'Ċ').copied(), Some(b'\n'));
+        assert_eq!(GPT2_CHAR_TO_BYTE.get(&'A').copied(), Some(b'A'));
+    }
+
+    #[test]
+    fn sink_serializes_logprobs_in_buffered_and_stream() {
+        let mk = |tok: &str, bytes: &[u8], lp: f64| TokenLogprob {
+            chosen: TokenCandidate { id: 1, token: tok.into(), bytes: Some(bytes.to_vec()), logprob: lp },
+            top: vec![TokenCandidate { id: 1, token: tok.into(), bytes: Some(bytes.to_vec()), logprob: lp }],
+        };
+
+        let (s, mut c) = pair();
+        let mut sink = Sink::Buffered {
+            s,
+            id: "chatcmpl-lp".into(),
+            created: 1,
+            seed_low: 1,
+            want_logprobs: true,
+            response_format: ResponseFormat::Text,
+            thinking: String::new(),
+            text: String::new(),
+            calls: vec![],
+            content_lps: vec![],
+            reasoning_lps: vec![],
+        };
+        sink.emit_piece(Piece::Thinking("th".into()), vec![mk("th", b"th", -0.2)], None);
+        sink.emit_piece(Piece::Text("東京".into()), vec![mk("東京", "東京".as_bytes(), -0.05)], None);
+        sink.finish("stop", 6, 2);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let lps = &body["choices"][0]["logprobs"];
+        assert_eq!(lps["content"][0]["token"], "東京");
+        assert_eq!(lps["content"][0]["bytes"], json!([230, 157, 177, 228, 186, 172]));
+        assert_eq!(lps["content"][0]["top_logprobs"][0]["token"], "東京");
+        assert_eq!(lps["reasoning_content"][0]["token"], "th");
+
+        let (s, mut c) = pair();
+        let mut sink = Sink::open_stream(s, "chatcmpl-lps".into(), 1, 1, false, true, ResponseFormat::Text).unwrap();
+        sink.emit_piece(Piece::Text("ok".into()), vec![mk("ok", b"ok", -0.1)], None);
+        sink.finish("stop", 4, 1);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains(r#""logprobs":{"content":[{"bytes":[111,107]"#), "{raw}");
     }
 }
