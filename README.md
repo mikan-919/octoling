@@ -300,6 +300,7 @@ prompt 22 tokens (10 reused, prefill 58 ms), generated 101 tokens (126.2 tok/s, 
 | `temperature`・`top_p`・`top_k` | サンプリングの設定。`temperature` が 0 なら貪欲法 | 1.0・1.0・0（使わない） |
 | `n` | 1 回のリクエストで生成する候補の数（1〜128）。各候補は独立な種（`seed` から派生）で生成して `choices` に返す | 1 |
 | `seed` | 乱数の種 | 時刻から決める |
+| `logprobs`・`top_logprobs` | `logprobs` を `true` にすると、生成した各トークンの対数確率を `choices[].logprobs`（本文は `content`、思考があるときは `reasoning_content`）に返す。`top_logprobs`（0〜20）で各位置の上位候補も返す | `false`・`0` |
 | `stream` | `true` で Server-Sent Events で流す | `false` |
 | `stream_options.include_usage` | 流す時に、最後にトークン数を送る | `false` |
 | `tools` | 関数の定義。モデルの呼び出しは `tool_calls` で返し、`finish_reason` は `tool_calls` | なし |
@@ -410,7 +411,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 - 文章だけを扱います。`content` に画像などの文章以外の部分があると HTTP 400 を返します。
 - モデルは Inkling-2 Mini だけです。
 - リクエストは1つずつ処理します。
-- サンプリングと生成数の指定は `temperature`・`top_p`・`top_k`・`seed`・`stop`・`n` です。`stop` は文字列か配列で、その文字列が出たら生成を止め、`finish_reason` は `stop` にします。`logprobs` などは無視します。
+- サンプリング・出力指定は `temperature`・`top_p`・`top_k`・`seed`・`stop`・`n`・`logprobs`・`top_logprobs`・`response_format` です。`presence_penalty`・`frequency_penalty`・`logit_bias` などは無視します。
 - `response_format` は `{"type": "text"}` と `{"type": "json_object"}` を受け付けます。`json_object` は生成後の本文を JSON オブジェクトとして検証し、検証に失敗したときは HTTP 400（`invalid JSON: ...`）を返します（トークン選択の文法強制はしないため、プロンプトでも JSON 出力を指示してください）。`{"type": "json_schema", ...}` は無視せず HTTP 400 を返します。
 - 投機的デコードの出力は、下書きなしの貪欲法の出力と同じとは限りません。確かめる計算（複数トークン）と1トークンずつの計算で足し算の順番が違い、第1候補と第2候補の差が小さい所で選ぶトークンが変わることがあります。
 - 認証はありません。外から接続できるアドレスで待ち受ける時は注意してください。
@@ -441,6 +442,7 @@ nix develop -c cargo test --release
 | `spec_test <重み> <トークン ID のファイル>` | 投機的デコードの部品（確かめる計算と巻き戻し、KV）が1トークンずつの計算と一致するかを確かめる。`MATCH` と `kv MATCH` が出れば一致 |
 | `spec_bench <重み> <入力;入力...> <トークン数>` | 下書きなしの貪欲法と投機的デコードの速さ、1ステップの内訳（下書き・確かめ・後処理の時間）、確定したトークン数の分布を出す。`OCTO_FORCE=ファイル` で生成する文を固定し、同じ文で速さを比べられる |
 | `prompt_ids <tokenizer.json> <reasoning_effort> <本文>` | serve と同じ形のプロンプトのトークン ID を出す |
+| `logprobs_check <重み> <@トークン ID のファイル> [トークン数] [top_logprobs]` | 1トークンずつの経路と投機的デコード経路で、各位置の `logprobs` / `top_logprobs` を比べる |
 | `kv_quality <重み> <@トークン ID のファイル> <prefill するトークン数> <1つずつ入れるトークン数> <出力ファイル>` | 長い入力の後ろの位置の logits を書き出す。KV の形式（`OCTO_KV`）を変えた 2 つの出力を `examples/kv_compare.py` で比べ、KL ダイバージェンスと第1候補の一致率を出す（numpy が要る） |
 
 ```sh

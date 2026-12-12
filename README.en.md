@@ -255,6 +255,7 @@ Reasoning is returned in `reasoning_content` and the answer in `content`. Even w
 | `temperature`, `top_p`, `top_k` | Sampling. `temperature` 0 means greedy | 1.0, 1.0, 0 (off) |
 | `n` | Number of completions to generate (1 to 128), each with an independent seed derived from `seed` | 1 |
 | `seed` | Random seed | from the clock |
+| `logprobs`, `top_logprobs` | When `logprobs` is `true`, returns per-token log-probabilities in `choices[].logprobs` (`content`, plus `reasoning_content` when reasoning is present) and up to `top_logprobs` (0 to 20) candidates per position | `false`, `0` |
 | `stream` | `true` streams with Server-Sent Events | `false` |
 | `stream_options.include_usage` | When streaming, send token counts at the end | `false` |
 | `tools` | Function definitions. Calls from the model are returned in `tool_calls` with `finish_reason` `tool_calls` | none |
@@ -295,7 +296,7 @@ Speculative decoding speed is measured with the `spec_bench` example (see the de
 - Text only. A `content` part that is not text returns HTTP 400.
 - Inkling-2 Mini only.
 - One request at a time.
-- `temperature`, `top_p`, `top_k`, `seed`, `stop`, and `n` control sampling, stopping, and candidate count. `logprobs` and others are ignored.
+- `temperature`, `top_p`, `top_k`, `seed`, `stop`, `n`, `logprobs`, `top_logprobs`, and `response_format` are supported. Other OpenAI fields such as `presence_penalty`, `frequency_penalty`, and `logit_bias` are ignored.
 - `response_format` accepts `{"type": "text"}` and `{"type": "json_object"}` (validates generated text as a JSON object without constrained decoding, returning HTTP 400 `invalid JSON` on failure). `{"type": "json_schema", ...}` is rejected with HTTP 400 rather than ignored.
 - Speculative decoding output is not always identical to greedy output without the draft model. The multi-token verify pass and the single-token pass add in a different order, so the chosen token can differ where the top two candidates are close.
 - There is no authentication. Be careful when listening on an address reachable from outside.
