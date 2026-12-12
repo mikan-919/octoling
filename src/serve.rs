@@ -5,9 +5,11 @@
 use crate::gpu::{Drafter, Gpu, KvSnap, SPEC_T};
 use crate::kv_cache::{KvStore, KvTier, PausedKv};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
@@ -23,6 +25,7 @@ pub struct Msg {
     pub tool_calls: Vec<(String, Value)>, // (ツール名, 引数のオブジェクト)
 }
 
+#[derive(Clone)]
 pub struct Params {
     pub max_tokens: usize,
     pub temperature: f32,
@@ -108,6 +111,31 @@ fn validate_json_object(text: &str) -> Result<(), String> {
         Ok(_) => Err("invalid JSON: JSON オブジェクトではない".into()),
         Err(e) => Err(format!("invalid JSON: {e}")),
     }
+}
+
+const MAX_N: u64 = 128;
+
+/// n (生成する候補数) の指定。既定は 1
+fn parse_n(v: &Value) -> Result<usize, String> {
+    match v {
+        Value::Null => Ok(1),
+        Value::Number(num) => match num.as_u64() {
+            Some(n) if (1..=MAX_N).contains(&n) => Ok(n as usize),
+            _ => Err(format!("n は 1〜{MAX_N} の整数")),
+        },
+        _ => Err(format!("n は 1〜{MAX_N} の整数")),
+    }
+}
+
+/// 基準の seed と候補番号 index から独立な seed を派生する (index == 0 は元の seed を維持)
+fn derive_seed(base_seed: u64, index: usize) -> u64 {
+    if index == 0 {
+        return base_seed;
+    }
+    let mut z = base_seed.wrapping_add((index as u64).wrapping_mul(0x9E3779B97F4A7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
 }
 
 /// 生成した文章の断片。思考 (reasoning_content) と本文 (content) を分けて返す
@@ -853,6 +881,7 @@ fn tool_call(text: &str, id: String, index: usize, name: Option<&str>) -> Option
 struct ParsedReq {
     prompt: Vec<u32>,
     params: Params,
+    n: usize,
     forced: Option<String>,
     response_format: ResponseFormat,
     stream: bool,
@@ -863,6 +892,7 @@ struct ParsedReq {
 
 fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String> {
     let response_format = parse_response_format(&req["response_format"])?;
+    let n = parse_n(&req["n"])?;
     let choice = parse_tool_choice(&req["tool_choice"])?;
     let mut tools = req["tools"].as_array().cloned().unwrap_or_default();
     match &choice {
@@ -915,6 +945,7 @@ fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String>
     Ok(ParsedReq {
         prompt,
         params,
+        n,
         forced,
         response_format,
         stream: req["stream"].as_bool() == Some(true),
@@ -930,6 +961,76 @@ enum Phase {
 }
 
 const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+
+struct FinishedChoice {
+    thinking: String,
+    text: String,
+    calls: Vec<Value>,
+    finish: String,
+}
+
+/// n > 1 のとき複数の候補セッションが共有する返答先
+struct MultiReply {
+    s: TcpStream,
+    id: String,
+    created: u64,
+    include_usage: bool,
+    stream: bool,
+    response_format: ResponseFormat,
+    n_total: usize,
+    done: usize,
+    completion_tokens: usize,
+    broken: bool,
+    choices: Vec<Option<FinishedChoice>>,
+    stream_texts: Vec<(usize, String)>,
+    deferred: Vec<Value>,
+}
+
+impl MultiReply {
+    fn open(
+        mut s: TcpStream,
+        id: String,
+        created: u64,
+        n_total: usize,
+        include_usage: bool,
+        stream: bool,
+        response_format: ResponseFormat,
+    ) -> std::io::Result<Rc<RefCell<Self>>> {
+        let mut deferred = Vec::new();
+        if stream {
+            if response_format != ResponseFormat::JsonObject {
+                write!(s, "{SSE_HEAD}")?;
+            }
+            for idx in 0..n_total {
+                let first = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                    "choices": [{"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null}]});
+                if response_format == ResponseFormat::JsonObject {
+                    deferred.push(first);
+                } else {
+                    write!(s, "data: {first}\n\n")?;
+                }
+            }
+            if response_format != ResponseFormat::JsonObject {
+                s.flush()?;
+            }
+        }
+        Ok(Rc::new(RefCell::new(Self {
+            s,
+            id,
+            created,
+            include_usage,
+            stream,
+            response_format,
+            n_total,
+            done: 0,
+            completion_tokens: 0,
+            broken: false,
+            choices: (0..n_total).map(|_| None).collect(),
+            stream_texts: vec![(0, String::new()); n_total],
+            deferred,
+        })))
+    }
+}
 
 enum Sink {
     Stream {
@@ -953,6 +1054,15 @@ enum Sink {
         text: String,
         calls: Vec<Value>,
     },
+    MultiChoice {
+        choice_index: usize,
+        seed_low: u64,
+        thinking: String,
+        text: String,
+        calls: Vec<Value>,
+        stream_calls: usize,
+        shared: Rc<RefCell<MultiReply>>,
+    },
 }
 
 impl Sink {
@@ -967,6 +1077,10 @@ impl Sink {
             s.flush()?;
         }
         Ok(Self::Stream { s, id, created, seed_low, include_usage, response_format, text: String::new(), deferred, calls: 0 })
+    }
+
+    fn new_multi_choice(choice_index: usize, seed_low: u64, shared: Rc<RefCell<MultiReply>>) -> Self {
+        Self::MultiChoice { choice_index, seed_low, thinking: String::new(), text: String::new(), calls: Vec::new(), stream_calls: 0, shared }
     }
 
     fn emit_piece(&mut self, piece: Piece, forced: Option<&str>) -> bool {
@@ -1019,6 +1133,62 @@ impl Sink {
                 }
                 true
             }
+            Self::MultiChoice { choice_index, seed_low, thinking, text, calls, stream_calls, shared } => {
+                let mut sh = shared.borrow_mut();
+                if sh.broken {
+                    return false;
+                }
+                if sh.stream {
+                    let delta = match piece {
+                        Piece::Thinking(t) => json!({"reasoning_content": t}),
+                        Piece::Text(t) => {
+                            if sh.response_format == ResponseFormat::JsonObject {
+                                *text += &t;
+                            }
+                            json!({"content": t})
+                        }
+                        Piece::Tool(t) => {
+                            let cid = format!("call_{:x}{seed_low:x}_{choice_index}_{stream_calls}", sh.created);
+                            match tool_call(&t, cid, *stream_calls, forced) {
+                                Some(c) => {
+                                    *stream_calls += 1;
+                                    json!({"tool_calls": [c]})
+                                }
+                                None => {
+                                    if sh.response_format == ResponseFormat::JsonObject {
+                                        *text += &t;
+                                    }
+                                    json!({"content": t})
+                                }
+                            }
+                        }
+                    };
+                    let chunk = json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID,
+                        "choices": [{"index": *choice_index, "delta": delta, "finish_reason": Value::Null}]});
+                    if sh.response_format == ResponseFormat::JsonObject {
+                        sh.deferred.push(chunk);
+                        true
+                    } else if write!(sh.s, "data: {chunk}\n\n").and_then(|_| sh.s.flush()).is_ok() {
+                        true
+                    } else {
+                        sh.broken = true;
+                        false
+                    }
+                } else {
+                    match piece {
+                        Piece::Thinking(t) => *thinking += &t,
+                        Piece::Text(t) => *text += &t,
+                        Piece::Tool(t) => {
+                            let cid = format!("call_{:x}{seed_low:x}_{choice_index}_{}", sh.created, calls.len());
+                            match tool_call(&t, cid, calls.len(), forced) {
+                                Some(c) => calls.push(c),
+                                None => *text += &t,
+                            }
+                        }
+                    }
+                    true
+                }
+            }
         }
     }
 
@@ -1070,8 +1240,105 @@ impl Sink {
                     "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage}),
                 );
             }
+            Self::MultiChoice { choice_index, thinking, text, calls, stream_calls, shared, .. } => {
+                let mut sh = shared.borrow_mut();
+                sh.completion_tokens += n_gen;
+                sh.done += 1;
+                if sh.stream {
+                    let finish_reason = if stream_calls > 0 && finish == "stop" { "tool_calls" } else { finish };
+                    let end = json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID,
+                        "choices": [{"index": choice_index, "delta": {}, "finish_reason": finish_reason}]});
+                    if sh.response_format == ResponseFormat::JsonObject {
+                        sh.stream_texts[choice_index] = (stream_calls, text);
+                        sh.deferred.push(end);
+                    } else if !sh.broken && write!(sh.s, "data: {end}\n\n").and_then(|_| sh.s.flush()).is_err() {
+                        sh.broken = true;
+                    }
+                    if sh.done == sh.n_total && !sh.broken {
+                        if sh.response_format == ResponseFormat::JsonObject {
+                            for (c_count, c_text) in &sh.stream_texts {
+                                if (*c_count == 0 || !c_text.trim().is_empty())
+                                    && let Err(msg) = validate_json_object(c_text)
+                                {
+                                    let _ = respond(&mut sh.s, 400, &err_json(&msg));
+                                    return;
+                                }
+                            }
+                            let _ = write!(sh.s, "{SSE_HEAD}");
+                            let deferred = std::mem::take(&mut sh.deferred);
+                            for chunk in deferred {
+                                let _ = write!(sh.s, "data: {chunk}\n\n");
+                            }
+                        }
+                        if sh.include_usage {
+                            let total_usage = json!({
+                                "prompt_tokens": n_prompt,
+                                "completion_tokens": sh.completion_tokens,
+                                "total_tokens": n_prompt + sh.completion_tokens,
+                            });
+                            let u = json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID, "choices": [], "usage": total_usage});
+                            let _ = write!(sh.s, "data: {u}\n\n");
+                        }
+                        let _ = write!(sh.s, "data: [DONE]\n\n");
+                        let _ = sh.s.flush();
+                    }
+                } else {
+                    sh.choices[choice_index] = Some(FinishedChoice { thinking, text, calls, finish: finish.to_string() });
+                    if sh.done == sh.n_total {
+                        if sh.response_format == ResponseFormat::JsonObject {
+                            for ch in sh.choices.iter().flatten() {
+                                if (ch.calls.is_empty() || !ch.text.trim().is_empty())
+                                    && let Err(msg) = validate_json_object(&ch.text)
+                                {
+                                    let _ = respond(&mut sh.s, 400, &err_json(&msg));
+                                    return;
+                                }
+                            }
+                        }
+                        let mut out_choices = Vec::with_capacity(sh.n_total);
+                        for (idx, item) in sh.choices.iter_mut().enumerate() {
+                            let ch = item.take().expect("候補が欠けている");
+                            let mut msg = json!({"role": "assistant", "content": ch.text});
+                            if !ch.thinking.is_empty() {
+                                msg["reasoning_content"] = json!(ch.thinking);
+                            }
+                            let finish_reason = if ch.calls.is_empty() || ch.finish != "stop" { ch.finish.as_str() } else { "tool_calls" };
+                            if !ch.calls.is_empty() {
+                                msg["tool_calls"] = json!(ch.calls);
+                            }
+                            out_choices.push(json!({"index": idx, "message": msg, "finish_reason": finish_reason}));
+                        }
+                        let total_usage = json!({
+                            "prompt_tokens": n_prompt,
+                            "completion_tokens": sh.completion_tokens,
+                            "total_tokens": n_prompt + sh.completion_tokens,
+                        });
+                        let body = json!({"id": sh.id, "object": "chat.completion", "created": sh.created, "model": MODEL_ID,
+                            "choices": out_choices, "usage": total_usage});
+                        let _ = respond(&mut sh.s, 200, &body);
+                    }
+                }
+            }
         }
     }
+}
+
+struct SiblingSpec {
+    params: Params,
+    forced: Option<String>,
+    tool_mode: bool,
+    sink: Sink,
+}
+
+struct SharedPrefill {
+    tokens: Vec<u32>,
+    snap: KvSnap,
+    logits: Vec<f32>,
+}
+
+struct ReadySibling {
+    base: Rc<SharedPrefill>,
+    spec: SiblingSpec,
 }
 
 struct Session {
@@ -1088,6 +1355,7 @@ struct Session {
     n_gen: usize,
     tokens_since_resume: usize,
     phase: Phase,
+    siblings: Vec<SiblingSpec>,
     sink: Sink,
 }
 
@@ -1161,8 +1429,48 @@ fn finalize_session(engine: &Engine, mut sess: Session, mut finish: &'static str
     sess.sink.finish(finish, sess.n_prompt, sess.n_gen);
 }
 
+fn activate_sibling(engine: &mut Engine, active: &mut Vec<Session>, sib: ReadySibling) {
+    let si = pick_free_slot(engine, active, &sib.base.tokens);
+    engine.evict_slot(si);
+    let keep = engine.cached[si].iter().zip(&sib.base.snap.tokens).take_while(|(a, b)| a == b).count();
+    engine.gpu.load_kv_stream(si, None, &sib.base.snap, keep);
+    if engine.draft_owner.is_some_and(|(o, _)| o == si) {
+        engine.draft_owner = None;
+    }
+    engine.cached[si].clone_from(&sib.base.tokens);
+    let n_prompt = sib.base.tokens.len();
+    let greedy = sib.spec.params.temperature <= 0.0 || sib.spec.params.top_k == 1;
+    let mut rng = sib.spec.params.seed | 1;
+    let next = sample(&sib.base.logits, &sib.spec.params, &mut rng);
+    let out = Out {
+        mode: if sib.spec.tool_mode { Mode::Tool } else { Mode::None },
+        pending: vec![],
+        hold: String::new(),
+        stops: sib.spec.params.stop.clone(),
+        stop_matched: false,
+    };
+    active.push(Session {
+        si,
+        params: sib.spec.params,
+        forced: sib.spec.forced,
+        n_prompt,
+        reused: n_prompt,
+        reused_tier: Some(KvTier::Ram),
+        t_prefill: 0.0,
+        out,
+        rng,
+        greedy,
+        n_gen: 0,
+        tokens_since_resume: 0,
+        phase: Phase::Decode { next, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 },
+        siblings: Vec::new(),
+        sink: sib.spec.sink,
+    });
+}
+
 fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
     let mut pending: VecDeque<(TcpStream, Value)> = VecDeque::new();
+    let mut pending_siblings: VecDeque<ReadySibling> = VecDeque::new();
     let mut paused: VecDeque<PausedSession> = VecDeque::new();
     let mut active: Vec<Session> = Vec::new();
     let max_ctx = engine.gpu.max_ctx();
@@ -1172,7 +1480,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
 
     loop {
         engine.kv.poll();
-        if active.is_empty() && pending.is_empty() && paused.is_empty() {
+        if active.is_empty() && pending.is_empty() && pending_siblings.is_empty() && paused.is_empty() {
             match rx.recv() {
                 Ok(item) => pending.push_back(item),
                 Err(_) => break,
@@ -1185,7 +1493,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
         // 待機中/退避中のリクエストがあり全スロット埋まっているなら、一定トークン進んだストリームを RAM/SSD へ退避して枠を譲る
         if swap_quantum > 0
             && active.len() >= max_streams
-            && (!pending.is_empty() || !paused.is_empty())
+            && (!pending.is_empty() || !pending_siblings.is_empty() || !paused.is_empty())
             && let Some(vidx) = active
                 .iter()
                 .enumerate()
@@ -1208,9 +1516,11 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             paused.push_back(PausedSession { sess, tokens, kv });
         }
 
-        // 空いているストリームスロットへ、まず新規待機 (pending)、なければ退避済み (paused) を割り当てる
+        // 空いているストリームスロットへ、まず n>1 の派生候補、次に新規待機 (pending)、最後に退避済み (paused) を割り当てる
         while active.len() < max_streams {
-            if let Some((mut s, req)) = pending.pop_front() {
+            if let Some(sib) = pending_siblings.pop_front() {
+                activate_sibling(engine, &mut active, sib);
+            } else if let Some((mut s, req)) = pending.pop_front() {
                 let parsed = match parse_chat_request(engine, &req) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1218,32 +1528,59 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                         continue;
                     }
                 };
-                let seed_low = parsed.params.seed & 0xffffff;
-                let sink = if parsed.stream {
-                    match Sink::open_stream(s, parsed.id, parsed.created, seed_low, parsed.include_usage, parsed.response_format) {
-                        Ok(sk) => sk,
+                let base_seed = parsed.params.seed;
+                let seed_low = base_seed & 0xffffff;
+                let tool_mode = parsed.prompt.last() == Some(&engine.sp.invoke_tool);
+                let (sink, siblings) = if parsed.n == 1 {
+                    let sk = if parsed.stream {
+                        match Sink::open_stream(s, parsed.id, parsed.created, seed_low, parsed.include_usage, parsed.response_format) {
+                            Ok(sk) => sk,
+                            Err(e) => {
+                                eprintln!("接続のエラー: {e}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        Sink::Buffered {
+                            s,
+                            id: parsed.id,
+                            created: parsed.created,
+                            seed_low,
+                            response_format: parsed.response_format,
+                            thinking: String::new(),
+                            text: String::new(),
+                            calls: vec![],
+                        }
+                    };
+                    (sk, Vec::new())
+                } else {
+                    let shared = match MultiReply::open(s, parsed.id, parsed.created, parsed.n, parsed.include_usage, parsed.stream, parsed.response_format) {
+                        Ok(sh) => sh,
                         Err(e) => {
                             eprintln!("接続のエラー: {e}");
                             continue;
                         }
+                    };
+                    let mut sibs = Vec::with_capacity(parsed.n - 1);
+                    for idx in 1..parsed.n {
+                        let mut p_i = parsed.params.clone();
+                        p_i.seed = derive_seed(base_seed, idx);
+                        let sl = p_i.seed & 0xffffff;
+                        sibs.push(SiblingSpec {
+                            params: p_i,
+                            forced: parsed.forced.clone(),
+                            tool_mode,
+                            sink: Sink::new_multi_choice(idx, sl, Rc::clone(&shared)),
+                        });
                     }
-                } else {
-                    Sink::Buffered {
-                        s,
-                        id: parsed.id,
-                        created: parsed.created,
-                        seed_low,
-                        response_format: parsed.response_format,
-                        thinking: String::new(),
-                        text: String::new(),
-                        calls: vec![],
-                    }
+                    (Sink::new_multi_choice(0, seed_low, shared), sibs)
                 };
+                let allow_draft = parsed.n == 1 && active.is_empty() && paused.is_empty() && pending_siblings.is_empty();
                 let si = pick_free_slot(engine, &active, &parsed.prompt);
-                let (reused, reused_tier) = engine.prepare_slot(si, &parsed.prompt, active.is_empty() && paused.is_empty());
+                let (reused, reused_tier) = engine.prepare_slot(si, &parsed.prompt, allow_draft);
                 let head = parsed.prompt.iter().position(|&t| t == engine.sp.user).unwrap_or(0);
                 let out = Out {
-                    mode: if parsed.prompt.last() == Some(&engine.sp.invoke_tool) { Mode::Tool } else { Mode::None },
+                    mode: if tool_mode { Mode::Tool } else { Mode::None },
                     pending: vec![],
                     hold: String::new(),
                     stops: parsed.params.stop.clone(),
@@ -1266,6 +1603,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                     n_gen: 0,
                     tokens_since_resume: 0,
                     phase: Phase::Prefill { prompt: parsed.prompt, head, head_saved: head <= reused, t0: Instant::now() },
+                    siblings,
                     sink,
                 });
             } else if let Some(mut p) = paused.pop_front() {
@@ -1312,7 +1650,12 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 }
                 Phase::Decode { .. } => unreachable!(),
             };
-            let sync_draft = active.len() == 1 && paused.is_empty() && engine.draft.is_some() && engine.draft_owner == Some((si, done));
+            let sync_draft = active.len() == 1
+                && active[pidx].siblings.is_empty()
+                && paused.is_empty()
+                && pending_siblings.is_empty()
+                && engine.draft.is_some()
+                && engine.draft_owner == Some((si, done));
             let logits = {
                 let prompt = match &active[pidx].phase {
                     Phase::Prefill { prompt, .. } => prompt,
@@ -1356,6 +1699,20 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 engine.remember_stream(si, &full_prompt, false);
                 let next = active[pidx].sample(&logits);
                 active[pidx].phase = Phase::Decode { next, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 };
+                let siblings = std::mem::take(&mut active[pidx].siblings);
+                if !siblings.is_empty() {
+                    let mut snap = KvSnap::default();
+                    engine.gpu.save_kv_stream(si, None, &mut snap, &full_prompt);
+                    let base = Rc::new(SharedPrefill { tokens: full_prompt, snap, logits });
+                    for spec in siblings {
+                        pending_siblings.push_back(ReadySibling { base: Rc::clone(&base), spec });
+                    }
+                    while active.len() < max_streams
+                        && let Some(sib) = pending_siblings.pop_front()
+                    {
+                        activate_sibling(engine, &mut active, sib);
+                    }
+                }
             }
             if !active.iter().any(|s| matches!(s.phase, Phase::Decode { .. })) {
                 continue;
@@ -1727,5 +2084,111 @@ mod response_format_tests {
         c.read_to_string(&mut raw).unwrap();
         assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
         assert!(raw.contains("data: [DONE]"), "{raw}");
+    }
+}
+
+#[cfg(test)]
+mod multi_n_tests {
+    use super::*;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let s = l.accept().unwrap().0;
+        (s, c)
+    }
+
+    #[test]
+    fn parses_n_and_derives_independent_seeds() {
+        assert_eq!(parse_n(&Value::Null).unwrap(), 1);
+        assert_eq!(parse_n(&json!(1)).unwrap(), 1);
+        assert_eq!(parse_n(&json!(4)).unwrap(), 4);
+        assert!(parse_n(&json!(0)).is_err());
+        assert!(parse_n(&json!(-1)).is_err());
+        assert!(parse_n(&json!(1.5)).is_err());
+        assert!(parse_n(&json!("2")).is_err());
+        assert!(parse_n(&json!(129)).is_err());
+
+        let base = 123456789u64;
+        assert_eq!(derive_seed(base, 0), base);
+        let s1 = derive_seed(base, 1);
+        let s2 = derive_seed(base, 2);
+        assert_ne!(s1, base);
+        assert_ne!(s2, base);
+        assert_ne!(s1, s2);
+        // 同じ基準 seed からは同じ派生 seed が再現される
+        assert_eq!(derive_seed(base, 1), s1);
+        assert_eq!(derive_seed(base, 2), s2);
+    }
+
+    #[test]
+    fn multi_choice_buffered_orders_choices_and_sums_usage() {
+        let (s, mut c) = pair();
+        let shared = MultiReply::open(s, "chatcmpl-n".into(), 100, 3, false, false, ResponseFormat::Text).unwrap();
+        let mut c0 = Sink::new_multi_choice(0, 10, Rc::clone(&shared));
+        let mut c1 = Sink::new_multi_choice(1, 20, Rc::clone(&shared));
+        let mut c2 = Sink::new_multi_choice(2, 30, shared);
+
+        // 完了順序が 2 → 0 → 1 でも choices は index 0, 1, 2 の順になる
+        c2.emit_piece(Piece::Text("third".into()), None);
+        c2.finish("length", 12, 7);
+
+        c0.emit_piece(Piece::Thinking("think0".into()), None);
+        c0.emit_piece(Piece::Text("first".into()), None);
+        c0.finish("stop", 12, 5);
+
+        c1.emit_piece(Piece::Text("second".into()), None);
+        c1.finish("stop", 12, 6);
+
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["choices"].as_array().unwrap().len(), 3);
+        assert_eq!(body["choices"][0]["index"], 0);
+        assert_eq!(body["choices"][0]["message"]["content"], "first");
+        assert_eq!(body["choices"][0]["message"]["reasoning_content"], "think0");
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(body["choices"][1]["index"], 1);
+        assert_eq!(body["choices"][1]["message"]["content"], "second");
+        assert_eq!(body["choices"][2]["index"], 2);
+        assert_eq!(body["choices"][2]["message"]["content"], "third");
+        assert_eq!(body["choices"][2]["finish_reason"], "length");
+        assert_eq!(body["usage"]["prompt_tokens"], 12);
+        assert_eq!(body["usage"]["completion_tokens"], 18);
+        assert_eq!(body["usage"]["total_tokens"], 30);
+    }
+
+    #[test]
+    fn multi_choice_stream_and_json_object_validation() {
+        let (s, mut c) = pair();
+        let shared = MultiReply::open(s, "chatcmpl-s".into(), 100, 2, true, true, ResponseFormat::Text).unwrap();
+        let mut c0 = Sink::new_multi_choice(0, 1, Rc::clone(&shared));
+        let mut c1 = Sink::new_multi_choice(1, 2, shared);
+        c1.emit_piece(Piece::Text("B".into()), None);
+        c0.emit_piece(Piece::Text("A".into()), None);
+        c1.finish("stop", 8, 3);
+        c0.finish("stop", 8, 4);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        assert!(raw.contains(r#""index":0"#), "{raw}");
+        assert!(raw.contains(r#""index":1"#), "{raw}");
+        assert!(raw.contains(r#""completion_tokens":7"#), "{raw}");
+        assert!(raw.contains("data: [DONE]"), "{raw}");
+
+        // json_object で候補の1つでも不正なら HTTP 400
+        let (s, mut c) = pair();
+        let shared = MultiReply::open(s, "chatcmpl-j".into(), 100, 2, false, false, ResponseFormat::JsonObject).unwrap();
+        let mut c0 = Sink::new_multi_choice(0, 1, Rc::clone(&shared));
+        let mut c1 = Sink::new_multi_choice(1, 2, shared);
+        c0.emit_piece(Piece::Text(r#"{"ok":true}"#.into()), None);
+        c1.emit_piece(Piece::Text("invalid".into()), None);
+        c0.finish("stop", 8, 3);
+        c1.finish("stop", 8, 2);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 400 Bad Request"), "{raw}");
+        assert!(raw.contains("invalid JSON"), "{raw}");
     }
 }
