@@ -257,6 +257,8 @@ Reasoning is returned in `reasoning_content` and the answer in `content`. Even w
 | `stream` | `true` streams with Server-Sent Events | `false` |
 | `stream_options.include_usage` | When streaming, send token counts at the end | `false` |
 | `tools` | Function definitions. Calls from the model are returned in `tool_calls` with `finish_reason` `tool_calls` | none |
+| `stop` | Stop string or array of strings. Stops generation when matched (`finish_reason` `stop`) | none |
+| `response_format` | `{"type": "text"}` or `{"type": "json_object"}`. `json_object` validates the generated text as a JSON object and returns HTTP 400 (`invalid JSON`) on failure | `{"type": "text"}` |
 | `tool_choice` | `none` drops tools. `required` forces a tool call. A function name restricts to only that function | `auto` |
 
 <a name="reasoning_effort"></a>`reasoning_effort` is a string or a number from 0 to 0.99, inserted into the prompt as `Thinking effort level`.
@@ -292,7 +294,8 @@ Speculative decoding speed is measured with the `spec_bench` example (see the de
 - Text only. A `content` part that is not text returns HTTP 400.
 - Inkling-2 Mini only.
 - One request at a time.
-- Only `temperature`, `top_p`, `top_k`, and `seed` affect sampling. `stop`, `n`, `logprobs`, `response_format`, and others are ignored.
+- Only `temperature`, `top_p`, `top_k`, `seed`, and `stop` affect sampling/stopping. `n`, `logprobs`, and others are ignored.
+- `response_format` accepts `{"type": "text"}` and `{"type": "json_object"}` (validates generated text as a JSON object without constrained decoding, returning HTTP 400 `invalid JSON` on failure). `{"type": "json_schema", ...}` is rejected with HTTP 400 rather than ignored.
 - Speculative decoding output is not always identical to greedy output without the draft model. The multi-token verify pass and the single-token pass add in a different order, so the chosen token can differ where the top two candidates are close.
 - There is no authentication. Be careful when listening on an address reachable from outside.
 
