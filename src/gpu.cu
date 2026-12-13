@@ -6988,6 +6988,69 @@ extern "C" __global__ void qsa_k_update_small(const float* xk, float* k_tail, fl
     }
 }
 
+// (複数ストリーム同時生成) sub == 3 の行だけ 4 トークン平均と wk [128][D] 射影を 32 ブロック並列で k_raw [T][128] に書く。グリッド (32, T)、128 スレッド
+extern "C" __global__ void qsa_k_proj_batch(const float* xk, const float* k_tail_base, const half_t* wk, float* k_raw,
+                                            const int* posp, const int* sids) {
+    PDL();
+    int tt = blockIdx.y, s = sids[tt], pos = posp[tt];
+    if ((pos & 3) != 3) return;
+    __shared__ float4 smean[D / 4];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float* kt = k_tail_base + (size_t)s * 4 * D;
+    const float4 *p0 = (const float4*)kt, *p1 = (const float4*)(kt + D), *p2 = (const float4*)(kt + 2 * D);
+    const float4* p3 = (const float4*)(xk + (size_t)tt * D);
+    for (int i = tid; i < D / 4; i += 128) {
+        float4 a = p0[i], b = p1[i], c = p2[i], d = p3[i];
+        smean[i] = make_float4(0.25f * (a.x + b.x + c.x + d.x), 0.25f * (a.y + b.y + c.y + d.y),
+                               0.25f * (a.z + b.z + c.z + d.z), 0.25f * (a.w + b.w + c.w + d.w));
+    }
+    __syncthreads();
+    int row = blockIdx.x * 4 + warp;
+    const uint2* w = (const uint2*)(wk + (size_t)row * D);
+    float acc = 0.f;
+    for (int i = lane; i < D / 4; i += 32) {
+        float4 xv = smean[i];
+        uint2 u = w[i];
+        float2 f0 = h2f2(u.x), f1 = h2f2(u.y);
+        acc += xv.x * f0.x + xv.y * f0.y + xv.z * f1.x + xv.w * f1.y;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) k_raw[(size_t)tt * 128 + row] = acc;
+}
+
+// (複数ストリーム同時生成) qsa_k_proj_batch の後に k_tail を更新し、sub == 3 の行は k_raw [tt][128] を正規化して k_comp に書く。グリッド (2, T)、128 スレッド
+extern "C" __global__ void qsa_k_commit_batch(const float* xk, float* k_tail_base, const float* k_raw, const float* k_norm_w,
+                                              half_t* k_comp_base, const int* posp, const int* sids, int max_blocks, float rope_theta) {
+    PDL();
+    int tt = blockIdx.y, tid = threadIdx.x;
+    int s = sids[tt], pos = posp[tt], sub = pos & 3;
+    if (blockIdx.x == 0) {
+        float4* dst = (float4*)(k_tail_base + ((size_t)s * 4 + sub) * D);
+        const float4* src = (const float4*)(xk + (size_t)tt * D);
+        for (int i = tid; i < D / 4; i += 128) dst[i] = src[i];
+        return;
+    }
+    if (sub != 3) return;
+    __shared__ float sx[128];
+    __shared__ float sred[4];
+    int warp = tid >> 5, lane = tid & 31, blk = pos >> 2;
+    float x = k_raw[(size_t)tt * 128 + tid];
+    float sq = warp_sum(x * x);
+    if (lane == 0) sred[warp] = sq;
+    __syncthreads();
+    if (tid == 0) sred[0] = rsqrtf((sred[0] + sred[1] + sred[2] + sred[3]) * (1.f / 128.f) + 1e-6f);
+    __syncthreads();
+    sx[tid] = x * sred[0] * k_norm_w[tid];
+    __syncthreads();
+    if (tid < 64) {
+        float v0 = sx[tid], v1 = sx[tid + 64];
+        qsa_rope_128(v0, v1, tid, blk * 4, rope_theta);
+        half_t* dst = k_comp_base + ((size_t)s * max_blocks + blk) * 128;
+        dst[tid] = f2h(v0);
+        dst[tid + 64] = f2h(v1);
+    }
+}
+
 // (複数ストリーム同時生成) 各行 tt のストリーム sids[tt] の k_tail 更新と圧縮キー書き出し。グリッド (1, T)、128 スレッド
 extern "C" __global__ void qsa_k_update_batch(const float* xk, float* k_tail_base, const half_t* wk, const float* k_norm_w,
                                               half_t* k_comp_base, const int* posp, const int* sids, int max_blocks, float rope_theta) {

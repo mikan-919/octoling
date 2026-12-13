@@ -778,6 +778,8 @@ const KERNELS: &[&str] = &[
     "qsa_k_proj_small",
     "qsa_k_commit_small",
     "qsa_k_update_small",
+    "qsa_k_proj_batch",
+    "qsa_k_commit_batch",
     "qsa_k_update_batch",
     "qsa_rewind",
     "qsa_mean4",
@@ -2917,8 +2919,9 @@ impl Gpu {
         let sids = b.pos + f4(SPEC_T);
         let bx = qsa.max_blocks.div_ceil(4).clamp(1, 256);
         if batch {
-            k!(self, "qsa_k_update_batch", (1, t), 128, 0;
-                xk, lq.k_tail, lq.wk, lq.k_norm_w, lq.k_comp, b.pos, sids, qsa.max_blocks as i32, qsa.rope_theta);
+            k!(self, "qsa_k_proj_batch", (32, t), 128, 0; xk, lq.k_tail, lq.wk, qsa.b_kraw, b.pos, sids);
+            k!(self, "qsa_k_commit_batch", (2, t), 128, 0;
+                xk, lq.k_tail, qsa.b_kraw, lq.k_norm_w, lq.k_comp, b.pos, sids, qsa.max_blocks as i32, qsa.rope_theta);
             k!(self, "qsa_q_raw_small", (32, t), 128, 0;
                 xq, lq.wq, qsa.b_qraw, b.pos, t as i32, qsa.k_blocks as i32, 1i32);
             k!(self, "qsa_q_norm_small", (4, t), 128, 0;
@@ -4335,6 +4338,41 @@ mod tests {
         assert_eq!(uniq.len(), k_blk, "Top-K に重複がある: {gpu_sel:?}");
         for must in [0, 1, 26, 27, 28, 29] {
             assert!(gpu_sel.contains(&must), "sink/local {must} が選ばれていない: {gpu_sel:?}");
+        }
+
+        // 複数ストリームバッチ経路 (qsa_k_proj_batch + qsa_k_commit_batch): 2 ストリーム (sid=1, sid=0) をインターリーブして 4 トークン進め、CPU の block 0, 1 と一致することを確かめる
+        let b_tail_d = up.zeros(2 * 4 * D * 4);
+        let b_comp_d = up.zeros(2 * max_blocks * 128 * 2);
+        let b_pos_d = up.zeros(2 * 4);
+        let b_sids_d = up.bytes(as_bytes(&[1i32, 0i32]));
+        let b_xk_d = up.zeros(2 * D * 4);
+        for step in 0..4usize {
+            // sid=1 には pos 4..8 (block 1)、sid=0 には pos 0..4 (block 0) を入れる
+            let pos_pair = [(4 + step) as i32, step as i32];
+            let mut xk_pair = Vec::with_capacity(2 * D);
+            xk_pair.extend_from_slice(&xks[(4 + step) * D..(5 + step) * D]);
+            xk_pair.extend_from_slice(&xks[step * D..(step + 1) * D]);
+            unsafe {
+                result::memcpy_htod_async(b_pos_d, as_bytes(&pos_pair), stream.cu_stream()).unwrap();
+                result::memcpy_htod_async(b_xk_d, as_bytes(&xk_pair), stream.cu_stream()).unwrap();
+            }
+            launch_k("qsa_k_proj_batch", 32, 2, 128, &mut [b_xk_d, b_tail_d, wk_d, kraw_d, b_pos_d, b_sids_d]);
+            launch_k(
+                "qsa_k_commit_batch",
+                2,
+                2,
+                128,
+                &mut [b_xk_d, b_tail_d, kraw_d, kn_d, b_comp_d, b_pos_d, b_sids_d, (max_blocks as i32).bits(), 0.0f32.bits()],
+            );
+        }
+        let mut b_comp_host = vec![0u16; 2 * max_blocks * 128];
+        unsafe { result::memcpy_dtoh_async(&mut b_comp_host, b_comp_d, stream.cu_stream()) }.unwrap();
+        stream.synchronize().unwrap();
+        for d in 0..128 {
+            let got_s0_b0 = f16_to_f32(b_comp_host[d]);
+            let got_s1_b1 = f16_to_f32(b_comp_host[(max_blocks + 1) * 128 + d]);
+            assert!((got_s0_b0 - f16_to_f32(cpu_st.k_comp[0][d])).abs() < 5e-3, "batch s0 b0 d={d}");
+            assert!((got_s1_b1 - f16_to_f32(cpu_st.k_comp[1][d])).abs() < 5e-3, "batch s1 b1 d={d}");
         }
     }
 
