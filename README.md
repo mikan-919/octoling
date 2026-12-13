@@ -88,7 +88,7 @@ prefill の expert の計算を int8 にした commit cd7fe40 では、prefill �
 Strata `v0.2.23` のソース（`docs/INKLING_SM120.md`、`engine/include/strata/core/ink_*.hpp`、`engine/src/inkling2/cuda/ink_*.cuh`）を確認し、RTX 5060 Ti 16 GB（`sm_120`）・SQ-10 で実測したうえで採用・見送りを整理した。品質を変える近似は既定で有効にせず、オプトインに留める。
 
 **採用・実装済み**
-- **QSA Indexer 生成・検証カーネルの coalesced 32-SM 並列化** — `src/gpu.cu` の `qsa_k_proj_small`・`qsa_k_commit_small`・`qsa_q_raw_small`・`qsa_q_norm_small`（および `qsa_emit_k_blk`）で 4,608 バイト跨ぎの非 coalesced 読み込みを解消し、32 CTA に分割して重み読み込みを並列化した（浮動小数点の加算順は単一ワープ内積と同一で出力不変）。RTX 5060 Ti 16 GB・SQ-10・`OCTO_CTX=16384` の `OCTO_STAMP=1` 計測で、8 層合計の QSA キー更新時間は `verify8` で 1,503 µs → 148 µs（10.2 倍高速化）、貪欲法 4 トークン目でも 871 µs → 108 µs に短縮された（32 トークン英文プロンプト → 128 トークン生成の `spec_bench` 実測では、1-CTA coalesced 化の時点で貪欲法 101.9/102.3 → 109.7/110.1 tok/s、DFlash2 投機的デコード 133.3/137.5 → 146.4/148.4 tok/s へ向上し、32-CTA 化でさらに検証 1 ステップあたり約 0.5 ms 短縮）。
+- **QSA Indexer 生成・検証カーネルの coalesced 32-SM 並列化** — `src/gpu.cu` の `qsa_k_proj_small`・`qsa_k_commit_small`・`qsa_q_raw_small`・`qsa_q_norm_small`（および `qsa_emit_k_blk`）で 4,608 バイト跨ぎの非 coalesced 読み込みを解消し、32 CTA に分割して重み読み込みを並列化した（浮動小数点の加算順は単一ワープ内積と同一で出力不変）。無負荷の RTX 5060 Ti 16 GB・SQ-10・`OCTO_CTX=16384` の実測では、8 層合計の QSA キー更新時間（`OCTO_STAMP=1`）が `verify8` で 1,503 µs → 148 µs（10.2 倍高速化）、貪欲法 4 トークン目でも 871 µs → 108 µs に短縮され、32 トークン英文プロンプト → 128 トークン生成（`spec_bench` 2 回計測）で貪欲法 **101.9/102.3 → 110.6/111.6 tok/s（+9.0%）**、DFlash2 投機的デコード **133.3/137.5 → 148.6/152.0 tok/s（+10.9%）** に向上した（19 トークン日本語プロンプト → 128 トークン生成でも貪欲法 111.6/111.7 tok/s、DFlash2 投機的デコード 147.3/150.1 tok/s、`MATCH`）。
 - **`OCTO_ADAPT_FETCH=2`（公式重み向け適応型 expert VRAM キャッシュ）** — Strata 0.2.23 の `ink_expert_policy.hpp`・`adapt_coverage_rules.hpp` を `src/gpu.rs` の `XCache` に移植（オプトイン、既定 0）。VRAM 被覆率 15%〜65% の中域では 2 トークン周期・減衰 0.92（それ以外は 4 トークン周期・減衰 0.70）で指数移動平均を更新し、先頭 25% の可動枠をピン留めしたうえで、`usage >= 2.0` かつ `min_gain > 1.5` のヒステリシスを満たす hot expert だけを昇格させて PCIe スラッシングを防ぐ。
 - **下書きモデルの VRAM 常駐ガード（`ink_draft_rule.hpp`）** — 既定の下書きモデル読み込み時に VRAM 空きが 800 MiB 未満なら読み込みを見送り、KV との圧迫や OOM を防ぐ（`OCTO_DRAFT=1` / `dspark` 明示時は強制読み込み）。複数ストリーム同時生成（`n > 1` の `batch_step`）では下書きモデルを自動で切る。
 - **SuffixDrafter（`OCTO_SUFFIX=1`）** — Strata 0.2.23 の 4-way 接尾辞木ドラフタ（`src/suffix.rs`、`min_match=3`・`max_match=32`）を `spec_bench` に加えて `serve`・`chat` の `Engine` にも統合（オプトイン、既定 off）。重みファイル無しで反復パターンの下書きに使える。
@@ -314,11 +314,11 @@ prompt 22 tokens (10 reused, prefill 58 ms), generated 101 tokens (126.2 tok/s, 
 | `high` | 0.9 |
 | `xhigh`・`max` | 0.99 |
 
-#### 文脈の使い回し
+#### 文脈の使い回しと連続バッチ
 
-GPU は文脈を1つだけ持ちます。次のリクエストのプロンプトが GPU にある文脈の続きなら、増えた部分だけを prefill します。そうでない時は、主記憶に残した過去のプロンプトの文脈（合計で最大 `OCTO_KV_GB`、既定 4 GB）から、最も長く一致するものを GPU に戻してから続けます。チャットの次の番のように、前と同じ始まりのプロンプトで効きます。
+GPU は最大 `OCTO_STREAMS` 本（既定 4、最大 8、VRAM の空きに合わせて自動調整）のストリーム枠を持ちます。稼働中のストリームが 1 本だけのときは下書きモデル（または `SuffixDrafter`）で投機的デコードを行い、複数のリクエストや `n > 1` の候補が同時に走るときは連続バッチ（Continuous Batching）で並列に生成します。
 
-リクエストは1つずつ順に処理します。同時に来たリクエストは、前のものが終わるまで待ちます。後ろのリクエストが止まらないように、30 秒間読み書きが進まない接続は切ります。
+次のリクエストのプロンプトが GPU スロットにある文脈の続きなら、増えた部分だけを prefill します。そうでない時は、主記憶（合計で最大 `OCTO_KV_GB`、既定 4 GB）や任意の SSD キャッシュ（`OCTO_KV_DISK_GB` / `OCTO_KV_DIR`）に残した過去の文脈から最も長く一致するものを GPU に戻してから続けます。同時接続数がストリーム枠を超えたときは、`OCTO_SWAP_TOKENS`（既定 256 トークン）ごとに生成途中の文脈を主記憶 / SSD へ一時退避して待機中のストリームへ枠を譲ります。読み書きが 30 秒間進まない接続は切ります。
 
 ### 速さを測る（bench）
 
@@ -352,10 +352,14 @@ generated 128 tokens: 98.3 tok/s
 | `OCTO_DRAFT` | `0` で下書きモデルを使わない。`dspark` で、`dflash2.safetensors` があっても DSpark を使う。公式の重みでは `1` の時だけ使う（確かめる計算が遅く、下書きの分を取り返せないことが多いため）。既定読み込み時は VRAM の空きが 800 MiB 未満なら見送る | SQ-10 は使う |
 | `OCTO_SUFFIX` | `1` で接尾辞木の下書き（`SuffixDrafter`）を使う（DFlash2 / DSpark の代わり、重み不要）。オプトイン、既定は無効 | 無効 |
 | `OCTO_TAU` | 下書きを止めるしきい値。下書きの第1候補の確率の積がこれを下回ったら、そこで下書きを止める。実際のしきい値は、それまでの当たり方で 0.5〜2 倍に補正する | 0.35 |
-| `OCTO_KV_GB` | serve が主記憶に残す文脈の合計の上限（GB） | 4 |
+| `OCTO_STREAMS` | `serve` が GPU に確保する同時ストリーム枠の数（1〜8。VRAM の空きに収まる数へ自動調整） | 4 |
+| `OCTO_SWAP_TOKENS` | 同時接続がストリーム枠を超えたとき、アクティブ枠を一時退避して待機ストリームへ譲るトークン間隔（`0` で退避無効） | 256 |
+| `OCTO_KV_GB` | `serve` が主記憶に残す KV スナップショットの合計上限（GB） | 4 |
+| `OCTO_KV_DISK_GB` / `OCTO_KV_DIR` | `serve` の SSD KV キャッシュの上限（GB）と保存先ディレクトリ（`OCTO_KV_DISK_GB > 0` または `OCTO_KV_DIR` 指定で有効化） | 無効 |
 | `OCTO_EXPERT_SLOTS` | 公式の重みで、主記憶の expert を VRAM に置く枠の数（最大 255） | VRAM の空きから決める |
 | `OCTO_ADAPT_FETCH` | 公式の重みで、使用頻度（EMA）とヒステリシスに基づいて主記憶の hot expert を VRAM 枠へ昇格する（`2` で Strata 0.2.23 互換のピン留め・被覆率別周期を有効化）。オプトイン、既定は `0`（無効） | 0 |
-| `OCTO_DOT_X4` | 公式の重みで、CPU expert を 4 行分で積和する（4 行 x 4 トークン）。検証の検証バッチで効く（割り当て 8 以上）。オプトイン、既定は無効 | 無効 |
+| `OCTO_DOT_X4` | 公式の重みで、CPU expert を 4 行分で積和する（4 行 x 4 トークン）。検証バッチで効く（割り当て 8 以上）。オプトイン、既定は無効 | 無効 |
+| `OCTO_ROUTE_TAIL_SKIP` | ルーターが選んだ末尾ランク（例：`7`）以下の重みの小さい expert を省略して再正規化する（品質を変える近似、オプトイン、既定は無効） | 無効 |
 | `OCTO_THREADS` | CPU の計算のスレッド数 | 論理コア数の半分 |
 | `OCTO_REPEAT` | bench・spec_bench で入力の列を繰り返す回数 | 1 |
 | `OCTO_STEP` | bench で prefill を使わず、1トークンずつ処理する | なし |
@@ -399,6 +403,8 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 | `src/model.rs` | CPU だけの順伝播（GPU 版と比べる基準） |
 | `src/gguf.rs` | GSQ-RCO `.gguf` の読み込みとデ量子化 |
 | `src/qsa.rs` | `QSAW` v1（QSA Indexer）の読み込みと CPU 参照実装 |
+| `src/kv_cache.rs`・`src/pool.rs` | RAM / SSD の 2 階層 KV キャッシュ、常駐スレッドプール |
+| `src/suffix.rs` | 接尾辞木の下書き（`SuffixDrafter`、`OCTO_SUFFIX=1`） |
 | `src/strata.rs` | `.strata` の読み込み |
 | `src/tq.rs` | `experts.tq`（トレリス量子化の expert）の読み込み |
 | `src/st.rs`・`src/nvfp4.rs`・`src/kernels.rs` | safetensors の読み込み、NVFP4 の展開、AVX-512 の内積 |
@@ -407,7 +413,6 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 
 - 文章だけを扱います。`content` に画像などの文章以外の部分があると HTTP 400 を返します。
 - モデルは Inkling-2 Mini だけです。
-- リクエストは1つずつ処理します。
 - サンプリング・出力指定は `temperature`・`top_p`・`top_k`・`seed`・`stop`・`n`・`logprobs`・`top_logprobs`・`response_format` です。`presence_penalty`・`frequency_penalty`・`logit_bias` などは無視します。
 - `response_format` は `{"type": "text"}` と `{"type": "json_object"}` を受け付けます。`json_object` は生成後の本文を JSON オブジェクトとして検証し、検証に失敗したときは HTTP 400（`invalid JSON: ...`）を返します（トークン選択の文法強制はしないため、プロンプトでも JSON 出力を指示してください）。`{"type": "json_schema", ...}` は無視せず HTTP 400 を返します。
 - 投機的デコードの出力は、下書きなしの貪欲法の出力と同じとは限りません。確かめる計算（複数トークン）と1トークンずつの計算で足し算の順番が違い、第1候補と第2候補の差が小さい所で選ぶトークンが変わることがあります。

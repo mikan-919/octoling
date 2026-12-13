@@ -10,7 +10,7 @@ It reads three weight formats: the official safetensors (NVFP4 and MXFP8), SQ-10
 
 Development and measurements were done on one RTX 5060 Ti 16 GB, a Ryzen 7 7700, and WSL2 on Windows 11 (about 25 GB of RAM assigned). Other environments have not been tested.
 
-This English README covers performance, requirements, building, and usage. Environment variables, internals, troubleshooting, and development notes are in the [Japanese README](README.md).
+This English README covers performance, requirements, building, usage, and environment variables. Internals, troubleshooting, and development notes are in the [Japanese README](README.md).
 
 ````console
 $ octoling chat models/sq10 "Rustでフィボナッチ数列の10項目を求める関数を書いて" low
@@ -36,6 +36,7 @@ The prompt asks, in Japanese, for a Rust function that computes the first 10 Fib
 - [Building](#building)
 - [Getting the weights](#getting-the-weights)
 - [Usage](#usage)
+- [Environment variables](#environment-variables)
 - [Limitations](#limitations)
 - [License](#license)
 
@@ -225,7 +226,7 @@ octoling bench <weight dir> <token ID,token ID,...> [tokens to generate]
 ./target/release/octoling chat models/sq10 "Explain Rust ownership briefly" low
 ```
 
-The answer is streamed, with reasoning in gray. Sampling uses temperature 1.0 with a seed from the clock. The third argument is the amount of reasoning ([reasoning_effort](#reasoning_effort)).
+The answer is streamed, with reasoning in gray. Sampling uses temperature 1.0 with a seed from the clock. The third argument is the amount of reasoning ([reasoning_effort](#reasoning_effort)). Pass `--logprobs` or `--top-logprobs <0..20>` before `chat` to print per-token log-probabilities to stderr.
 
 ### OpenAI-compatible server (serve)
 
@@ -274,11 +275,11 @@ Reasoning is returned in `reasoning_content` and the answer in `content`. Even w
 | `high` | 0.9 |
 | `xhigh`, `max` | 0.99 |
 
-#### Context reuse
+#### Context reuse and continuous batching
 
-The GPU holds one context. If the next prompt continues the context on the GPU, only the new part is prefilled. Otherwise the longest matching context among past prompts kept in RAM (up to `OCTO_KV_GB` in total, 4 GB by default) is copied back to the GPU first. This helps when prompts share the same beginning, such as the next turn of a chat.
+The GPU holds up to `OCTO_STREAMS` concurrent stream slots (default 4, maximum 8, automatically scaled to fit free VRAM). When a single stream is active, generation uses speculative decoding with the draft model (or `SuffixDrafter` when `OCTO_SUFFIX=1`); when multiple requests or `n > 1` candidates run concurrently, they are decoded in parallel via continuous batching.
 
-Requests are processed one at a time. Concurrent requests wait until the previous one finishes. So that later requests are not blocked, a connection that makes no read or write progress for 30 seconds is closed.
+If the next prompt continues a context already in a GPU slot, only the new tokens are prefilled. Otherwise the longest matching prefix among snapshots cached in RAM (up to `OCTO_KV_GB` in total, 4 GB by default) or optional SSD storage (`OCTO_KV_DISK_GB` / `OCTO_KV_DIR`) is restored to the GPU first. When concurrent streams exceed the GPU slot count, active streams yield their slot every `OCTO_SWAP_TOKENS` (default 256 tokens) by offloading their KV state to RAM/SSD. A connection that makes no read or write progress for 30 seconds is closed.
 
 ### Benchmark (bench)
 
@@ -291,11 +292,31 @@ nix develop -c cargo run --release --example prompt_ids -- models/sq10/tokenizer
 
 Speculative decoding speed is measured with the `spec_bench` example (see the development section of the [Japanese README](README.md#開発)).
 
+## Environment variables
+
+| Variable | Description | Default |
+|---|---|---|
+| `OCTO_CTX` | Maximum context length in tokens. Global-layer KV stays on the GPU as long as VRAM allows (switching to FP8 above 8,192 tokens) and falls back to RAM otherwise | 8192 |
+| `OCTO_KV` | Global-layer KV cache format (`bf16` or `fp8`; `f16` accepted as alias for `bf16`) | `fp8` when `OCTO_CTX > 8192`, else `bf16` |
+| `OCTO_QSA` | Path to a `QSAW` v1 QSA Indexer file or directory, or `0` to disable auto-detection (`--qsa-indexer` takes precedence) | auto-detect in model dir |
+| `OCTO_QSA_BUDGET` / `OCTO_QSA_LOCAL` / `OCTO_QSA_SINK` | QSA sparse-attention token budget, local window, and sink tokens | 4096 / 256 / 16 |
+| `OCTO_DRAFT` | `0` disables the draft model; `dspark` forces DSpark (`mtp.safetensors`); `1` forces loading on official weights or below the 800 MiB free-VRAM guard | on for SQ-10 & GGUF |
+| `OCTO_SUFFIX` | `1` enables the weight-free 4-way suffix-tree drafter (`SuffixDrafter`) instead of DFlash2/DSpark (opt-in) | off |
+| `OCTO_TAU` | Draft confidence threshold (dynamically scaled 0.5x to 2x by observed hit rate) | 0.35 |
+| `OCTO_STREAMS` | Maximum concurrent GPU stream slots in `serve` (1 to 8, auto-clamped to free VRAM) | 4 |
+| `OCTO_SWAP_TOKENS` | Token quantum before preempting an active slot to RAM/SSD when more streams are waiting (`0` disables preemption) | 256 |
+| `OCTO_KV_GB` | Maximum RAM budget (GB) for cached and paused KV snapshots in `serve` | 4 |
+| `OCTO_KV_DISK_GB` / `OCTO_KV_DIR` | Optional SSD KV cache budget (GB) and directory in `serve` | off |
+| `OCTO_EXPERT_SLOTS` | Number of VRAM slots for RAM-resident experts on official weights (max 255) | from free VRAM |
+| `OCTO_ADAPT_FETCH` | `2` enables Strata 0.2.23 hysteresis & pinned-slot adaptive hot-expert promotion on official weights (opt-in) | 0 (off) |
+| `OCTO_DOT_X4` | `1` enables 4-row AVX-512 CPU expert GEMM on official weights (opt-in) | off |
+| `OCTO_ROUTE_TAIL_SKIP` | Skips routed tail experts at or below `<rank>` (e.g. `7`) with weight renormalization (approximation, opt-in) | off |
+| `OCTO_THREADS` | CPU worker thread count | half of logical cores |
+
 ## Limitations
 
 - Text only. A `content` part that is not text returns HTTP 400.
 - Inkling-2 Mini only.
-- One request at a time.
 - `temperature`, `top_p`, `top_k`, `seed`, `stop`, `n`, `logprobs`, `top_logprobs`, and `response_format` are supported. Other OpenAI fields such as `presence_penalty`, `frequency_penalty`, and `logit_bias` are ignored.
 - `response_format` accepts `{"type": "text"}` and `{"type": "json_object"}` (validates generated text as a JSON object without constrained decoding, returning HTTP 400 `invalid JSON` on failure). `{"type": "json_schema", ...}` is rejected with HTTP 400 rather than ignored.
 - Speculative decoding output is not always identical to greedy output without the draft model. The multi-token verify pass and the single-token pass add in a different order, so the chosen token can differ where the top two candidates are close.
