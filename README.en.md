@@ -234,9 +234,9 @@ The answer is streamed, with reasoning in gray. Sampling uses temperature 1.0 wi
 ./target/release/octoling serve models/sq10 127.0.0.1:8080
 ```
 
-Open `http://127.0.0.1:8080/` in a browser for a chat UI. Answers are streamed, with reasoning in a collapsible section. Reasoning effort, temperature, the system prompt and so on are under Settings, and the conversation is kept in the browser (localStorage). The page is `src/chat.html` embedded in the binary and loads no external files.
+Open `http://127.0.0.1:8080/` in a browser for a chat UI. Answers are streamed, with reasoning in a collapsible section. Reasoning effort, temperature, top_p, top_k, min_p, the system prompt and so on are under Settings, and the conversation is kept in the browser (localStorage). The page is `src/chat.html` embedded in the binary and loads no external files.
 
-The API endpoints are `GET /v1/models` and `POST /v1/chat/completions`. The model ID is `inkling-2-mini`.
+The API endpoints are `GET /health` (immediate readiness JSON with `max_ctx` and `max_streams`), `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/completions` (raw string or token-ID array completions). The model ID is `inkling-2-mini`.
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions \
@@ -250,20 +250,21 @@ Reasoning is returned in `reasoning_content` and the answer in `content`. Even w
 
 | Field | Description | Default |
 |---|---|---|
-| `messages` | `system`, `user`, `assistant`, and `tool` messages. `content` is a string or an array of text parts. `reasoning_content` and `tool_calls` on `assistant` messages are read | required |
+| `messages` | `system`, `user`, `assistant`, and `tool` messages (for `/v1/chat/completions`). `content` is a string or an array of text parts. `reasoning_content` and `tool_calls` on `assistant` messages are read | required on `/v1/chat/completions` |
+| `prompt` | Non-empty string (or 1-element string array), or an array of token IDs (`0` to `200057`) for `/v1/completions` | required on `/v1/completions` |
 | `reasoning_effort` | Amount of reasoning. See below | `high` (0.9) |
 | `max_tokens`, `max_completion_tokens` | Maximum tokens to generate | context limit |
-| `temperature`, `top_p`, `top_k` | Sampling. `temperature` 0 means greedy | 1.0, 1.0, 0 (off) |
+| `temperature`, `top_p`, `top_k`, `min_p` | Sampling. `temperature` 0 means greedy. `min_p` (0.0 to 1.0) drops tokens below `min_p * max_prob` while always keeping the top candidate | 1.0, 1.0, 0, 0.0 (off) |
 | `presence_penalty`, `frequency_penalty` | Repetition penalties (-2.0 to 2.0) applied to tokens generated so far (`logit -= count * frequency_penalty + presence_penalty`) | 0.0, 0.0 |
 | `logit_bias` | Object mapping token ID strings (`0` to `200057`) to additive logit biases (-100.0 to 100.0) | none |
 | `n` | Number of completions to generate (1 to 128), each with an independent seed derived from `seed` | 1 |
 | `seed` | Random seed | from the clock |
-| `logprobs`, `top_logprobs` | When `logprobs` is `true`, returns per-token log-probabilities in `choices[].logprobs` (`content`, plus `reasoning_content` when reasoning is present) and up to `top_logprobs` (0 to 20) candidates per position | `false`, `0` |
+| `logprobs`, `top_logprobs` | Returns per-token log-probabilities in `choices[].logprobs` and up to `top_logprobs` (0 to 20) candidates per position (`/v1/completions` also accepts an integer `logprobs` from 0 to 20) | `false`, `0` |
 | `stream` | `true` streams with Server-Sent Events | `false` |
 | `stream_options.include_usage` | When streaming, send token counts at the end | `false` |
 | `tools` | Function definitions. Calls from the model are returned in `tool_calls` with `finish_reason` `tool_calls` | none |
 | `stop` | Stop string or array of strings. Stops generation when matched (`finish_reason` `stop`) | none |
-| `response_format` | `{"type": "text"}` or `{"type": "json_object"}`. `json_object` validates the generated text as a JSON object and returns HTTP 400 (`invalid JSON`) on failure | `{"type": "text"}` |
+| `response_format` | `{"type": "text"}`, `{"type": "json_object"}`, or `{"type": "json_schema", "json_schema": ...}`. Validates generated text as a JSON object or against the provided JSON Schema (adding a prefix-cached system schema prompt on `/v1/chat/completions` and deferring SSE chunks until validation succeeds), returning HTTP 400 on failure | `{"type": "text"}` |
 | `tool_choice` | `none` drops tools. `required` forces a tool call. A function name restricts to only that function | `auto` |
 
 <a name="reasoning_effort"></a>`reasoning_effort` is a string or a number from 0 to 0.99, inserted into the prompt as `Thinking effort level`.
@@ -319,8 +320,8 @@ Speculative decoding speed is measured with the `spec_bench` example (see the de
 
 - Text only. A `content` part that is not text returns HTTP 400.
 - Inkling-2 Mini only.
-- `temperature`, `top_p`, `top_k`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `stop`, `n`, `logprobs`, `top_logprobs`, and `response_format` are supported. Other unimplemented OpenAI metadata fields (such as `user` or `service_tier`) are ignored.
-- `response_format` accepts `{"type": "text"}` and `{"type": "json_object"}` (validates generated text as a JSON object without constrained decoding, returning HTTP 400 `invalid JSON` on failure). `{"type": "json_schema", ...}` is rejected with HTTP 400 rather than ignored.
+- `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `stop`, `n`, `logprobs`, `top_logprobs`, and `response_format` are supported. Other unimplemented OpenAI metadata fields (such as `user` or `service_tier`) are ignored.
+- `response_format` accepts `{"type": "text"}`, `{"type": "json_object"}`, and `{"type": "json_schema", "json_schema": ...}` (injects a prefix-cached system schema prompt on `/v1/chat/completions`, validates generated output recursively against Draft-07 / Draft 2020-12 keywords with deferred SSE streaming validation, and returns HTTP 400 on failure).
 - Speculative decoding output is not always identical to greedy output without the draft model. The multi-token verify pass and the single-token pass add in a different order, so the chosen token can differ where the top two candidates are close.
 - There is no authentication. Be careful when listening on an address reachable from outside.
 

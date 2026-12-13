@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
-use std::sync::{LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 
@@ -32,6 +32,7 @@ pub struct Params {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    pub min_p: f32,
     pub seed: u64,
     /// 最初のトークンをこの中から選ぶ。tool_choice の required で、本文ではなく関数名から書き始めさせる
     pub first_tokens: Option<Vec<u32>>,
@@ -142,11 +143,160 @@ fn parse_stop(v: &Value) -> Result<Vec<String>, String> {
     }
 }
 
-/// response_format の指定。json_schema は無視せず明示的にエラーにする
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+struct JsonSchemaSpec {
+    name: String,
+    description: Option<String>,
+    strict: bool,
+    schema: Value,
+    compact_schema: String,
+}
+
+/// response_format の指定 (text / json_object / json_schema)
+#[derive(Clone, Debug, PartialEq)]
 enum ResponseFormat {
     Text,
     JsonObject,
+    JsonSchema(Arc<JsonSchemaSpec>),
+}
+
+impl ResponseFormat {
+    fn requires_validation(&self) -> bool {
+        matches!(self, Self::JsonObject | Self::JsonSchema(_))
+    }
+
+    fn validate_output(&self, text: &str) -> Result<(), String> {
+        match self {
+            Self::Text => Ok(()),
+            Self::JsonObject => validate_json_object(text),
+            Self::JsonSchema(spec) => validate_json_schema(text, spec),
+        }
+    }
+}
+
+const VALID_JSON_TYPES: [&str; 7] = ["object", "array", "string", "number", "integer", "boolean", "null"];
+const MAX_SCHEMA_REF_HOPS: usize = 32;
+const MAX_SCHEMA_VAL_DEPTH: usize = 128;
+
+fn resolve_json_pointer<'a>(root: &'a Value, reference: &str) -> Result<&'a Value, String> {
+    if reference == "#" {
+        return Ok(root);
+    }
+    let Some(ptr) = reference.strip_prefix("#/") else {
+        return Err(format!("json_schema の $ref {reference} は使えない (#/... のみ対応)"));
+    };
+    let mut cur = root;
+    for raw_seg in ptr.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        cur = match cur {
+            Value::Object(map) => map.get(&seg).ok_or_else(|| format!("json_schema の $ref 参照先がない: {reference}"))?,
+            Value::Array(arr) => {
+                let idx: usize = seg.parse().map_err(|_| format!("json_schema の $ref 添字が不正: {reference}"))?;
+                arr.get(idx).ok_or_else(|| format!("json_schema の $ref 添字が範囲外: {reference}"))?
+            }
+            _ => return Err(format!("json_schema の $ref を辿れない: {reference}")),
+        };
+    }
+    Ok(cur)
+}
+
+fn validate_schema_node(node: &Value, root: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_SCHEMA_VAL_DEPTH {
+        return Err("json_schema の入れ子が深すぎる".into());
+    }
+    match node {
+        Value::Bool(_) => Ok(()),
+        Value::Object(map) => {
+            if let Some(r) = map.get("$ref") {
+                let ref_str = r.as_str().ok_or_else(|| "json_schema の $ref は文字列".to_string())?;
+                let _ = resolve_json_pointer(root, ref_str)?;
+            }
+            if let Some(t) = map.get("type") {
+                match t {
+                    Value::String(s) => {
+                        if !VALID_JSON_TYPES.contains(&s.as_str()) {
+                            return Err(format!("json_schema の type {s} は使えない"));
+                        }
+                    }
+                    Value::Array(arr) => {
+                        if arr.is_empty() {
+                            return Err("json_schema の type 配列が空".into());
+                        }
+                        for item in arr {
+                            let s = item.as_str().ok_or_else(|| "json_schema の type 配列は文字列".to_string())?;
+                            if !VALID_JSON_TYPES.contains(&s) {
+                                return Err(format!("json_schema の type {s} は使えない"));
+                            }
+                        }
+                    }
+                    _ => return Err("json_schema の type は文字列または文字列の配列".into()),
+                }
+            }
+            if let Some(req) = map.get("required") {
+                let arr = req.as_array().ok_or_else(|| "json_schema の required は文字列の配列".to_string())?;
+                for item in arr {
+                    if !item.is_string() {
+                        return Err("json_schema の required の要素は文字列".into());
+                    }
+                }
+            }
+            if let Some(en) = map.get("enum") {
+                let arr = en.as_array().ok_or_else(|| "json_schema の enum は配列".to_string())?;
+                if arr.is_empty() {
+                    return Err("json_schema の enum が空".into());
+                }
+            }
+            if let Some(props) = map.get("properties") {
+                let pmap = props.as_object().ok_or_else(|| "json_schema の properties はオブジェクト".to_string())?;
+                for sub in pmap.values() {
+                    validate_schema_node(sub, root, depth + 1)?;
+                }
+            }
+            if let Some(ap) = map.get("additionalProperties") {
+                validate_schema_node(ap, root, depth + 1)?;
+            }
+            if let Some(items) = map.get("items") {
+                match items {
+                    Value::Array(arr) => {
+                        for sub in arr {
+                            validate_schema_node(sub, root, depth + 1)?;
+                        }
+                    }
+                    other => validate_schema_node(other, root, depth + 1)?,
+                }
+            }
+            if let Some(pitems) = map.get("prefixItems") {
+                let arr = pitems.as_array().ok_or_else(|| "json_schema の prefixItems は配列".to_string())?;
+                for sub in arr {
+                    validate_schema_node(sub, root, depth + 1)?;
+                }
+            }
+            for comb in ["allOf", "anyOf", "oneOf"] {
+                if let Some(c) = map.get(comb) {
+                    let arr = c.as_array().ok_or_else(|| format!("json_schema の {comb} は配列"))?;
+                    if arr.is_empty() {
+                        return Err(format!("json_schema の {comb} が空"));
+                    }
+                    for sub in arr {
+                        validate_schema_node(sub, root, depth + 1)?;
+                    }
+                }
+            }
+            if let Some(not_s) = map.get("not") {
+                validate_schema_node(not_s, root, depth + 1)?;
+            }
+            for defs_key in ["$defs", "definitions"] {
+                if let Some(defs) = map.get(defs_key) {
+                    let dmap = defs.as_object().ok_or_else(|| format!("json_schema の {defs_key} はオブジェクト"))?;
+                    for sub in dmap.values() {
+                        validate_schema_node(sub, root, depth + 1)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err("json_schema.schema はオブジェクトか真偽値".into()),
+    }
 }
 
 fn parse_response_format(v: &Value) -> Result<ResponseFormat, String> {
@@ -155,7 +305,31 @@ fn parse_response_format(v: &Value) -> Result<ResponseFormat, String> {
         Value::Object(map) => match map.get("type").and_then(Value::as_str) {
             Some("text") => Ok(ResponseFormat::Text),
             Some("json_object") => Ok(ResponseFormat::JsonObject),
-            Some("json_schema") => Err("response_format の json_schema は未対応 (type は text か json_object)".into()),
+            Some("json_schema") => {
+                let js = map.get("json_schema").and_then(Value::as_object).ok_or_else(|| "response_format の json_schema はオブジェクト".to_string())?;
+                let name = js
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "json_schema に空でない name がない".to_string())?
+                    .to_string();
+                let description = match js.get("description") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                    Some(Value::String(_)) => None,
+                    _ => return Err("json_schema.description は文字列".into()),
+                };
+                let strict = match js.get("strict") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    _ => return Err("json_schema.strict は真偽値".into()),
+                };
+                let schema = js.get("schema").filter(|s| !s.is_null()).ok_or_else(|| "json_schema に schema がない".to_string())?.clone();
+                validate_schema_node(&schema, &schema, 0)?;
+                let compact_schema = serde_json::to_string(&schema).map_err(|e| format!("json_schema を文字列にできない: {e}"))?;
+                Ok(ResponseFormat::JsonSchema(Arc::new(JsonSchemaSpec { name, description, strict, schema, compact_schema })))
+            }
             Some(other) => Err(format!("response_format の type {other} は使えない")),
             None => Err("response_format に type がない".into()),
         },
@@ -163,13 +337,244 @@ fn parse_response_format(v: &Value) -> Result<ResponseFormat, String> {
     }
 }
 
+fn matches_json_type(val: &Value, ty: &str) -> bool {
+    match ty {
+        "null" => val.is_null(),
+        "boolean" => val.is_boolean(),
+        "string" => val.is_string(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        "number" => val.is_number(),
+        "integer" => val.is_i64() || val.is_u64() || val.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0),
+        _ => false,
+    }
+}
+
+fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &str, val_depth: usize, ref_hops: usize) -> Result<(), String> {
+    if val_depth > MAX_SCHEMA_VAL_DEPTH {
+        return Err(format!("{path}: JSON の入れ子が深すぎる"));
+    }
+    if ref_hops > MAX_SCHEMA_REF_HOPS {
+        return Err(format!("{path}: $ref が循環している"));
+    }
+    match schema {
+        Value::Bool(true) => return Ok(()),
+        Value::Bool(false) => return Err(format!("{path}: スキーマ false により許可されない")),
+        Value::Object(_) => {}
+        _ => return Err(format!("{path}: 不正なスキーマ")),
+    }
+    let map = schema.as_object().unwrap();
+
+    if let Some(ref_str) = map.get("$ref").and_then(Value::as_str) {
+        let target = resolve_json_pointer(root, ref_str)?;
+        check_value_against_schema(val, target, root, path, val_depth, ref_hops + 1)?;
+    }
+
+    if let Some(t) = map.get("type") {
+        let ok = match t {
+            Value::String(s) => matches_json_type(val, s),
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).any(|s| matches_json_type(val, s)),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("{path}: 型が {t} と合わない"));
+        }
+    }
+
+    if let Some(expected) = map.get("const")
+        && val != expected
+    {
+        return Err(format!("{path}: const {expected} と一致しない"));
+    }
+
+    if let Some(arr) = map.get("enum").and_then(Value::as_array)
+        && !arr.iter().any(|item| item == val)
+    {
+        return Err(format!("{path}: enum の値に含まれない"));
+    }
+
+    if let Some(all_of) = map.get("allOf").and_then(Value::as_array) {
+        for sub in all_of {
+            check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1)?;
+        }
+    }
+    if let Some(any_of) = map.get("anyOf").and_then(Value::as_array)
+        && !any_of.iter().any(|sub| check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1).is_ok())
+    {
+        return Err(format!("{path}: anyOf のどれにも合わない"));
+    }
+    if let Some(one_of) = map.get("oneOf").and_then(Value::as_array) {
+        let matched = one_of.iter().filter(|sub| check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1).is_ok()).count();
+        if matched != 1 {
+            return Err(format!("{path}: oneOf の一致数が 1 ではない ({matched})"));
+        }
+    }
+    if let Some(not_s) = map.get("not")
+        && check_value_against_schema(val, not_s, root, path, val_depth, ref_hops + 1).is_ok()
+    {
+        return Err(format!("{path}: not に違反している"));
+    }
+
+    match val {
+        Value::Object(obj) => {
+            if let Some(min_p) = map.get("minProperties").and_then(Value::as_u64)
+                && (obj.len() as u64) < min_p
+            {
+                return Err(format!("{path}: 項目数 {} が minProperties {min_p} より少ない", obj.len()));
+            }
+            if let Some(max_p) = map.get("maxProperties").and_then(Value::as_u64)
+                && (obj.len() as u64) > max_p
+            {
+                return Err(format!("{path}: 項目数 {} が maxProperties {max_p} を超えている", obj.len()));
+            }
+            if let Some(req) = map.get("required").and_then(Value::as_array) {
+                for r in req.iter().filter_map(Value::as_str) {
+                    if !obj.contains_key(r) {
+                        return Err(format!("{path}: 必須の項目 {r} がない"));
+                    }
+                }
+            }
+            let props = map.get("properties").and_then(Value::as_object);
+            let add_props = map.get("additionalProperties");
+            for (k, v) in obj {
+                let child_path = format!("{path}.{k}");
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    check_value_against_schema(v, prop_schema, root, &child_path, val_depth + 1, 0)?;
+                } else if let Some(ap) = add_props {
+                    if ap == &Value::Bool(false) {
+                        return Err(format!("{path}: 未定義の項目 {k} は許可されない"));
+                    }
+                    check_value_against_schema(v, ap, root, &child_path, val_depth + 1, 0)?;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            if let Some(min_i) = map.get("minItems").and_then(Value::as_u64)
+                && (arr.len() as u64) < min_i
+            {
+                return Err(format!("{path}: 要素数 {} が minItems {min_i} より少ない", arr.len()));
+            }
+            if let Some(max_i) = map.get("maxItems").and_then(Value::as_u64)
+                && (arr.len() as u64) > max_i
+            {
+                return Err(format!("{path}: 要素数 {} が maxItems {max_i} を超えている", arr.len()));
+            }
+            if map.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+                for i in 0..arr.len() {
+                    if arr[i + 1..].iter().any(|x| x == &arr[i]) {
+                        return Err(format!("{path}: uniqueItems 違反 (位置 {i} が重複)"));
+                    }
+                }
+            }
+            if let Some(prefix) = map.get("prefixItems").and_then(Value::as_array) {
+                for (i, item) in arr.iter().enumerate() {
+                    let item_path = format!("{path}[{i}]");
+                    if let Some(sub) = prefix.get(i) {
+                        check_value_against_schema(item, sub, root, &item_path, val_depth + 1, 0)?;
+                    } else if let Some(rest_schema) = map.get("items") {
+                        if rest_schema == &Value::Bool(false) {
+                            return Err(format!("{item_path}: prefixItems を超える要素は許可されない"));
+                        }
+                        check_value_against_schema(item, rest_schema, root, &item_path, val_depth + 1, 0)?;
+                    }
+                }
+            } else if let Some(items) = map.get("items") {
+                match items {
+                    Value::Array(tuple_schemas) => {
+                        let add_items = map.get("additionalItems");
+                        for (i, item) in arr.iter().enumerate() {
+                            let item_path = format!("{path}[{i}]");
+                            if let Some(sub) = tuple_schemas.get(i) {
+                                check_value_against_schema(item, sub, root, &item_path, val_depth + 1, 0)?;
+                            } else if let Some(ai) = add_items {
+                                if ai == &Value::Bool(false) {
+                                    return Err(format!("{item_path}: タプル長を超える要素は許可されない"));
+                                }
+                                check_value_against_schema(item, ai, root, &item_path, val_depth + 1, 0)?;
+                            }
+                        }
+                    }
+                    sub => {
+                        for (i, item) in arr.iter().enumerate() {
+                            check_value_against_schema(item, sub, root, &format!("{path}[{i}]"), val_depth + 1, 0)?;
+                        }
+                    }
+                }
+            }
+        }
+        Value::String(s) => {
+            let char_len = s.chars().count() as u64;
+            if let Some(min_l) = map.get("minLength").and_then(Value::as_u64)
+                && char_len < min_l
+            {
+                return Err(format!("{path}: 文字数 {char_len} が minLength {min_l} より短い"));
+            }
+            if let Some(max_l) = map.get("maxLength").and_then(Value::as_u64)
+                && char_len > max_l
+            {
+                return Err(format!("{path}: 文字数 {char_len} が maxLength {max_l} を超えている"));
+            }
+        }
+        Value::Number(num) => {
+            if let Some(x) = num.as_f64() {
+                let excl_min_bool = map.get("exclusiveMinimum").and_then(Value::as_bool) == Some(true);
+                let excl_max_bool = map.get("exclusiveMaximum").and_then(Value::as_bool) == Some(true);
+                if let Some(min_v) = map.get("minimum").and_then(Value::as_f64) {
+                    if excl_min_bool {
+                        if x <= min_v {
+                            return Err(format!("{path}: 値 {x} は {min_v} より大きい必要がある"));
+                        }
+                    } else if x < min_v {
+                        return Err(format!("{path}: 値 {x} が minimum {min_v} より小さい"));
+                    }
+                }
+                if let Some(excl_min) = map.get("exclusiveMinimum").and_then(Value::as_f64)
+                    && x <= excl_min
+                {
+                    return Err(format!("{path}: 値 {x} は exclusiveMinimum {excl_min} より大きい必要がある"));
+                }
+                if let Some(max_v) = map.get("maximum").and_then(Value::as_f64) {
+                    if excl_max_bool {
+                        if x >= max_v {
+                            return Err(format!("{path}: 値 {x} は {max_v} より小さい必要がある"));
+                        }
+                    } else if x > max_v {
+                        return Err(format!("{path}: 値 {x} が maximum {max_v} を超えている"));
+                    }
+                }
+                if let Some(excl_max) = map.get("exclusiveMaximum").and_then(Value::as_f64)
+                    && x >= excl_max
+                {
+                    return Err(format!("{path}: 値 {x} は exclusiveMaximum {excl_max} より小さい必要がある"));
+                }
+                if let Some(mult) = map.get("multipleOf").and_then(Value::as_f64)
+                    && mult > 0.0
+                {
+                    let q = x / mult;
+                    if (q - q.round()).abs() > 1e-9 {
+                        return Err(format!("{path}: 値 {x} が multipleOf {mult} の倍数ではない"));
+                    }
+                }
+            }
+        }
+        Value::Bool(_) | Value::Null => {}
+    }
+    Ok(())
+}
+
 /// response_format が json_object のとき、生成した本文を JSON オブジェクトとして検証する
 fn validate_json_object(text: &str) -> Result<(), String> {
-    match serde_json::from_str::<Value>(text) {
+    match serde_json::from_str::<Value>(text.trim()) {
         Ok(Value::Object(_)) => Ok(()),
         Ok(_) => Err("invalid JSON: JSON オブジェクトではない".into()),
         Err(e) => Err(format!("invalid JSON: {e}")),
     }
+}
+
+/// response_format が json_schema のとき、生成した本文を JSON Schema に照らして検証する
+fn validate_json_schema(text: &str, spec: &JsonSchemaSpec) -> Result<(), String> {
+    let val: Value = serde_json::from_str(text.trim()).map_err(|e| format!("invalid JSON: {e}"))?;
+    check_value_against_schema(&val, &spec.schema, &spec.schema, "$", 0, 0).map_err(|e| format!("invalid JSON schema ({}): {e}", spec.name))
 }
 
 const MAX_N: u64 = 128;
@@ -220,6 +625,44 @@ fn parse_logprobs(v_lp: &Value, v_top: &Value) -> Result<(bool, usize), String> 
         _ => return Err(format!("top_logprobs は 0〜{MAX_TOP_LOGPROBS} の整数")),
     };
     Ok((logprobs, top_logprobs))
+}
+
+/// completions 用の logprobs (0〜20 の整数または真偽値) と top_logprobs の指定を読む
+fn parse_completion_logprobs(v_lp: &Value, v_top: &Value) -> Result<(bool, usize), String> {
+    let opt_top = match v_top {
+        Value::Null => None,
+        Value::Number(num) => match num.as_u64() {
+            Some(k) if k <= MAX_TOP_LOGPROBS => Some(k as usize),
+            _ => return Err(format!("top_logprobs は 0〜{MAX_TOP_LOGPROBS} の整数")),
+        },
+        _ => return Err(format!("top_logprobs は 0〜{MAX_TOP_LOGPROBS} の整数")),
+    };
+    match v_lp {
+        Value::Null | Value::Bool(false) => {
+            if opt_top.is_some_and(|k| k > 0) {
+                return Err("top_logprobs を使うには logprobs を有効にする".into());
+            }
+            Ok((false, 0))
+        }
+        Value::Bool(true) => Ok((true, opt_top.unwrap_or(0))),
+        Value::Number(num) => match num.as_u64() {
+            Some(k) if k <= MAX_TOP_LOGPROBS => Ok((true, opt_top.unwrap_or(k as usize))),
+            _ => Err(format!("logprobs は 0〜{MAX_TOP_LOGPROBS} の整数か真偽値")),
+        },
+        _ => Err(format!("logprobs は 0〜{MAX_TOP_LOGPROBS} の整数か真偽値")),
+    }
+}
+
+/// min_p の指定を読む (0.0〜1.0、既定 0.0)
+fn parse_min_p(v: &Value) -> Result<f32, String> {
+    match v {
+        Value::Null => Ok(0.0),
+        Value::Number(num) => match num.as_f64() {
+            Some(x) if x.is_finite() && (0.0..=1.0).contains(&x) => Ok(x as f32),
+            _ => Err("min_p は 0.0〜1.0 の数".into()),
+        },
+        _ => Err("min_p は 0.0〜1.0 の数".into()),
+    }
 }
 
 const MAX_PENALTY: f64 = 2.0;
@@ -388,6 +831,7 @@ pub enum Piece {
 }
 
 struct Special {
+    endoftext: u32,
     user: u32,
     model: u32,
     system: u32,
@@ -448,6 +892,7 @@ impl Engine {
         let kv = KvStore::from_env(gpu.kv_sig(draft.as_ref()));
         let id = |s: &str| tok.token_to_id(s).unwrap_or_else(|| panic!("{s} がない"));
         let sp = Special {
+            endoftext: id("<|endoftext|>"),
             user: id("<|message_user|>"),
             model: id("<|message_model|>"),
             system: id("<|message_system|>"),
@@ -468,8 +913,16 @@ impl Engine {
         self.tok.encode_fast(s, false).unwrap().get_ids().iter().copied().filter(|&t| t < 199998).collect()
     }
 
+    fn is_stop_token(&self, raw_completion: bool, t: u32) -> bool {
+        if raw_completion { t == self.sp.end_sampling || t == self.sp.endoftext || t == self.sp.end_message } else { t == self.sp.end_sampling }
+    }
+
     /// メッセージ列をトークン列にする。最初の system 以外のメッセージの前に思考の量 (reasoning_effort) を書く
     pub fn prompt(&self, msgs: &[Msg], tools: &[Value], effort: f32) -> Result<Vec<u32>, String> {
+        self.prompt_with_format(msgs, tools, effort, &ResponseFormat::Text)
+    }
+
+    fn prompt_with_format(&self, msgs: &[Msg], tools: &[Value], effort: f32, response_format: &ResponseFormat) -> Result<Vec<u32>, String> {
         let sp = &self.sp;
         let mut out = vec![];
         if !tools.is_empty() {
@@ -486,6 +939,17 @@ impl Engine {
             out.extend(self.encode("tool_declare"));
             out.push(sp.xml);
             out.extend(self.encode(&Value::from(specs).to_string()));
+            out.push(sp.end_message);
+        }
+        if let ResponseFormat::JsonSchema(spec) = response_format {
+            let mut guide = format!("Output only valid JSON conforming strictly to the `{}` JSON Schema", spec.name);
+            if let Some(desc) = &spec.description {
+                guide.push_str(&format!(" ({desc})"));
+            }
+            guide.push_str(". Do not add markdown code fences or commentary.\n");
+            guide.push_str(&spec.compact_schema);
+            out.extend([sp.system, sp.text]);
+            out.extend(self.encode(&guide));
             out.push(sp.end_message);
         }
         let effort_msg = |out: &mut Vec<u32>| {
@@ -840,6 +1304,9 @@ impl Engine {
     /// 受け手が止めたら false。stop に当て付けられたら false
     fn emit(&self, t: u32, lp: Option<TokenLogprob>, out: &mut Out, on: &mut impl FnMut(Piece, Vec<TokenLogprob>) -> bool) -> bool {
         if t >= 199998 {
+            if out.raw {
+                return self.flush(out, true, on);
+            }
             let ok = if matches!(out.mode, Mode::Tool) {
                 let s = self.tok.decode(&out.pending, false).unwrap();
                 let lps = std::mem::take(&mut out.pending_lps);
@@ -964,6 +1431,7 @@ fn flush_piece(hold: &str, decoded: &str, stops: &[String], force: bool) -> (Str
 
 struct Out {
     mode: Mode,
+    raw: bool,
     pending: Vec<u32>,
     pending_lps: Vec<TokenLogprob>,
     hold: String,
@@ -974,7 +1442,20 @@ struct Out {
 
 impl Out {
     fn new(mode: Mode, stops: Vec<String>) -> Self {
-        Self { mode, pending: Vec::new(), pending_lps: Vec::new(), hold: String::new(), hold_lps: Vec::new(), stops, stop_matched: false }
+        Self { mode, raw: false, pending: Vec::new(), pending_lps: Vec::new(), hold: String::new(), hold_lps: Vec::new(), stops, stop_matched: false }
+    }
+
+    fn new_raw(stops: Vec<String>) -> Self {
+        Self {
+            mode: Mode::Text,
+            raw: true,
+            pending: Vec::new(),
+            pending_lps: Vec::new(),
+            hold: String::new(),
+            hold_lps: Vec::new(),
+            stops,
+            stop_matched: false,
+        }
     }
 
     fn clear_unemitted(&mut self) {
@@ -1021,7 +1502,7 @@ fn next_rand(s: &mut u64) -> f32 {
     (s.wrapping_mul(0x2545F4914F6CDD1D) >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// temperature、top_k、top_p でトークンを1つ選ぶ。temperature が 0 なら最大のもの。
+/// temperature、top_k、min_p、top_p でトークンを1つ選ぶ。temperature が 0 なら最大のもの。
 /// ponytail: top_p だけ指定されたときは上位 1000 個の中で切る。それより外の確率は捨てる
 fn sample(logits: &[f32], p: &Params, rng: &mut u64) -> u32 {
     if p.temperature <= 0.0 || p.top_k == 1 {
@@ -1035,30 +1516,71 @@ fn sample(logits: &[f32], p: &Params, rng: &mut u64) -> u32 {
     } else {
         0
     };
-    if limit > 0 && limit < idx.len() {
-        idx.select_nth_unstable_by(limit, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
-        idx.truncate(limit);
+    if limit > 0 {
+        if limit < idx.len() {
+            idx.select_nth_unstable_by(limit, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+            idx.truncate(limit);
+        }
         idx.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
     }
     let m = idx.iter().map(|&i| logits[i as usize]).fold(f32::NEG_INFINITY, f32::max);
-    let mut w: Vec<f32> = idx.iter().map(|&i| ((logits[i as usize] - m) / p.temperature).exp()).collect();
+    if !m.is_finite() {
+        return argmax(logits);
+    }
+    let mut w: Vec<f32> = idx
+        .iter()
+        .map(|&i| {
+            let l = logits[i as usize];
+            if l.is_finite() { ((l - m) / p.temperature).exp() } else { 0.0 }
+        })
+        .collect();
+    if p.min_p > 0.0 {
+        if limit > 0 {
+            let keep = w.iter().position(|&x| x < p.min_p).unwrap_or(w.len()).max(1);
+            w.truncate(keep);
+            idx.truncate(keep);
+        } else {
+            let mut kept_any = false;
+            for x in &mut w {
+                if *x >= p.min_p {
+                    kept_any = true;
+                } else {
+                    *x = 0.0;
+                }
+            }
+            if !kept_any {
+                return argmax(logits);
+            }
+        }
+    }
     if p.top_p < 1.0 {
         let z: f32 = w.iter().sum();
-        let mut acc = 0.0;
-        let keep = w.iter().position(|&x| {
-            acc += x / z;
-            acc >= p.top_p
-        });
-        w.truncate(keep.map_or(w.len(), |k| k + 1));
+        if z > 0.0 {
+            let mut acc = 0.0;
+            let keep = w.iter().position(|&x| {
+                acc += x / z;
+                acc >= p.top_p
+            });
+            let n_keep = keep.map_or(w.len(), |k| k + 1).max(1);
+            w.truncate(n_keep);
+            idx.truncate(n_keep);
+        }
     }
-    let mut r = next_rand(rng) * w.iter().sum::<f32>();
+    let total: f32 = w.iter().sum();
+    if total <= 0.0 || !total.is_finite() {
+        return idx[0];
+    }
+    let mut r = next_rand(rng) * total;
     for (i, &x) in w.iter().enumerate() {
+        if x <= 0.0 {
+            continue;
+        }
         r -= x;
         if r <= 0.0 {
             return idx[i];
         }
     }
-    idx[w.len() - 1]
+    idx[w.iter().rposition(|&x| x > 0.0).unwrap_or(0)]
 }
 
 /// reasoning_effort は文字列 (none, minimal, low, medium, high, xhigh, max) か 0〜0.99 の数。既定は 0.9
@@ -1126,14 +1648,45 @@ fn parse_messages(v: &Value) -> Result<Vec<Msg>, String> {
 /// ブラウザで開くチャットの画面。GET / で返す
 const CHAT_HTML: &str = include_str!("chat.html");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointKind {
+    Chat,
+    Completion,
+}
+
+impl EndpointKind {
+    fn chunk_object(self) -> &'static str {
+        match self {
+            Self::Chat => "chat.completion.chunk",
+            Self::Completion => "text_completion",
+        }
+    }
+
+    fn reply_object(self) -> &'static str {
+        match self {
+            Self::Chat => "chat.completion",
+            Self::Completion => "text_completion",
+        }
+    }
+}
+
 /// OpenAI 互換の HTTP サーバーと、チャットの画面。
 /// 接続ごとのスレッドがリクエストを読み、生成の要るものだけをこのスレッドに渡す。
 /// 複数ストリームが同時に来たときは連続バッチ (Continuous Batching) で並列に生成し、1 本だけのときは下書きモデルで投機的デコードを行う
 pub fn serve(engine: &mut Engine, addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    let max_streams = engine.gpu.n_streams();
+    let health = Arc::new(
+        json!({
+            "status": "ok",
+            "model": MODEL_ID,
+            "max_ctx": engine.gpu.max_ctx(),
+            "max_streams": max_streams,
+        })
+        .to_string(),
+    );
     eprintln!(
-        "http://{addr}/ でチャットの画面、http://{addr}/v1 で API を待ち受け中 (POST /v1/chat/completions, GET /v1/models、最大 {} ストリーム同時)",
-        engine.gpu.n_streams()
+        "http://{addr}/ でチャットの画面、http://{addr}/v1 で API を待ち受け中 (POST /v1/chat/completions, POST /v1/completions, GET /v1/models, GET /health、最大 {max_streams} ストリーム同時)"
     );
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1146,7 +1699,8 @@ pub fn serve(engine: &mut Engine, addr: &str) -> std::io::Result<()> {
                 }
             };
             let tx = tx.clone();
-            std::thread::spawn(move || match handle(s, &tx) {
+            let health = Arc::clone(&health);
+            std::thread::spawn(move || match handle(s, &tx, &health) {
                 // 何も送らないまま時間切れになった接続は、先読みの接続のことが多いので黙って閉じる
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                 Err(e) => eprintln!("接続のエラー: {e}"),
@@ -1164,8 +1718,8 @@ const MAX_HEAD: usize = 64 << 10;
 // 読むのは接続ごとのスレッドなので、何も送らない接続 (ブラウザの先読みの接続など) は他を止めない
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// リクエストを読み、生成の要らないものはここで返す。chat/completions は tx で生成のスレッドに渡す
-fn handle(mut s: TcpStream, tx: &mpsc::Sender<(TcpStream, Value)>) -> std::io::Result<()> {
+/// リクエストを読み、生成の要らないものはここで返す。chat/completions と completions は tx で生成のスレッドに渡す
+fn handle(mut s: TcpStream, tx: &mpsc::Sender<(TcpStream, EndpointKind, Value)>, health: &str) -> std::io::Result<()> {
     s.set_read_timeout(Some(IO_TIMEOUT))?;
     s.set_write_timeout(Some(IO_TIMEOUT))?;
     let Some((method, path, body)) = read_request(&s)? else {
@@ -1177,11 +1731,19 @@ fn handle(mut s: TcpStream, tx: &mpsc::Sender<(TcpStream, Value)>) -> std::io::R
     let route = path.split('?').next().unwrap_or("").trim_end_matches('/');
     match (method.as_str(), route) {
         ("GET", "" | "/index.html") => respond_raw(&mut s, 200, "text/html; charset=utf-8", CHAT_HTML),
+        ("GET", "/health") => respond_raw(&mut s, 200, "application/json", health),
         ("GET", "/v1/models") => respond(&mut s, 200, &json!({"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "octoling"}]})),
         ("POST", "/v1/chat/completions") => match serde_json::from_slice::<Value>(&body) {
             // 生成のスレッドが終わっていれば、接続は閉じるだけ
             Ok(req) => {
-                _ = tx.send((s, req));
+                _ = tx.send((s, EndpointKind::Chat, req));
+                Ok(())
+            }
+            Err(e) => respond(&mut s, 400, &err_json(&format!("JSON を読めない: {e}"))),
+        },
+        ("POST", "/v1/completions") => match serde_json::from_slice::<Value>(&body) {
+            Ok(req) => {
+                _ = tx.send((s, EndpointKind::Completion, req));
                 Ok(())
             }
             Err(e) => respond(&mut s, 400, &err_json(&format!("JSON を読めない: {e}"))),
@@ -1249,6 +1811,7 @@ fn tool_call(text: &str, id: String, index: usize, name: Option<&str>) -> Option
 }
 
 struct ParsedReq {
+    kind: EndpointKind,
     prompt: Vec<u32>,
     params: Params,
     n: usize,
@@ -1260,13 +1823,54 @@ struct ParsedReq {
     id: String,
 }
 
+fn parse_common_sampling(req: &Value, max_ctx: usize, logprobs: bool, top_logprobs: usize, first_tokens: Option<Vec<u32>>) -> Result<Params, String> {
+    let min_p = parse_min_p(&req["min_p"])?;
+    let presence_penalty = parse_penalty(&req["presence_penalty"], "presence_penalty")?;
+    let frequency_penalty = parse_penalty(&req["frequency_penalty"], "frequency_penalty")?;
+    let logit_bias = parse_logit_bias(&req["logit_bias"])?;
+    let stop = parse_stop(&req["stop"])?;
+    let temperature = match &req["temperature"] {
+        Value::Null => 1.0,
+        v => v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| "temperature は 0 以上の数".to_string())? as f32,
+    };
+    let top_p = match &req["top_p"] {
+        Value::Null => 1.0,
+        v => v.as_f64().filter(|x| x.is_finite() && (0.0..=1.0).contains(x)).ok_or_else(|| "top_p は 0.0〜1.0 の数".to_string())? as f32,
+    };
+    let top_k = match &req["top_k"] {
+        Value::Null => 0,
+        v => v.as_u64().ok_or_else(|| "top_k は 0 以上の整数".to_string())? as usize,
+    };
+    let max_tokens = match (&req["max_completion_tokens"], &req["max_tokens"]) {
+        (Value::Null, Value::Null) => max_ctx,
+        (v, _) if !v.is_null() => (v.as_u64().ok_or_else(|| "max_completion_tokens は 0 以上の整数".to_string())? as usize).min(max_ctx),
+        (_, v) => (v.as_u64().ok_or_else(|| "max_tokens は 0 以上の整数".to_string())? as usize).min(max_ctx),
+    };
+    let seed = match &req["seed"] {
+        Value::Null => SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64,
+        v => v.as_u64().ok_or_else(|| "seed は 0 以上の整数".to_string())?,
+    };
+    Ok(Params {
+        max_tokens,
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        seed,
+        first_tokens,
+        stop,
+        logprobs,
+        top_logprobs,
+        presence_penalty,
+        frequency_penalty,
+        logit_bias,
+    })
+}
+
 fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String> {
     let response_format = parse_response_format(&req["response_format"])?;
     let n = parse_n(&req["n"])?;
     let (logprobs, top_logprobs) = parse_logprobs(&req["logprobs"], &req["top_logprobs"])?;
-    let presence_penalty = parse_penalty(&req["presence_penalty"], "presence_penalty")?;
-    let frequency_penalty = parse_penalty(&req["frequency_penalty"], "frequency_penalty")?;
-    let logit_bias = parse_logit_bias(&req["logit_bias"])?;
     let choice = parse_tool_choice(&req["tool_choice"])?;
     let mut tools = req["tools"].as_array().cloned().unwrap_or_default();
     match &choice {
@@ -1282,7 +1886,7 @@ fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String>
     }
     let msgs = parse_messages(&req["messages"])?;
     let eff = effort(&req["reasoning_effort"])?;
-    let mut prompt = engine.prompt(&msgs, &tools, eff)?;
+    let mut prompt = engine.prompt_with_format(&msgs, &tools, eff, &response_format)?;
     let first_tokens = match &choice {
         ToolChoice::Required => engine.force_tool_call(&mut prompt, &tools, None),
         ToolChoice::Named(name) => {
@@ -1302,30 +1906,85 @@ fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String>
     if prompt.len() >= max_ctx {
         return Err(format!("プロンプトが {} トークンあり、文脈長の上限 {max_ctx} を超えている", prompt.len()));
     }
-    let num = |k: &str| req[k].as_f64();
-    let stop = parse_stop(&req["stop"])?;
-    let seed = req["seed"].as_u64().unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64);
-    let params = Params {
-        max_tokens: num("max_completion_tokens").or(num("max_tokens")).map_or(max_ctx, |n| n as usize),
-        temperature: num("temperature").unwrap_or(1.0) as f32,
-        top_p: num("top_p").unwrap_or(1.0) as f32,
-        top_k: num("top_k").unwrap_or(0.0) as usize,
-        seed,
-        first_tokens,
-        stop,
-        logprobs,
-        top_logprobs,
-        presence_penalty,
-        frequency_penalty,
-        logit_bias,
-    };
+    let params = parse_common_sampling(req, max_ctx, logprobs, top_logprobs, first_tokens)?;
     let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let id = format!("chatcmpl-{created}{:x}", seed & 0xffffff);
+    let id = format!("chatcmpl-{created}{:x}", params.seed & 0xffffff);
     Ok(ParsedReq {
+        kind: EndpointKind::Chat,
         prompt,
         params,
         n,
         forced,
+        response_format,
+        stream: req["stream"].as_bool() == Some(true),
+        include_usage: req["stream_options"]["include_usage"].as_bool() == Some(true),
+        created,
+        id,
+    })
+}
+
+fn parse_token_id_array(arr: &[Value]) -> Result<Vec<u32>, String> {
+    if arr.is_empty() {
+        return Err("prompt が空".into());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item.as_u64().ok_or_else(|| "prompt のトークン ID は 0 以上の整数".to_string())?;
+        if id >= crate::model::VOCAB as u64 {
+            return Err(format!("prompt のトークン ID {id} が語彙数 {} を超えている", crate::model::VOCAB));
+        }
+        out.push(id as u32);
+    }
+    Ok(out)
+}
+
+fn extract_completion_prompt(v: &Value, mut encode: impl FnMut(&str) -> Vec<u32>) -> Result<Vec<u32>, String> {
+    match v {
+        Value::String(s) => {
+            if s.is_empty() {
+                return Err("prompt が空".into());
+            }
+            let ids = encode(s);
+            if ids.is_empty() {
+                return Err("prompt が空".into());
+            }
+            Ok(ids)
+        }
+        Value::Array(arr) if arr.len() == 1 && arr[0].is_string() => {
+            let s = arr[0].as_str().unwrap();
+            if s.is_empty() {
+                return Err("prompt が空".into());
+            }
+            let ids = encode(s);
+            if ids.is_empty() {
+                return Err("prompt が空".into());
+            }
+            Ok(ids)
+        }
+        Value::Array(arr) if arr.len() == 1 && arr[0].is_array() => parse_token_id_array(arr[0].as_array().unwrap()),
+        Value::Array(arr) if !arr.is_empty() && arr.iter().all(|x| x.is_number()) => parse_token_id_array(arr),
+        _ => Err("prompt は空でない文字列またはトークン ID の配列".into()),
+    }
+}
+
+fn parse_completion_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String> {
+    let response_format = parse_response_format(&req["response_format"])?;
+    let n = parse_n(&req["n"])?;
+    let (logprobs, top_logprobs) = parse_completion_logprobs(&req["logprobs"], &req["top_logprobs"])?;
+    let prompt = extract_completion_prompt(&req["prompt"], |s| engine.encode(s))?;
+    let max_ctx = engine.gpu.max_ctx();
+    if prompt.len() >= max_ctx {
+        return Err(format!("プロンプトが {} トークンあり、文脈長の上限 {max_ctx} を超えている", prompt.len()));
+    }
+    let params = parse_common_sampling(req, max_ctx, logprobs, top_logprobs, None)?;
+    let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let id = format!("cmpl-{created}{:x}", params.seed & 0xffffff);
+    Ok(ParsedReq {
+        kind: EndpointKind::Completion,
+        prompt,
+        params,
+        n,
+        forced: None,
         response_format,
         stream: req["stream"].as_bool() == Some(true),
         include_usage: req["stream_options"]["include_usage"].as_bool() == Some(true),
@@ -1364,6 +2023,34 @@ fn format_stream_logprobs(is_thinking: bool, lps: &[TokenLogprob]) -> Value {
     }
 }
 
+fn format_completion_logprobs(lps: &[TokenLogprob], text_offset: &mut usize) -> Value {
+    let mut tokens = Vec::with_capacity(lps.len());
+    let mut token_logprobs = Vec::with_capacity(lps.len());
+    let mut top_logprobs = Vec::with_capacity(lps.len());
+    let mut offsets = Vec::with_capacity(lps.len());
+    for lp in lps {
+        offsets.push(*text_offset);
+        *text_offset += lp.chosen.token.chars().count();
+        tokens.push(lp.chosen.token.clone());
+        token_logprobs.push(lp.chosen.logprob);
+        let mut map = serde_json::Map::with_capacity(lp.top.len().max(1));
+        if lp.top.is_empty() {
+            map.insert(lp.chosen.token.clone(), json!(lp.chosen.logprob));
+        } else {
+            for c in &lp.top {
+                map.entry(c.token.clone()).or_insert_with(|| json!(c.logprob));
+            }
+        }
+        top_logprobs.push(Value::Object(map));
+    }
+    json!({
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": offsets,
+    })
+}
+
 struct FinishedChoice {
     thinking: String,
     text: String,
@@ -1376,6 +2063,7 @@ struct FinishedChoice {
 /// n > 1 のとき複数の候補セッションが共有する返答先
 struct MultiReply {
     s: TcpStream,
+    kind: EndpointKind,
     id: String,
     created: u64,
     include_usage: bool,
@@ -1388,12 +2076,14 @@ struct MultiReply {
     broken: bool,
     choices: Vec<Option<FinishedChoice>>,
     stream_texts: Vec<(usize, String)>,
+    stream_offsets: Vec<usize>,
     deferred: Vec<Value>,
 }
 
 impl MultiReply {
     fn open(
         mut s: TcpStream,
+        kind: EndpointKind,
         id: String,
         created: u64,
         n_total: usize,
@@ -1403,29 +2093,33 @@ impl MultiReply {
         response_format: ResponseFormat,
     ) -> std::io::Result<Rc<RefCell<Self>>> {
         let mut deferred = Vec::new();
+        let defer = response_format.requires_validation();
         if stream {
-            if response_format != ResponseFormat::JsonObject {
+            if !defer {
                 write!(s, "{SSE_HEAD}")?;
             }
-            for idx in 0..n_total {
-                let mut choice = json!({"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
-                if want_logprobs {
-                    choice["logprobs"] = Value::Null;
-                }
-                let first = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
-                    "choices": [choice]});
-                if response_format == ResponseFormat::JsonObject {
-                    deferred.push(first);
-                } else {
-                    write!(s, "data: {first}\n\n")?;
+            if kind == EndpointKind::Chat {
+                for idx in 0..n_total {
+                    let mut choice = json!({"index": idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
+                    if want_logprobs {
+                        choice["logprobs"] = Value::Null;
+                    }
+                    let first = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                        "choices": [choice]});
+                    if defer {
+                        deferred.push(first);
+                    } else {
+                        write!(s, "data: {first}\n\n")?;
+                    }
                 }
             }
-            if response_format != ResponseFormat::JsonObject {
+            if !defer {
                 s.flush()?;
             }
         }
         Ok(Rc::new(RefCell::new(Self {
             s,
+            kind,
             id,
             created,
             include_usage,
@@ -1438,6 +2132,7 @@ impl MultiReply {
             broken: false,
             choices: (0..n_total).map(|_| None).collect(),
             stream_texts: vec![(0, String::new()); n_total],
+            stream_offsets: vec![0; n_total],
             deferred,
         })))
     }
@@ -1446,6 +2141,7 @@ impl MultiReply {
 enum Sink {
     Stream {
         s: TcpStream,
+        kind: EndpointKind,
         id: String,
         created: u64,
         seed_low: u64,
@@ -1453,11 +2149,13 @@ enum Sink {
         want_logprobs: bool,
         response_format: ResponseFormat,
         text: String,
+        text_offset: usize,
         deferred: Vec<Value>,
         calls: usize,
     },
     Buffered {
         s: TcpStream,
+        kind: EndpointKind,
         id: String,
         created: u64,
         seed_low: u64,
@@ -1485,6 +2183,7 @@ enum Sink {
 impl Sink {
     fn open_stream(
         mut s: TcpStream,
+        kind: EndpointKind,
         id: String,
         created: u64,
         seed_low: u64,
@@ -1492,20 +2191,44 @@ impl Sink {
         want_logprobs: bool,
         response_format: ResponseFormat,
     ) -> std::io::Result<Self> {
-        let mut choice = json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
-        if want_logprobs {
-            choice["logprobs"] = Value::Null;
-        }
-        let first = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
-            "choices": [choice]});
         let mut deferred = Vec::new();
-        if response_format == ResponseFormat::JsonObject {
-            deferred.push(first);
-        } else {
-            write!(s, "{SSE_HEAD}data: {first}\n\n")?;
-            s.flush()?;
+        let defer = response_format.requires_validation();
+        match kind {
+            EndpointKind::Chat => {
+                let mut choice = json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
+                if want_logprobs {
+                    choice["logprobs"] = Value::Null;
+                }
+                let first = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                    "choices": [choice]});
+                if defer {
+                    deferred.push(first);
+                } else {
+                    write!(s, "{SSE_HEAD}data: {first}\n\n")?;
+                    s.flush()?;
+                }
+            }
+            EndpointKind::Completion => {
+                if !defer {
+                    write!(s, "{SSE_HEAD}")?;
+                    s.flush()?;
+                }
+            }
         }
-        Ok(Self::Stream { s, id, created, seed_low, include_usage, want_logprobs, response_format, text: String::new(), deferred, calls: 0 })
+        Ok(Self::Stream {
+            s,
+            kind,
+            id,
+            created,
+            seed_low,
+            include_usage,
+            want_logprobs,
+            response_format,
+            text: String::new(),
+            text_offset: 0,
+            deferred,
+            calls: 0,
+        })
     }
 
     fn new_multi_choice(choice_index: usize, seed_low: u64, shared: Rc<RefCell<MultiReply>>) -> Self {
@@ -1524,42 +2247,57 @@ impl Sink {
 
     fn emit_piece(&mut self, piece: Piece, lps: Vec<TokenLogprob>, forced: Option<&str>) -> bool {
         match self {
-            Self::Stream { s, id, created, seed_low, want_logprobs, response_format, text, deferred, calls, .. } => {
-                let mut is_thinking = false;
-                let delta = match piece {
-                    Piece::Thinking(t) => {
-                        is_thinking = true;
-                        json!({"reasoning_content": t})
-                    }
-                    Piece::Text(t) => {
-                        if *response_format == ResponseFormat::JsonObject {
-                            *text += &t;
-                        }
-                        json!({"content": t})
-                    }
-                    Piece::Tool(t) => {
-                        let cid = format!("call_{created:x}{seed_low:x}_{calls}");
-                        match tool_call(&t, cid, *calls, forced) {
-                            Some(c) => {
-                                *calls += 1;
-                                json!({"tool_calls": [c]})
+            Self::Stream { s, kind, id, created, seed_low, want_logprobs, response_format, text, text_offset, deferred, calls, .. } => {
+                let defer = response_format.requires_validation();
+                let chunk = match kind {
+                    EndpointKind::Chat => {
+                        let mut is_thinking = false;
+                        let delta = match piece {
+                            Piece::Thinking(t) => {
+                                is_thinking = true;
+                                json!({"reasoning_content": t})
                             }
-                            None => {
-                                if *response_format == ResponseFormat::JsonObject {
+                            Piece::Text(t) => {
+                                if defer {
                                     *text += &t;
                                 }
                                 json!({"content": t})
                             }
+                            Piece::Tool(t) => {
+                                let cid = format!("call_{created:x}{seed_low:x}_{calls}");
+                                match tool_call(&t, cid, *calls, forced) {
+                                    Some(c) => {
+                                        *calls += 1;
+                                        json!({"tool_calls": [c]})
+                                    }
+                                    None => {
+                                        if defer {
+                                            *text += &t;
+                                        }
+                                        json!({"content": t})
+                                    }
+                                }
+                            }
+                        };
+                        let mut choice = json!({"index": 0, "delta": delta, "finish_reason": Value::Null});
+                        if *want_logprobs {
+                            choice["logprobs"] = format_stream_logprobs(is_thinking, &lps);
                         }
+                        json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                            "choices": [choice]})
+                    }
+                    EndpointKind::Completion => {
+                        let Piece::Text(t) = piece else { return true };
+                        if defer {
+                            *text += &t;
+                        }
+                        let lp_val = if *want_logprobs { format_completion_logprobs(&lps, text_offset) } else { Value::Null };
+                        let choice = json!({"index": 0, "text": t, "logprobs": lp_val, "finish_reason": Value::Null});
+                        json!({"id": id, "object": "text_completion", "created": created, "model": MODEL_ID,
+                            "choices": [choice]})
                     }
                 };
-                let mut choice = json!({"index": 0, "delta": delta, "finish_reason": Value::Null});
-                if *want_logprobs {
-                    choice["logprobs"] = format_stream_logprobs(is_thinking, &lps);
-                }
-                let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
-                    "choices": [choice]});
-                if *response_format == ResponseFormat::JsonObject {
+                if defer {
                     deferred.push(chunk);
                     true
                 } else {
@@ -1598,42 +2336,57 @@ impl Sink {
                 if sh.broken {
                     return false;
                 }
+                let defer = sh.response_format.requires_validation();
                 if sh.stream {
-                    let mut is_thinking = false;
-                    let delta = match piece {
-                        Piece::Thinking(t) => {
-                            is_thinking = true;
-                            json!({"reasoning_content": t})
-                        }
-                        Piece::Text(t) => {
-                            if sh.response_format == ResponseFormat::JsonObject {
-                                *text += &t;
-                            }
-                            json!({"content": t})
-                        }
-                        Piece::Tool(t) => {
-                            let cid = format!("call_{:x}{seed_low:x}_{choice_index}_{stream_calls}", sh.created);
-                            match tool_call(&t, cid, *stream_calls, forced) {
-                                Some(c) => {
-                                    *stream_calls += 1;
-                                    json!({"tool_calls": [c]})
+                    let chunk = match sh.kind {
+                        EndpointKind::Chat => {
+                            let mut is_thinking = false;
+                            let delta = match piece {
+                                Piece::Thinking(t) => {
+                                    is_thinking = true;
+                                    json!({"reasoning_content": t})
                                 }
-                                None => {
-                                    if sh.response_format == ResponseFormat::JsonObject {
+                                Piece::Text(t) => {
+                                    if defer {
                                         *text += &t;
                                     }
                                     json!({"content": t})
                                 }
+                                Piece::Tool(t) => {
+                                    let cid = format!("call_{:x}{seed_low:x}_{choice_index}_{stream_calls}", sh.created);
+                                    match tool_call(&t, cid, *stream_calls, forced) {
+                                        Some(c) => {
+                                            *stream_calls += 1;
+                                            json!({"tool_calls": [c]})
+                                        }
+                                        None => {
+                                            if defer {
+                                                *text += &t;
+                                            }
+                                            json!({"content": t})
+                                        }
+                                    }
+                                }
+                            };
+                            let mut choice = json!({"index": *choice_index, "delta": delta, "finish_reason": Value::Null});
+                            if sh.want_logprobs {
+                                choice["logprobs"] = format_stream_logprobs(is_thinking, &lps);
                             }
+                            json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID,
+                                "choices": [choice]})
+                        }
+                        EndpointKind::Completion => {
+                            let Piece::Text(t) = piece else { return true };
+                            if defer {
+                                *text += &t;
+                            }
+                            let lp_val = if sh.want_logprobs { format_completion_logprobs(&lps, &mut sh.stream_offsets[*choice_index]) } else { Value::Null };
+                            let choice = json!({"index": *choice_index, "text": t, "logprobs": lp_val, "finish_reason": Value::Null});
+                            json!({"id": sh.id, "object": "text_completion", "created": sh.created, "model": MODEL_ID,
+                                "choices": [choice]})
                         }
                     };
-                    let mut choice = json!({"index": *choice_index, "delta": delta, "finish_reason": Value::Null});
-                    if sh.want_logprobs {
-                        choice["logprobs"] = format_stream_logprobs(is_thinking, &lps);
-                    }
-                    let chunk = json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID,
-                        "choices": [choice]});
-                    if sh.response_format == ResponseFormat::JsonObject {
+                    if defer {
                         sh.deferred.push(chunk);
                         true
                     } else if write!(sh.s, "data: {chunk}\n\n").and_then(|_| sh.s.flush()).is_ok() {
@@ -1676,9 +2429,9 @@ impl Sink {
     fn finish(self, finish: &str, n_prompt: usize, n_gen: usize) {
         let usage = json!({"prompt_tokens": n_prompt, "completion_tokens": n_gen, "total_tokens": n_prompt + n_gen});
         match self {
-            Self::Stream { mut s, id, created, include_usage, want_logprobs, response_format, text, deferred, calls, .. } => {
-                if response_format == ResponseFormat::JsonObject && (calls == 0 || !text.trim().is_empty()) {
-                    if let Err(msg) = validate_json_object(&text) {
+            Self::Stream { mut s, kind, id, created, include_usage, want_logprobs, response_format, text, deferred, calls, .. } => {
+                if response_format.requires_validation() && (calls == 0 || !text.trim().is_empty()) {
+                    if let Err(msg) = response_format.validate_output(&text) {
                         let _ = respond(&mut s, 400, &err_json(&msg));
                         return;
                     }
@@ -1686,46 +2439,67 @@ impl Sink {
                     for chunk in deferred {
                         let _ = write!(s, "data: {chunk}\n\n");
                     }
+                } else if response_format.requires_validation() {
+                    let _ = write!(s, "{SSE_HEAD}");
+                    for chunk in deferred {
+                        let _ = write!(s, "data: {chunk}\n\n");
+                    }
                 }
                 let finish = if calls > 0 && finish == "stop" { "tool_calls" } else { finish };
-                let mut choice = json!({"index": 0, "delta": {}, "finish_reason": finish});
-                if want_logprobs {
-                    choice["logprobs"] = Value::Null;
-                }
-                let end = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                let choice = match kind {
+                    EndpointKind::Chat => {
+                        let mut ch = json!({"index": 0, "delta": {}, "finish_reason": finish});
+                        if want_logprobs {
+                            ch["logprobs"] = Value::Null;
+                        }
+                        ch
+                    }
+                    EndpointKind::Completion => json!({"index": 0, "text": "", "logprobs": Value::Null, "finish_reason": finish}),
+                };
+                let chunk_obj = kind.chunk_object();
+                let end = json!({"id": id, "object": chunk_obj, "created": created, "model": MODEL_ID,
                     "choices": [choice]});
                 let _ = write!(s, "data: {end}\n\n");
                 if include_usage {
-                    let u = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID, "choices": [], "usage": usage});
+                    let u = json!({"id": id, "object": chunk_obj, "created": created, "model": MODEL_ID, "choices": [], "usage": usage});
                     let _ = write!(s, "data: {u}\n\n");
                 }
                 let _ = write!(s, "data: [DONE]\n\n");
                 let _ = s.flush();
             }
-            Self::Buffered { mut s, id, created, want_logprobs, response_format, thinking, text, calls, content_lps, reasoning_lps, .. } => {
-                if response_format == ResponseFormat::JsonObject
+            Self::Buffered { mut s, kind, id, created, want_logprobs, response_format, thinking, text, calls, content_lps, reasoning_lps, .. } => {
+                if response_format.requires_validation()
                     && (calls.is_empty() || !text.trim().is_empty())
-                    && let Err(msg) = validate_json_object(&text)
+                    && let Err(msg) = response_format.validate_output(&text)
                 {
                     let _ = respond(&mut s, 400, &err_json(&msg));
                     return;
                 }
-                let mut msg = json!({"role": "assistant", "content": text});
-                if !thinking.is_empty() {
-                    msg["reasoning_content"] = json!(thinking);
-                }
-                let finish = if calls.is_empty() || finish != "stop" { finish } else { "tool_calls" };
-                if !calls.is_empty() {
-                    msg["tool_calls"] = json!(calls);
-                }
-                let mut choice = json!({"index": 0, "message": msg, "finish_reason": finish});
-                if want_logprobs {
-                    choice["logprobs"] = format_choice_logprobs(&content_lps, &reasoning_lps);
-                }
+                let choice = match kind {
+                    EndpointKind::Chat => {
+                        let mut msg = json!({"role": "assistant", "content": text});
+                        if !thinking.is_empty() {
+                            msg["reasoning_content"] = json!(thinking);
+                        }
+                        let finish = if calls.is_empty() || finish != "stop" { finish } else { "tool_calls" };
+                        if !calls.is_empty() {
+                            msg["tool_calls"] = json!(calls);
+                        }
+                        let mut c = json!({"index": 0, "message": msg, "finish_reason": finish});
+                        if want_logprobs {
+                            c["logprobs"] = format_choice_logprobs(&content_lps, &reasoning_lps);
+                        }
+                        c
+                    }
+                    EndpointKind::Completion => {
+                        let lp_val = if want_logprobs { format_completion_logprobs(&content_lps, &mut 0) } else { Value::Null };
+                        json!({"index": 0, "text": text, "logprobs": lp_val, "finish_reason": finish})
+                    }
+                };
                 let _ = respond(
                     &mut s,
                     200,
-                    &json!({"id": id, "object": "chat.completion", "created": created, "model": MODEL_ID,
+                    &json!({"id": id, "object": kind.reply_object(), "created": created, "model": MODEL_ID,
                     "choices": [choice], "usage": usage}),
                 );
             }
@@ -1733,25 +2507,33 @@ impl Sink {
                 let mut sh = shared.borrow_mut();
                 sh.completion_tokens += n_gen;
                 sh.done += 1;
+                let defer = sh.response_format.requires_validation();
+                let kind = sh.kind;
                 if sh.stream {
                     let finish_reason = if stream_calls > 0 && finish == "stop" { "tool_calls" } else { finish };
-                    let mut choice = json!({"index": choice_index, "delta": {}, "finish_reason": finish_reason});
-                    if sh.want_logprobs {
-                        choice["logprobs"] = Value::Null;
-                    }
-                    let end = json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID,
+                    let choice = match kind {
+                        EndpointKind::Chat => {
+                            let mut c = json!({"index": choice_index, "delta": {}, "finish_reason": finish_reason});
+                            if sh.want_logprobs {
+                                c["logprobs"] = Value::Null;
+                            }
+                            c
+                        }
+                        EndpointKind::Completion => json!({"index": choice_index, "text": "", "logprobs": Value::Null, "finish_reason": finish_reason}),
+                    };
+                    let end = json!({"id": sh.id, "object": kind.chunk_object(), "created": sh.created, "model": MODEL_ID,
                         "choices": [choice]});
-                    if sh.response_format == ResponseFormat::JsonObject {
+                    if defer {
                         sh.stream_texts[choice_index] = (stream_calls, text);
                         sh.deferred.push(end);
                     } else if !sh.broken && write!(sh.s, "data: {end}\n\n").and_then(|_| sh.s.flush()).is_err() {
                         sh.broken = true;
                     }
                     if sh.done == sh.n_total && !sh.broken {
-                        if sh.response_format == ResponseFormat::JsonObject {
+                        if defer {
                             for (c_count, c_text) in &sh.stream_texts {
                                 if (*c_count == 0 || !c_text.trim().is_empty())
-                                    && let Err(msg) = validate_json_object(c_text)
+                                    && let Err(msg) = sh.response_format.validate_output(c_text)
                                 {
                                     let _ = respond(&mut sh.s, 400, &err_json(&msg));
                                     return;
@@ -1769,7 +2551,7 @@ impl Sink {
                                 "completion_tokens": sh.completion_tokens,
                                 "total_tokens": n_prompt + sh.completion_tokens,
                             });
-                            let u = json!({"id": sh.id, "object": "chat.completion.chunk", "created": sh.created, "model": MODEL_ID, "choices": [], "usage": total_usage});
+                            let u = json!({"id": sh.id, "object": kind.chunk_object(), "created": sh.created, "model": MODEL_ID, "choices": [], "usage": total_usage});
                             let _ = write!(sh.s, "data: {u}\n\n");
                         }
                         let _ = write!(sh.s, "data: [DONE]\n\n");
@@ -1778,10 +2560,10 @@ impl Sink {
                 } else {
                     sh.choices[choice_index] = Some(FinishedChoice { thinking, text, calls, content_lps, reasoning_lps, finish: finish.to_string() });
                     if sh.done == sh.n_total {
-                        if sh.response_format == ResponseFormat::JsonObject {
+                        if defer {
                             for ch in sh.choices.iter().flatten() {
                                 if (ch.calls.is_empty() || !ch.text.trim().is_empty())
-                                    && let Err(msg) = validate_json_object(&ch.text)
+                                    && let Err(msg) = sh.response_format.validate_output(&ch.text)
                                 {
                                     let _ = respond(&mut sh.s, 400, &err_json(&msg));
                                     return;
@@ -1792,18 +2574,27 @@ impl Sink {
                         let mut out_choices = Vec::with_capacity(sh.n_total);
                         for (idx, item) in sh.choices.iter_mut().enumerate() {
                             let ch = item.take().expect("候補が欠けている");
-                            let mut msg = json!({"role": "assistant", "content": ch.text});
-                            if !ch.thinking.is_empty() {
-                                msg["reasoning_content"] = json!(ch.thinking);
-                            }
-                            let finish_reason = if ch.calls.is_empty() || ch.finish != "stop" { ch.finish.as_str() } else { "tool_calls" };
-                            if !ch.calls.is_empty() {
-                                msg["tool_calls"] = json!(ch.calls);
-                            }
-                            let mut c_obj = json!({"index": idx, "message": msg, "finish_reason": finish_reason});
-                            if want_lp {
-                                c_obj["logprobs"] = format_choice_logprobs(&ch.content_lps, &ch.reasoning_lps);
-                            }
+                            let c_obj = match kind {
+                                EndpointKind::Chat => {
+                                    let mut msg = json!({"role": "assistant", "content": ch.text});
+                                    if !ch.thinking.is_empty() {
+                                        msg["reasoning_content"] = json!(ch.thinking);
+                                    }
+                                    let finish_reason = if ch.calls.is_empty() || ch.finish != "stop" { ch.finish.as_str() } else { "tool_calls" };
+                                    if !ch.calls.is_empty() {
+                                        msg["tool_calls"] = json!(ch.calls);
+                                    }
+                                    let mut c = json!({"index": idx, "message": msg, "finish_reason": finish_reason});
+                                    if want_lp {
+                                        c["logprobs"] = format_choice_logprobs(&ch.content_lps, &ch.reasoning_lps);
+                                    }
+                                    c
+                                }
+                                EndpointKind::Completion => {
+                                    let lp_val = if want_lp { format_completion_logprobs(&ch.content_lps, &mut 0) } else { Value::Null };
+                                    json!({"index": idx, "text": ch.text, "logprobs": lp_val, "finish_reason": ch.finish})
+                                }
+                            };
                             out_choices.push(c_obj);
                         }
                         let total_usage = json!({
@@ -1811,7 +2602,7 @@ impl Sink {
                             "completion_tokens": sh.completion_tokens,
                             "total_tokens": n_prompt + sh.completion_tokens,
                         });
-                        let body = json!({"id": sh.id, "object": "chat.completion", "created": sh.created, "model": MODEL_ID,
+                        let body = json!({"id": sh.id, "object": kind.reply_object(), "created": sh.created, "model": MODEL_ID,
                             "choices": out_choices, "usage": total_usage});
                         let _ = respond(&mut sh.s, 200, &body);
                     }
@@ -1825,6 +2616,7 @@ struct SiblingSpec {
     params: Params,
     forced: Option<String>,
     tool_mode: bool,
+    raw_completion: bool,
     sink: Sink,
 }
 
@@ -1998,7 +2790,11 @@ fn activate_sibling(engine: &mut Engine, active: &mut Vec<Session>, sib: ReadySi
     let greedy = sib.spec.params.temperature <= 0.0 || sib.spec.params.top_k == 1;
     let mut rng = sib.spec.params.seed | 1;
     let (next, next_lp) = pick_with_logprob(&engine.tok, &sib.base.logits, &sib.spec.params, greedy, &mut rng);
-    let out = Out::new(if sib.spec.tool_mode { Mode::Tool } else { Mode::None }, sib.spec.params.stop.clone());
+    let out = if sib.spec.raw_completion {
+        Out::new_raw(sib.spec.params.stop.clone())
+    } else {
+        Out::new(if sib.spec.tool_mode { Mode::Tool } else { Mode::None }, sib.spec.params.stop.clone())
+    };
     active.push(Session {
         si,
         params: sib.spec.params,
@@ -2020,8 +2816,8 @@ fn activate_sibling(engine: &mut Engine, active: &mut Vec<Session>, sib: ReadySi
     });
 }
 
-fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
-    let mut pending: VecDeque<(TcpStream, Value)> = VecDeque::new();
+fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, EndpointKind, Value)>) {
+    let mut pending: VecDeque<(TcpStream, EndpointKind, Value)> = VecDeque::new();
     let mut pending_siblings: VecDeque<ReadySibling> = VecDeque::new();
     let mut paused: VecDeque<PausedSession> = VecDeque::new();
     let mut active: Vec<Session> = Vec::new();
@@ -2101,8 +2897,12 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
         while active.len() < max_streams {
             if let Some(sib) = pending_siblings.pop_front() {
                 activate_sibling(engine, &mut active, sib);
-            } else if let Some((mut s, req)) = pending.pop_front() {
-                let parsed = match parse_chat_request(engine, &req) {
+            } else if let Some((mut s, kind, req)) = pending.pop_front() {
+                let parsed = match kind {
+                    EndpointKind::Chat => parse_chat_request(engine, &req),
+                    EndpointKind::Completion => parse_completion_request(engine, &req),
+                };
+                let parsed = match parsed {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = respond(&mut s, 400, &err_json(&e));
@@ -2112,10 +2912,11 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 let base_seed = parsed.params.seed;
                 let seed_low = base_seed & 0xffffff;
                 let want_lp = parsed.params.logprobs;
-                let tool_mode = parsed.prompt.last() == Some(&engine.sp.invoke_tool);
+                let raw_completion = parsed.kind == EndpointKind::Completion;
+                let tool_mode = !raw_completion && parsed.prompt.last() == Some(&engine.sp.invoke_tool);
                 let (sink, siblings) = if parsed.n == 1 {
                     let sk = if parsed.stream {
-                        match Sink::open_stream(s, parsed.id, parsed.created, seed_low, parsed.include_usage, want_lp, parsed.response_format) {
+                        match Sink::open_stream(s, parsed.kind, parsed.id, parsed.created, seed_low, parsed.include_usage, want_lp, parsed.response_format) {
                             Ok(sk) => sk,
                             Err(e) => {
                                 eprintln!("接続のエラー: {e}");
@@ -2125,6 +2926,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                     } else {
                         Sink::Buffered {
                             s,
+                            kind: parsed.kind,
                             id: parsed.id,
                             created: parsed.created,
                             seed_low,
@@ -2139,14 +2941,23 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                     };
                     (sk, Vec::new())
                 } else {
-                    let shared =
-                        match MultiReply::open(s, parsed.id, parsed.created, parsed.n, parsed.include_usage, parsed.stream, want_lp, parsed.response_format) {
-                            Ok(sh) => sh,
-                            Err(e) => {
-                                eprintln!("接続のエラー: {e}");
-                                continue;
-                            }
-                        };
+                    let shared = match MultiReply::open(
+                        s,
+                        parsed.kind,
+                        parsed.id,
+                        parsed.created,
+                        parsed.n,
+                        parsed.include_usage,
+                        parsed.stream,
+                        want_lp,
+                        parsed.response_format,
+                    ) {
+                        Ok(sh) => sh,
+                        Err(e) => {
+                            eprintln!("接続のエラー: {e}");
+                            continue;
+                        }
+                    };
                     let mut sibs = Vec::with_capacity(parsed.n - 1);
                     for idx in 1..parsed.n {
                         let mut p_i = parsed.params.clone();
@@ -2156,6 +2967,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                             params: p_i,
                             forced: parsed.forced.clone(),
                             tool_mode,
+                            raw_completion,
                             sink: Sink::new_multi_choice(idx, sl, Rc::clone(&shared)),
                         });
                     }
@@ -2164,8 +2976,12 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 let si = pick_free_slot(engine, &active, &parsed.prompt, false);
                 let allow_draft = parsed.n == 1 && (max_streams == 1 || (active.is_empty() && paused.is_empty() && pending_siblings.is_empty()));
                 let (reused, reused_tier) = engine.prepare_slot(si, &parsed.prompt, allow_draft);
-                let head = parsed.prompt.iter().position(|&t| t == engine.sp.user).unwrap_or(0);
-                let out = Out::new(if tool_mode { Mode::Tool } else { Mode::None }, parsed.params.stop.clone());
+                let head = if raw_completion { 0 } else { parsed.prompt.iter().position(|&t| t == engine.sp.user).unwrap_or(0) };
+                let out = if raw_completion {
+                    Out::new_raw(parsed.params.stop.clone())
+                } else {
+                    Out::new(if tool_mode { Mode::Tool } else { Mode::None }, parsed.params.stop.clone())
+                };
                 let greedy = parsed.params.temperature <= 0.0 || parsed.params.top_k == 1;
                 let rng = parsed.params.seed | 1;
                 let n_prompt = parsed.prompt.len();
@@ -2358,6 +3174,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
         {
             let si = active[0].si;
             let pos = engine.gpu.stream_pos(si);
+            let raw_mode = active[0].out.raw;
             let done_reason = {
                 let sess = &mut active[0];
                 let next = match sess.phase {
@@ -2366,7 +3183,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 };
                 if sess.n_gen >= sess.params.max_tokens || pos >= max_ctx {
                     Some("length")
-                } else if next == engine.sp.end_sampling {
+                } else if engine.is_stop_token(raw_mode, next) {
                     sess.n_gen += 1;
                     Some("stop")
                 } else {
@@ -2403,7 +3220,8 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             let mut a = 0;
             let (pick_next, pick_next_lp) = loop {
                 a += 1;
-                if chunk[a - 1] != engine.sp.end_sampling {
+                let hit_end = engine.is_stop_token(raw_mode, chunk[a - 1]);
+                if !hit_end {
                     active[0].record_token(chunk[a - 1]);
                 }
                 let (pick, pick_lp) = if !greedy || want_lp || has_mods {
@@ -2418,7 +3236,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 } else {
                     (amax[a - 1], None)
                 };
-                if a == chunk.len() || pick != chunk[a] || chunk[a - 1] == engine.sp.end_sampling {
+                if a == chunk.len() || pick != chunk[a] || hit_end {
                     break (pick, pick_lp);
                 }
                 chunk_lps.push(pick_lp);
@@ -2449,7 +3267,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 for (&t, lp) in chunk[..a].iter().zip(chunk_lps) {
                     sess.n_gen += 1;
                     sess.tokens_since_resume += 1;
-                    if t == engine.sp.end_sampling || !engine.emit(t, lp, &mut sess.out, &mut |p, lps| sess.sink.emit_piece(p, lps, forced)) {
+                    if engine.is_stop_token(raw_mode, t) || !engine.emit(t, lp, &mut sess.out, &mut |p, lps| sess.sink.emit_piece(p, lps, forced)) {
                         stopped = true;
                         break;
                     }
@@ -2477,7 +3295,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             sess.n_gen += 1;
             sess.tokens_since_resume += 1;
             let forced = sess.forced.as_deref();
-            if tok == engine.sp.end_sampling || !engine.emit(tok, tok_lp, &mut sess.out, &mut |p, lps| sess.sink.emit_piece(p, lps, forced)) {
+            if engine.is_stop_token(sess.out.raw, tok) || !engine.emit(tok, tok_lp, &mut sess.out, &mut |p, lps| sess.sink.emit_piece(p, lps, forced)) {
                 finished.push((idx, "stop"));
                 continue;
             }
@@ -2732,7 +3550,11 @@ mod response_format_tests {
         assert_eq!(parse_response_format(&Value::Null).unwrap(), ResponseFormat::Text);
         assert_eq!(parse_response_format(&json!({"type": "text"})).unwrap(), ResponseFormat::Text);
         assert_eq!(parse_response_format(&json!({"type": "json_object"})).unwrap(), ResponseFormat::JsonObject);
+        // schema 欠落・name 空・不正な type・存在しない $ref はエラーにする
         assert!(parse_response_format(&json!({"type": "json_schema", "json_schema": {"name": "x"}})).is_err());
+        assert!(parse_response_format(&json!({"type": "json_schema", "json_schema": {"name": "", "schema": {"type": "object"}}})).is_err());
+        assert!(parse_response_format(&json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "float"}}})).is_err());
+        assert!(parse_response_format(&json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {"$ref": "#/$defs/Missing"}}})).is_err());
         assert!(parse_response_format(&json!({"type": "xml"})).is_err());
         assert!(parse_response_format(&json!({})).is_err());
         assert!(parse_response_format(&json!("json_object")).is_err());
@@ -2751,11 +3573,102 @@ mod response_format_tests {
     }
 
     #[test]
+    fn validates_json_schema_structured_outputs() {
+        let rf = parse_response_format(&json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "city_report",
+                "description": "都市の統計",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string", "minLength": 2, "maxLength": 10},
+                        "pop": {"type": "integer", "exclusiveMinimum": 0},
+                        "ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0, "multipleOf": 0.25},
+                        "tier": {"type": "string", "enum": ["capital", "metro"]},
+                        "note": {"type": ["string", "null"]},
+                        "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3, "uniqueItems": true},
+                        "node": {"$ref": "#/$defs/Node"}
+                    },
+                    "required": ["city", "pop", "ratio", "tier", "note", "tags"],
+                    "additionalProperties": false,
+                    "$defs": {
+                        "Node": {
+                            "type": "object",
+                            "properties": {
+                                "label": {"type": "string"},
+                                "next": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]}
+                            },
+                            "required": ["label", "next"],
+                            "additionalProperties": false
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(rf.requires_validation());
+
+        let valid = r#"{
+            "city": "東京都",
+            "pop": 14000000,
+            "ratio": 0.75,
+            "tier": "capital",
+            "note": null,
+            "tags": ["jp", "kanto"],
+            "node": {"label": "root", "next": {"label": "leaf", "next": null}}
+        }"#;
+        assert!(rf.validate_output(valid).is_ok());
+
+        // 未定義プロパティ・必須欠落・enum 不一致・重複配列・multipleOf 違反をすべて拒否する
+        assert!(rf.validate_output(r#"{"city":"東京","pop":10,"ratio":0.5,"tier":"capital","note":null,"tags":["a"],"extra":1}"#).is_err());
+        assert!(rf.validate_output(r#"{"city":"東京","pop":10,"ratio":0.5,"tier":"capital","tags":["a"]}"#).is_err());
+        assert!(rf.validate_output(r#"{"city":"東京","pop":10,"ratio":0.5,"tier":"town","note":null,"tags":["a"]}"#).is_err());
+        assert!(rf.validate_output(r#"{"city":"東京","pop":10,"ratio":0.5,"tier":"capital","note":null,"tags":["a","a"]}"#).is_err());
+        assert!(rf.validate_output(r#"{"city":"東京","pop":10,"ratio":0.3,"tier":"capital","note":null,"tags":["a"]}"#).is_err());
+
+        // 直接循環する $ref でもスタックオーバーフローせずエラーで止まる
+        let cyclic = parse_response_format(&json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "cycle",
+                "schema": {
+                    "$ref": "#/$defs/A",
+                    "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}
+                }
+            }
+        }))
+        .unwrap();
+        assert!(cyclic.validate_output("{}").is_err());
+
+        // ストリーミングでも json_schema 検証後に SSE を送出し、違反時は HTTP 400 を返す
+        let (s, mut c) = pair();
+        let mut sink = Sink::open_stream(s, EndpointKind::Chat, "chatcmpl-js1".into(), 1, 1, false, false, rf.clone()).unwrap();
+        sink.emit_piece(Piece::Text(r#"{"city":"東京"}"#.into()), vec![], None);
+        sink.finish("stop", 5, 3);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 400 Bad Request"), "{raw}");
+        assert!(raw.contains("invalid JSON schema"), "{raw}");
+
+        let (s, mut c) = pair();
+        let mut sink = Sink::open_stream(s, EndpointKind::Chat, "chatcmpl-js2".into(), 1, 1, true, false, rf).unwrap();
+        sink.emit_piece(Piece::Text(valid.into()), vec![], None);
+        sink.finish("stop", 5, 10);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        assert!(raw.contains("data: [DONE]"), "{raw}");
+    }
+
+    #[test]
     fn buffered_and_stream_sink_enforce_json_object() {
         // Buffered: 不正な JSON は HTTP 400 + invalid JSON
         let (s, mut c) = pair();
         let mut sink = Sink::Buffered {
             s,
+            kind: EndpointKind::Chat,
             id: "chatcmpl-1".into(),
             created: 1,
             seed_low: 1,
@@ -2778,6 +3691,7 @@ mod response_format_tests {
         let (s, mut c) = pair();
         let mut sink = Sink::Buffered {
             s,
+            kind: EndpointKind::Chat,
             id: "chatcmpl-2".into(),
             created: 1,
             seed_low: 1,
@@ -2797,7 +3711,7 @@ mod response_format_tests {
 
         // Stream: json_object で不正なら HTTP 400 を返し、正常なら SSE を流す
         let (s, mut c) = pair();
-        let mut sink = Sink::open_stream(s, "chatcmpl-3".into(), 1, 1, false, false, ResponseFormat::JsonObject).unwrap();
+        let mut sink = Sink::open_stream(s, EndpointKind::Chat, "chatcmpl-3".into(), 1, 1, false, false, ResponseFormat::JsonObject).unwrap();
         sink.emit_piece(Piece::Text("{broken".into()), vec![], None);
         sink.finish("stop", 5, 2);
         let mut raw = String::new();
@@ -2806,7 +3720,7 @@ mod response_format_tests {
         assert!(raw.contains("invalid JSON"), "{raw}");
 
         let (s, mut c) = pair();
-        let mut sink = Sink::open_stream(s, "chatcmpl-4".into(), 1, 1, true, false, ResponseFormat::JsonObject).unwrap();
+        let mut sink = Sink::open_stream(s, EndpointKind::Chat, "chatcmpl-4".into(), 1, 1, true, false, ResponseFormat::JsonObject).unwrap();
         sink.emit_piece(Piece::Text(r#"{"a":2}"#.into()), vec![], None);
         sink.finish("stop", 5, 3);
         let mut raw = String::new();
@@ -2853,7 +3767,7 @@ mod multi_n_tests {
     #[test]
     fn multi_choice_buffered_orders_choices_and_sums_usage() {
         let (s, mut c) = pair();
-        let shared = MultiReply::open(s, "chatcmpl-n".into(), 100, 3, false, false, false, ResponseFormat::Text).unwrap();
+        let shared = MultiReply::open(s, EndpointKind::Chat, "chatcmpl-n".into(), 100, 3, false, false, false, ResponseFormat::Text).unwrap();
         let mut c0 = Sink::new_multi_choice(0, 10, Rc::clone(&shared));
         let mut c1 = Sink::new_multi_choice(1, 20, Rc::clone(&shared));
         let mut c2 = Sink::new_multi_choice(2, 30, shared);
@@ -2891,7 +3805,7 @@ mod multi_n_tests {
     #[test]
     fn multi_choice_stream_and_json_object_validation() {
         let (s, mut c) = pair();
-        let shared = MultiReply::open(s, "chatcmpl-s".into(), 100, 2, true, true, false, ResponseFormat::Text).unwrap();
+        let shared = MultiReply::open(s, EndpointKind::Chat, "chatcmpl-s".into(), 100, 2, true, true, false, ResponseFormat::Text).unwrap();
         let mut c0 = Sink::new_multi_choice(0, 1, Rc::clone(&shared));
         let mut c1 = Sink::new_multi_choice(1, 2, shared);
         c1.emit_piece(Piece::Text("B".into()), vec![], None);
@@ -2908,7 +3822,7 @@ mod multi_n_tests {
 
         // json_object で候補の1つでも不正なら HTTP 400
         let (s, mut c) = pair();
-        let shared = MultiReply::open(s, "chatcmpl-j".into(), 100, 2, false, false, false, ResponseFormat::JsonObject).unwrap();
+        let shared = MultiReply::open(s, EndpointKind::Chat, "chatcmpl-j".into(), 100, 2, false, false, false, ResponseFormat::JsonObject).unwrap();
         let mut c0 = Sink::new_multi_choice(0, 1, Rc::clone(&shared));
         let mut c1 = Sink::new_multi_choice(1, 2, shared);
         c0.emit_piece(Piece::Text(r#"{"ok":true}"#.into()), vec![], None);
@@ -2946,6 +3860,14 @@ mod logprobs_tests {
         assert!(parse_logprobs(&json!(true), &json!(21)).is_err());
         assert!(parse_logprobs(&json!(true), &json!(-1)).is_err());
         assert!(parse_logprobs(&json!("true"), &Value::Null).is_err());
+
+        // /v1/completions 用の整数 logprobs 指定
+        assert_eq!(parse_completion_logprobs(&Value::Null, &Value::Null).unwrap(), (false, 0));
+        assert_eq!(parse_completion_logprobs(&json!(0), &Value::Null).unwrap(), (true, 0));
+        assert_eq!(parse_completion_logprobs(&json!(5), &Value::Null).unwrap(), (true, 5));
+        assert_eq!(parse_completion_logprobs(&json!(true), &json!(4)).unwrap(), (true, 4));
+        assert!(parse_completion_logprobs(&json!(21), &Value::Null).is_err());
+        assert!(parse_completion_logprobs(&json!(false), &json!(2)).is_err());
     }
 
     #[test]
@@ -2984,6 +3906,7 @@ mod logprobs_tests {
         let (s, mut c) = pair();
         let mut sink = Sink::Buffered {
             s,
+            kind: EndpointKind::Chat,
             id: "chatcmpl-lp".into(),
             created: 1,
             seed_low: 1,
@@ -3008,7 +3931,7 @@ mod logprobs_tests {
         assert_eq!(lps["reasoning_content"][0]["token"], "th");
 
         let (s, mut c) = pair();
-        let mut sink = Sink::open_stream(s, "chatcmpl-lps".into(), 1, 1, false, true, ResponseFormat::Text).unwrap();
+        let mut sink = Sink::open_stream(s, EndpointKind::Chat, "chatcmpl-lps".into(), 1, 1, false, true, ResponseFormat::Text).unwrap();
         sink.emit_piece(Piece::Text("ok".into()), vec![mk("ok", b"ok", -0.1)], None);
         sink.finish("stop", 4, 1);
         let mut raw = String::new();
@@ -3048,6 +3971,7 @@ mod logprobs_tests {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             seed: 1,
             first_tokens: None,
             stop: Vec::new(),
@@ -3069,5 +3993,129 @@ mod logprobs_tests {
         assert!(logits[3].is_infinite() && logits[3] < 0.0); // マスクされた -inf は維持
         // 0 と 2 が同値 4.5 なので argmax は小さい ID の 0 を選ぶ
         assert_eq!(argmax(&logits), 0);
+    }
+
+    #[test]
+    fn min_p_filters_tail_tokens_in_full_and_topk_sampling() {
+        assert_eq!(parse_min_p(&Value::Null).unwrap(), 0.0);
+        assert_eq!(parse_min_p(&json!(0.0)).unwrap(), 0.0);
+        assert!((parse_min_p(&json!(0.15)).unwrap() - 0.15).abs() < 1e-6);
+        assert_eq!(parse_min_p(&json!(1.0)).unwrap(), 1.0);
+        assert!(parse_min_p(&json!(-0.01)).is_err());
+        assert!(parse_min_p(&json!(1.01)).is_err());
+        assert!(parse_min_p(&json!("0.1")).is_err());
+
+        // logits: [4.0, 3.3, 1.0, 0.0], temperature = 1.0
+        // 相対重み exp(l - 4.0): [1.0, ~0.4966, ~0.0498, ~0.0183]
+        // min_p = 0.20 なら ID 0 と ID 1 だけが生き残り、ID 2 / ID 3 は決して選ばれない
+        let logits = vec![4.0f32, 3.3, 1.0, 0.0];
+        for top_k in [0usize, 3usize] {
+            let p = Params {
+                max_tokens: 16,
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k,
+                min_p: 0.20,
+                seed: 77,
+                first_tokens: None,
+                stop: Vec::new(),
+                logprobs: false,
+                top_logprobs: 0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                logit_bias: Vec::new(),
+            };
+            let mut rng = p.seed | 1;
+            let mut seen = [0usize; 4];
+            for _ in 0..400 {
+                let id = sample(&logits, &p, &mut rng) as usize;
+                seen[id] += 1;
+            }
+            assert!(seen[0] > 100 && seen[1] > 50, "top_k={top_k}, seen={seen:?}");
+            assert_eq!(seen[2], 0, "min_p 未満のトークンが選ばれている: top_k={top_k}");
+            assert_eq!(seen[3], 0, "min_p 未満のトークンが選ばれている: top_k={top_k}");
+        }
+    }
+
+    #[test]
+    fn health_and_completions_endpoints_work_end_to_end() {
+        // 1) GET /health と POST /v1/completions のルーティング確認
+        let (tx, rx) = mpsc::channel();
+        let health = json!({"status": "ok", "model": MODEL_ID, "max_ctx": 8192, "max_streams": 4}).to_string();
+
+        let (s_srv, mut s_cli) = pair();
+        let tx1 = tx.clone();
+        let h1 = health.clone();
+        let t1 = std::thread::spawn(move || handle(s_srv, &tx1, &h1).unwrap());
+        s_cli.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        s_cli.read_to_string(&mut resp).unwrap();
+        t1.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let hbody: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(hbody["status"], "ok");
+        assert_eq!(hbody["model"], "inkling-2-mini");
+        assert_eq!(hbody["max_ctx"], 8192);
+
+        let (s_srv, mut s_cli) = pair();
+        let t2 = std::thread::spawn(move || handle(s_srv, &tx, &health).unwrap());
+        let payload = br#"{"prompt":"Hello","max_tokens":8}"#;
+        write!(s_cli, "POST /v1/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n", payload.len()).unwrap();
+        s_cli.write_all(payload).unwrap();
+        t2.join().unwrap();
+        let (_, kind, forwarded) = rx.recv().unwrap();
+        assert_eq!(kind, EndpointKind::Completion);
+        assert_eq!(forwarded["prompt"], "Hello");
+
+        // 2) extract_completion_prompt: 文字列・1要素文字列配列・トークンID配列・入れ子トークンID配列・境界検査
+        assert_eq!(extract_completion_prompt(&json!("abc"), |s| s.bytes().map(u32::from).collect()).unwrap(), vec![97, 98, 99]);
+        assert_eq!(extract_completion_prompt(&json!(["hi"]), |s| s.bytes().map(u32::from).collect()).unwrap(), vec![104, 105]);
+        assert_eq!(extract_completion_prompt(&json!([10, 20, 30]), |_| vec![]).unwrap(), vec![10, 20, 30]);
+        assert_eq!(extract_completion_prompt(&json!([[42, 99]]), |_| vec![]).unwrap(), vec![42, 99]);
+        assert!(extract_completion_prompt(&json!(""), |_| vec![1]).is_err());
+        assert!(extract_completion_prompt(&json!([crate::model::VOCAB]), |_| vec![]).is_err());
+
+        // 3) EndpointKind::Completion の非ストリーミング & ストリーミング text_completion 出力と logprobs
+        let mk = |tok: &str, bytes: &[u8], lp: f64| TokenLogprob {
+            chosen: TokenCandidate { id: 1, token: tok.into(), bytes: Some(bytes.to_vec()), logprob: lp },
+            top: vec![TokenCandidate { id: 1, token: tok.into(), bytes: Some(bytes.to_vec()), logprob: lp }],
+        };
+        let (s, mut c) = pair();
+        let mut sink = Sink::Buffered {
+            s,
+            kind: EndpointKind::Completion,
+            id: "cmpl-1".into(),
+            created: 10,
+            seed_low: 1,
+            want_logprobs: true,
+            response_format: ResponseFormat::Text,
+            thinking: String::new(),
+            text: String::new(),
+            calls: vec![],
+            content_lps: vec![],
+            reasoning_lps: vec![],
+        };
+        sink.emit_piece(Piece::Text("東京".into()), vec![mk("東京", "東京".as_bytes(), -0.1)], None);
+        sink.emit_piece(Piece::Text("都".into()), vec![mk("都", "都".as_bytes(), -0.2)], None);
+        sink.finish("stop", 5, 2);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["object"], "text_completion");
+        assert_eq!(body["choices"][0]["text"], "東京都");
+        assert_eq!(body["choices"][0]["logprobs"]["tokens"], json!(["東京", "都"]));
+        assert_eq!(body["choices"][0]["logprobs"]["text_offset"], json!([0, 2]));
+
+        let (s, mut c) = pair();
+        let mut sink = Sink::open_stream(s, EndpointKind::Completion, "cmpl-2".into(), 10, 1, true, false, ResponseFormat::Text).unwrap();
+        sink.emit_piece(Piece::Text("Rust".into()), vec![], None);
+        sink.finish("length", 3, 1);
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+        assert!(raw.contains(r#""object":"text_completion""#), "{raw}");
+        assert!(raw.contains(r#""text":"Rust""#), "{raw}");
+        assert!(raw.contains(r#""finish_reason":"length""#), "{raw}");
+        assert!(raw.contains("data: [DONE]"), "{raw}");
     }
 }

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 const USAGE: &str = "使い方:
   octoling [オプション] serve <重みのディレクトリ> [待ち受けアドレス (既定 127.0.0.1:8080)]
-      OpenAI 互換の API (POST /v1/chat/completions, GET /v1/models)。同時ストリーム数は OCTO_STREAMS (既定 4、最大 8)、KV オフロードは OCTO_KV_GB / OCTO_KV_DISK_GB / OCTO_KV_DIR / OCTO_SWAP_TOKENS で調整できる
+      OpenAI 互換の API (POST /v1/chat/completions, POST /v1/completions, GET /v1/models, GET /health)。同時ストリーム数は OCTO_STREAMS (既定 4、最大 8)、KV オフロードは OCTO_KV_GB / OCTO_KV_DISK_GB / OCTO_KV_DIR / OCTO_SWAP_TOKENS で調整できる
   octoling [オプション] chat <重みのディレクトリ> <メッセージ> [reasoning_effort (既定 high)]
       1回だけ質問し、答えを流して表示する。思考は灰色で出す。--logprobs / --top-logprobs <数> で各トークンの対数確率を標準エラーに出す
   octoling [オプション] bench <重みのディレクトリ> <トークンID,トークンID,...> [生成するトークン数]
@@ -96,6 +96,7 @@ fn main() {
                 temperature: 1.0,
                 top_p: 1.0,
                 top_k: 0,
+                min_p: 0.0,
                 seed,
                 first_tokens: None,
                 stop: Vec::new(),

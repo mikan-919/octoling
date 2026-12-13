@@ -260,12 +260,12 @@ octoling bench <重みのディレクトリ> <トークンID,トークンID,...>
 ```text
 GPU に 11.47 GB 載せた (expert の枠 118 個、global 層の KV は f16)。残り 4.15 GB
 下書きモデル (DFlash2) に 0.65 GB 載せた。残り 2.95 GB
-http://127.0.0.1:8080/ でチャットの画面、http://127.0.0.1:8080/v1 で API を待ち受け中 (POST /v1/chat/completions, GET /v1/models)
+http://127.0.0.1:8080/ でチャットの画面、http://127.0.0.1:8080/v1 で API を待ち受け中 (POST /v1/chat/completions, POST /v1/completions, GET /v1/models, GET /health、最大 4 ストリーム同時)
 ```
 
-ブラウザで `http://127.0.0.1:8080/` を開くと、チャットの画面を使えます。答えを流して表示し、思考は折りたためる欄に出します。思考の量・temperature・システムプロンプトなどは「設定」で変えられ、会話はブラウザ（localStorage）に保存します。画面は `src/chat.html` を実行ファイルに埋め込んだもので、外部のファイルは読みません。
+ブラウザで `http://127.0.0.1:8080/` を開くと、チャットの画面を使えます。答えを流して表示し、思考は折りたためる欄に出します。思考の量・temperature・top_p・top_k・min_p・システムプロンプトなどは「設定」で変えられ、会話はブラウザ（localStorage）に保存します。画面は `src/chat.html` を実行ファイルに埋め込んだもので、外部のファイルは読みません。
 
-API のエンドポイントは `GET /v1/models` と `POST /v1/chat/completions` の2つです。モデルの ID は `inkling-2-mini` です。
+API のエンドポイントは `GET /health`（稼働確認・`max_ctx`・`max_streams` を即時応答）、`GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/completions`（生の文字列またはトークン ID 配列の続きを生成）の4つです。モデルの ID は `inkling-2-mini` です。
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions \
@@ -289,20 +289,21 @@ prompt 22 tokens (10 reused, prefill 58 ms), generated 101 tokens (126.2 tok/s, 
 
 | 項目 | 説明 | 既定 |
 |---|---|---|
-| `messages` | `system`・`user`・`assistant`・`tool` のメッセージ。`content` は文字列か、文章の部分の配列。`assistant` の `reasoning_content` と `tool_calls` も読む | 必須 |
+| `messages` | `system`・`user`・`assistant`・`tool` のメッセージ（`/v1/chat/completions` 用）。`content` は文字列か、文章の部分の配列。`assistant` の `reasoning_content` と `tool_calls` も読む | `/v1/chat/completions` で必須 |
+| `prompt` | `/v1/completions` 用の入力。空でない文字列（または1要素の文字列配列）、あるいはトークン ID（0〜200057）の配列 | `/v1/completions` で必須 |
 | `reasoning_effort` | 思考の量。下の表 | `high`（0.9） |
 | `max_tokens`・`max_completion_tokens` | 生成するトークン数の上限 | 文脈長の上限 |
-| `temperature`・`top_p`・`top_k` | サンプリングの設定。`temperature` が 0 なら貪欲法 | 1.0・1.0・0（使わない） |
+| `temperature`・`top_p`・`top_k`・`min_p` | サンプリングの設定。`temperature` が 0 なら貪欲法。`min_p`（0.0〜1.0）は最大確率に対する相対下限で、先頭1件は必ず残す | 1.0・1.0・0・0.0（使わない） |
 | `presence_penalty`・`frequency_penalty` | 生成済みトークンへの反復抑制ペナルティ（-2.0〜2.0）。出現済みトークンのロジットから `count * frequency_penalty + presence_penalty` を引く | 0.0・0.0 |
 | `logit_bias` | トークン ID（文字列キー、0〜200057）ごとのロジット加算値（-100.0〜100.0）のオブジェクト | なし |
 | `n` | 1 回のリクエストで生成する候補の数（1〜128）。各候補は独立な種（`seed` から派生）で生成して `choices` に返す | 1 |
 | `seed` | 乱数の種 | 時刻から決める |
-| `logprobs`・`top_logprobs` | `logprobs` を `true` にすると、生成した各トークンの対数確率を `choices[].logprobs`（本文は `content`、思考があるときは `reasoning_content`）に返す。`top_logprobs`（0〜20）で各位置の上位候補も返す | `false`・`0` |
+| `logprobs`・`top_logprobs` | `logprobs` を有効にすると（`/v1/completions` では 0〜20 の整数指定も可）、生成した各トークンの対数確率と上位候補（0〜20）を `choices[].logprobs` に返す | `false`・`0` |
 | `stream` | `true` で Server-Sent Events で流す | `false` |
 | `stream_options.include_usage` | 流す時に、最後にトークン数を送る | `false` |
 | `tools` | 関数の定義。モデルの呼び出しは `tool_calls` で返し、`finish_reason` は `tool_calls` | なし |
 | `stop` | 止めの文字列。文字列か配列で、その文字列が出たら生成を止め、`finish_reason` は `stop` になる | なし |
-| `response_format` | `{"type": "text"}` か `{"type": "json_object"}`。`json_object` は生成した本文を JSON オブジェクトとして検証し、不正なら HTTP 400（`invalid JSON`）を返す | `{"type": "text"}` |
+| `response_format` | `{"type": "text"}`・`{"type": "json_object"}`・`{"type": "json_schema", "json_schema": ...}`。`json_object` は JSON オブジェクトとして、`json_schema` は指定された JSON Schema（`/v1/chat/completions` では先頭の system メッセージにもスキーマを載せて文脈キャッシュに乗せる）に照らして生成後の本文を検証し、不正なら HTTP 400 を返す | `{"type": "text"}` |
 | `tool_choice` | `none` はツールを渡さない。`required` はツール呼び出しを強制し、関数名の指定は指定の関数だけを呼び出す | `auto` |
 
 <a name="reasoning_effort"></a>`reasoning_effort` は文字列か 0〜0.99 の数で、プロンプトの `Thinking effort level` に入ります。
@@ -415,8 +416,8 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 
 - 文章だけを扱います。`content` に画像などの文章以外の部分があると HTTP 400 を返します。
 - モデルは Inkling-2 Mini だけです。
-- サンプリング・出力指定は `temperature`・`top_p`・`top_k`・`presence_penalty`・`frequency_penalty`・`logit_bias`・`seed`・`stop`・`n`・`logprobs`・`top_logprobs`・`response_format` です。`user`・`service_tier` などその他の付帯項目は無視します。
-- `response_format` は `{"type": "text"}` と `{"type": "json_object"}` を受け付けます。`json_object` は生成後の本文を JSON オブジェクトとして検証し、検証に失敗したときは HTTP 400（`invalid JSON: ...`）を返します（トークン選択の文法強制はしないため、プロンプトでも JSON 出力を指示してください）。`{"type": "json_schema", ...}` は無視せず HTTP 400 を返します。
+- サンプリング・出力指定は `temperature`・`top_p`・`top_k`・`min_p`・`presence_penalty`・`frequency_penalty`・`logit_bias`・`seed`・`stop`・`n`・`logprobs`・`top_logprobs`・`response_format` です。`user`・`service_tier` などその他の付帯項目は無視します。
+- `response_format` は `{"type": "text"}`・`{"type": "json_object"}`・`{"type": "json_schema", "json_schema": ...}` を受け付けます。`json_object` と `json_schema` は生成後の本文を検証し（`stream: true` のときは検証に通ってからイベントを流す）、検証に失敗したときは HTTP 400 を返します。トークン選択の文法強制はしないため、`json_object` ではプロンプトでも JSON 出力を指示してください（`json_schema` では `/v1/chat/completions` の先頭 system メッセージにスキーマ指示を自動で添えます）。
 - 投機的デコードの出力は、下書きなしの貪欲法の出力と同じとは限りません。確かめる計算（複数トークン）と1トークンずつの計算で足し算の順番が違い、第1候補と第2候補の差が小さい所で選ぶトークンが変わることがあります。
 - 認証はありません。外から接続できるアドレスで待ち受ける時は注意してください。
 
