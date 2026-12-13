@@ -327,6 +327,10 @@ pub struct Engine {
     sp: Special,
     /// GPU の各ストリームスロットに入っているトークン。次のプロンプトがこれの続きなら、続きの分だけ prefill する
     cached: Vec<Vec<u32>>,
+    /// 各スロットの現在の `cached[si]` が既に RAM/SSD キャッシュまたは退避済みセッションへ保存済みか
+    slot_saved: Vec<bool>,
+    /// 退避・再開で使い回す `KvSnap::fixed` バッファ (毎回の巨大 mmap / ページフォルトを避ける)
+    fixed_pool: Vec<Vec<u8>>,
     /// RAM + SSD の 2 階層 KV キャッシュ。上限は OCTO_KV_GB / OCTO_KV_DISK_GB で変えられる
     kv: KvStore,
     draft: Option<Drafter>,
@@ -377,7 +381,7 @@ impl Engine {
             invoke_tool: id("<|content_invoke_tool_json|>"),
         };
         let n_streams = gpu.n_streams();
-        Self { gpu, tok, sp, cached: vec![vec![]; n_streams], kv, draft, suffix, draft_owner: None }
+        Self { gpu, tok, sp, cached: vec![vec![]; n_streams], slot_saved: vec![false; n_streams], fixed_pool: Vec::new(), kv, draft, suffix, draft_owner: None }
     }
 
     fn encode(&self, s: &str) -> Vec<u32> {
@@ -477,11 +481,12 @@ impl Engine {
 
     /// 上書きされる前の GPU スロット si の文脈 (生成済み応答を含む) を RAM/SSD キャッシュへオフロードする
     fn evict_slot(&mut self, si: usize) {
-        if !self.kv.enabled() || self.cached[si].len() < 16 {
+        if self.slot_saved[si] || !self.kv.enabled() || self.cached[si].len() < 16 {
             return;
         }
         let tokens = self.cached[si].clone();
         if self.kv.has_exact(&tokens) {
+            self.slot_saved[si] = true;
             return;
         }
         self.remember_stream(si, &tokens, false);
@@ -498,6 +503,7 @@ impl Engine {
             let keep = self.cached[si].iter().zip(&snap.tokens).take_while(|(a, b)| a == b).count();
             let restored = self.gpu.load_kv_stream(si, if allow_draft { self.draft.as_mut() } else { None }, &snap, keep);
             self.cached[si].clone_from(&snap.tokens);
+            self.slot_saved[si] = true;
             if allow_draft {
                 self.draft_owner = restored.then_some((si, snap.tokens.len()));
             } else if self.draft_owner.is_some_and(|(o, _)| o == si) {
@@ -509,6 +515,7 @@ impl Engine {
             self.evict_slot(si);
             self.gpu.reset_stream(si);
             self.cached[si].clear();
+            self.slot_saved[si] = false;
             if allow_draft {
                 if let Some(d) = &mut self.draft {
                     d.reset();
@@ -550,6 +557,7 @@ impl Engine {
         if head > reused {
             self.prefill_stream(0, &prompt[reused..head]);
             self.cached[0].extend_from_slice(&prompt[reused..head]);
+            self.slot_saved[0] = false;
             self.remember_stream(0, &prompt[..head], true);
         }
         let done = self.cached[0].len();
@@ -559,6 +567,7 @@ impl Engine {
         }
         let t_prefill = t0.elapsed().as_secs_f64();
         self.cached[0] = prompt.to_vec();
+        self.slot_saved[0] = false;
         self.remember_stream(0, prompt, false);
         let t0 = Instant::now();
 
@@ -629,6 +638,7 @@ impl Engine {
                     sfx.append(&acc);
                 }
                 self.cached[0].extend_from_slice(&chunk[..a]);
+                self.slot_saved[0] = false;
                 steps += 1;
                 let mut stop = false;
                 for (&t, lp) in chunk[..a].iter().zip(chunk_lps) {
@@ -661,6 +671,7 @@ impl Engine {
                     Some(pick_with_logprob(&self.tok, &logits, p, greedy, &mut rng))
                 };
                 self.cached[0].push(t);
+                self.slot_saved[0] = false;
             }
         };
         if out.stop_matched {
@@ -707,11 +718,26 @@ impl Engine {
         if !self.kv.enabled() || tokens.is_empty() {
             return;
         }
+        let want_draft = self.draft.is_some() && self.draft_owner == Some((si, tokens.len()));
+        if self.kv.has_exact_for(tokens, head, want_draft) {
+            if tokens == self.cached[si].as_slice() {
+                self.slot_saved[si] = true;
+            }
+            return;
+        }
         let mut s = self.kv.take_base(tokens);
+        if s.fixed.is_empty()
+            && let Some(buf) = self.fixed_pool.pop()
+        {
+            s.fixed = buf;
+        }
         s.head = head;
-        let d = self.draft.as_ref().filter(|_| self.draft_owner == Some((si, tokens.len())));
+        let d = self.draft.as_ref().filter(|_| want_draft);
         self.gpu.save_kv_stream(si, d, &mut s, tokens);
         self.kv.put(s);
+        if tokens == self.cached[si].as_slice() {
+            self.slot_saved[si] = true;
+        }
     }
 
     /// 生成したトークン t を断片として渡す。特殊トークンで、思考と本文のどちらを書いているかが切り替わる。
@@ -1724,6 +1750,8 @@ struct Session {
     greedy: bool,
     n_gen: usize,
     tokens_since_resume: usize,
+    /// 前回退避したスナップショットの global KV / QSA 増分ベース (`fixed` は空)
+    saved_snap: Option<KvSnap>,
     phase: Phase,
     siblings: Vec<SiblingSpec>,
     sink: Sink,
@@ -1733,6 +1761,8 @@ struct PausedSession {
     sess: Session,
     tokens: Vec<u32>,
     kv: PausedKv,
+    /// 退避した時点の `decode_step` (待ちステップ数を測ってバケツリレー退避を防ぐ)
+    paused_at: u64,
 }
 
 impl Session {
@@ -1752,7 +1782,7 @@ impl Session {
     }
 }
 
-fn pick_free_slot(engine: &Engine, active: &[Session], prompt: &[u32]) -> usize {
+fn pick_free_slot(engine: &Engine, active: &[Session], target: &[u32], allow_exact: bool) -> usize {
     let mut used = [false; SPEC_T];
     for s in active {
         used[s.si] = true;
@@ -1760,11 +1790,42 @@ fn pick_free_slot(engine: &Engine, active: &[Session], prompt: &[u32]) -> usize 
     (0..engine.gpu.n_streams())
         .filter(|&si| !used[si])
         .max_by_key(|&si| {
-            let m = if prompt.len() > engine.cached[si].len() && prompt.starts_with(&engine.cached[si]) { engine.cached[si].len() } else { 0 };
+            let cached = &engine.cached[si];
+            let live = if allow_exact {
+                if cached == target { target.len() } else { 0 }
+            } else if target.len() > cached.len() && target.starts_with(cached) {
+                cached.len()
+            } else {
+                0
+            };
+            let common = cached.iter().zip(target).take_while(|(a, b)| a == b).count();
             let not_draft_owner = usize::from(!engine.draft_owner.is_some_and(|(o, _)| o == si));
-            (m, not_draft_owner, usize::MAX - si)
+            (live, common, not_draft_owner, usize::MAX - si)
         })
         .expect("空きスロットがない")
+}
+
+/// 退避 (preemption) すべきアクティブセッションのインデックスを返す。
+/// - `pending` (新規待機) があるときは `tokens_since_resume >= swap_quantum` のうち最大のものを選ぶ。
+/// - `pending` が空で `paused` (退避済み) だけがあるときは、最も古い `paused` が少なくとも
+///   `swap_quantum` デコードステップ待ってから入れ替え、複数スロットが 1 ステップおきに連鎖退避するのを防ぐ。
+fn pick_preempt_victim(
+    active_decode_tokens: impl Iterator<Item = (usize, usize)>,
+    active_len: usize,
+    max_streams: usize,
+    has_pending: bool,
+    oldest_paused_at: Option<u64>,
+    decode_step: u64,
+    swap_quantum: usize,
+) -> Option<usize> {
+    if swap_quantum == 0 || active_len < max_streams {
+        return None;
+    }
+    let need_swap = has_pending || oldest_paused_at.is_some_and(|at| decode_step.saturating_sub(at) >= swap_quantum as u64);
+    if !need_swap {
+        return None;
+    }
+    active_decode_tokens.filter(|&(_, tok)| tok >= swap_quantum).max_by_key(|&(_, tok)| tok).map(|(i, _)| i)
 }
 
 fn finalize_session(engine: &Engine, mut sess: Session, mut finish: &'static str) {
@@ -1804,14 +1865,18 @@ fn finalize_session(engine: &Engine, mut sess: Session, mut finish: &'static str
 }
 
 fn activate_sibling(engine: &mut Engine, active: &mut Vec<Session>, sib: ReadySibling) {
-    let si = pick_free_slot(engine, active, &sib.base.tokens);
-    engine.evict_slot(si);
-    let keep = engine.cached[si].iter().zip(&sib.base.snap.tokens).take_while(|(a, b)| a == b).count();
-    engine.gpu.load_kv_stream(si, None, &sib.base.snap, keep);
+    let si = pick_free_slot(engine, active, &sib.base.tokens, true);
+    let vram_intact = engine.cached[si] == sib.base.tokens && engine.gpu.stream_pos(si) == sib.base.tokens.len();
+    if !vram_intact {
+        engine.evict_slot(si);
+        let keep = engine.cached[si].iter().zip(&sib.base.snap.tokens).take_while(|(a, b)| a == b).count();
+        engine.gpu.load_kv_stream(si, None, &sib.base.snap, keep);
+        engine.cached[si].clone_from(&sib.base.tokens);
+    }
+    engine.slot_saved[si] = true;
     if engine.draft_owner.is_some_and(|(o, _)| o == si) {
         engine.draft_owner = None;
     }
-    engine.cached[si].clone_from(&sib.base.tokens);
     let n_prompt = sib.base.tokens.len();
     let greedy = sib.spec.params.temperature <= 0.0 || sib.spec.params.top_k == 1;
     let mut rng = sib.spec.params.seed | 1;
@@ -1830,6 +1895,7 @@ fn activate_sibling(engine: &mut Engine, active: &mut Vec<Session>, sib: ReadySi
         greedy,
         n_gen: 0,
         tokens_since_resume: 0,
+        saved_snap: None,
         phase: Phase::Decode { next, next_lp, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 },
         siblings: Vec::new(),
         sink: sib.spec.sink,
@@ -1841,14 +1907,16 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
     let mut pending_siblings: VecDeque<ReadySibling> = VecDeque::new();
     let mut paused: VecDeque<PausedSession> = VecDeque::new();
     let mut active: Vec<Session> = Vec::new();
+    let mut decode_step: u64 = 0;
     let max_ctx = engine.gpu.max_ctx();
     let max_streams = engine.gpu.n_streams();
     // 同時接続が max_streams を超えたとき、このトークン数ごとにアクティブ枠を RAM/SSD へ退避して待機ストリームへ譲る (0 で無効)
-    let swap_quantum = std::env::var("OCTO_SWAP_TOKENS").ok().map_or(64usize, |s| s.parse().expect("OCTO_SWAP_TOKENS は数"));
+    let swap_quantum = std::env::var("OCTO_SWAP_TOKENS").ok().map_or(256usize, |s| s.parse().expect("OCTO_SWAP_TOKENS は数"));
 
     loop {
         engine.kv.poll();
         if active.is_empty() && pending.is_empty() && pending_siblings.is_empty() && paused.is_empty() {
+            engine.fixed_pool.clear();
             match rx.recv() {
                 Ok(item) => pending.push_back(item),
                 Err(_) => break,
@@ -1859,29 +1927,56 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
         }
 
         // 待機中/退避中のリクエストがあり全スロット埋まっているなら、一定トークン進んだストリームを RAM/SSD へ退避して枠を譲る
-        if swap_quantum > 0
-            && active.len() >= max_streams
-            && (!pending.is_empty() || !pending_siblings.is_empty() || !paused.is_empty())
-            && let Some(vidx) = active
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| matches!(s.phase, Phase::Decode { .. }) && s.tokens_since_resume >= swap_quantum)
-                .max_by_key(|(_, s)| s.tokens_since_resume)
-                .map(|(i, _)| i)
-        {
+        if let Some(vidx) = pick_preempt_victim(
+            active.iter().enumerate().filter_map(|(i, s)| matches!(s.phase, Phase::Decode { .. }).then_some((i, s.tokens_since_resume))),
+            active.len(),
+            max_streams,
+            !pending.is_empty() || !pending_siblings.is_empty(),
+            paused.front().map(|p| p.paused_at),
+            decode_step,
+            swap_quantum,
+        ) {
+            let t_swap = Instant::now();
             let mut sess = active.remove(vidx);
             let si = sess.si;
-            let tokens = std::mem::take(&mut engine.cached[si]);
-            let mut snap = KvSnap::default();
-            engine.gpu.save_kv_stream(si, None, &mut snap, &tokens);
+            // VRAM スロットのトークン列は消さずに残し、次のロード時の共通プレフィックス再利用 (`keep`) に活かす
+            let tokens = engine.cached[si].clone();
+            let mut snap = sess.saved_snap.take().filter(|s| tokens.starts_with(&s.tokens)).unwrap_or_else(|| engine.kv.take_base(&tokens));
+            if snap.fixed.is_empty()
+                && let Some(buf) = engine.fixed_pool.pop()
+            {
+                snap.fixed = buf;
+            }
+            let save_draft = max_streams == 1 && engine.draft.is_some() && engine.draft_owner == Some((si, tokens.len()));
+            let d = engine.draft.as_ref().filter(|_| save_draft);
+            engine.gpu.save_kv_stream(si, d, &mut snap, &tokens);
+            engine.slot_saved[si] = true;
             if engine.draft_owner.is_some_and(|(o, _)| o == si) {
                 engine.draft_owner = None;
             }
-            let paused_ram: usize = paused.iter().map(|p| p.kv.ram_bytes()).sum();
-            let kv = engine.kv.offload_paused(snap, paused_ram);
-            eprintln!("[slot {si}] 退避 (pos {}, {} tok 生成済み → {})", tokens.len(), sess.n_gen, kv.tier_label());
+            let ram_max = engine.kv.ram_max();
+            let paused_only_ram: usize = paused.iter().map(|p| p.kv.ram_bytes()).sum();
+            let mut active_saved_ram: usize = active.iter().filter_map(|s| s.saved_snap.as_ref()).map(KvSnap::bytes).sum();
+            if ram_max > 0 && paused_only_ram + active_saved_ram + snap.bytes() > ram_max {
+                for s in &mut active {
+                    if let Some(old) = s.saved_snap.take() {
+                        active_saved_ram = active_saved_ram.saturating_sub(old.bytes());
+                        if paused_only_ram + active_saved_ram + snap.bytes() <= ram_max {
+                            break;
+                        }
+                    }
+                }
+            }
+            let kv = engine.kv.offload_paused(snap, paused_only_ram + active_saved_ram);
+            eprintln!(
+                "[slot {si}] 退避 (pos {}, {} tok 生成済み → {}, {:.0} ms)",
+                tokens.len(),
+                sess.n_gen,
+                kv.tier_label(),
+                t_swap.elapsed().as_secs_f64() * 1e3
+            );
             sess.tokens_since_resume = 0;
-            paused.push_back(PausedSession { sess, tokens, kv });
+            paused.push_back(PausedSession { sess, tokens, kv, paused_at: decode_step });
         }
 
         // 空いているストリームスロットへ、まず n>1 の派生候補、次に新規待機 (pending)、最後に退避済み (paused) を割り当てる
@@ -1948,8 +2043,8 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                     }
                     (Sink::new_multi_choice(0, seed_low, shared), sibs)
                 };
-                let allow_draft = parsed.n == 1 && active.is_empty() && paused.is_empty() && pending_siblings.is_empty();
-                let si = pick_free_slot(engine, &active, &parsed.prompt);
+                let si = pick_free_slot(engine, &active, &parsed.prompt, false);
+                let allow_draft = parsed.n == 1 && (max_streams == 1 || (active.is_empty() && paused.is_empty() && pending_siblings.is_empty()));
                 let (reused, reused_tier) = engine.prepare_slot(si, &parsed.prompt, allow_draft);
                 let head = parsed.prompt.iter().position(|&t| t == engine.sp.user).unwrap_or(0);
                 let out = Out::new(if tool_mode { Mode::Tool } else { Mode::None }, parsed.params.stop.clone());
@@ -1969,27 +2064,63 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                     greedy,
                     n_gen: 0,
                     tokens_since_resume: 0,
+                    saved_snap: None,
                     phase: Phase::Prefill { prompt: parsed.prompt, head, head_saved: head <= reused, t0: Instant::now() },
                     siblings,
                     sink,
                 });
             } else if let Some(mut p) = paused.pop_front() {
-                let Some((snap, tier)) = engine.kv.reload_paused(p.kv) else {
-                    eprintln!("退避した KV の復元に失敗したためストリームを終了");
-                    finalize_session(engine, p.sess, "stop");
-                    continue;
+                let t_resume = Instant::now();
+                let si = pick_free_slot(engine, &active, &p.tokens, true);
+                let vram_intact = engine.cached[si] == p.tokens && engine.gpu.stream_pos(si) == p.tokens.len();
+                let (tier, restored_snap, was_ram) = if vram_intact {
+                    if engine.draft_owner != Some((si, p.tokens.len())) && engine.draft_owner.is_some_and(|(o, _)| o == si) {
+                        engine.draft_owner = None;
+                    }
+                    match p.kv {
+                        PausedKv::Ram(snap) => ("VRAM", Some(snap), true),
+                        PausedKv::Disk(_) => ("VRAM", None, false),
+                    }
+                } else {
+                    let was_ram = matches!(p.kv, PausedKv::Ram(_));
+                    let Some((snap, tier)) = engine.kv.reload_paused(p.kv) else {
+                        eprintln!("退避した KV の復元に失敗したためストリームを終了");
+                        finalize_session(engine, p.sess, "stop");
+                        continue;
+                    };
+                    engine.evict_slot(si);
+                    let keep = engine.cached[si].iter().zip(&snap.tokens).take_while(|(a, b)| a == b).count();
+                    let restore_draft = max_streams == 1;
+                    let restored = engine.gpu.load_kv_stream(si, if restore_draft { engine.draft.as_mut() } else { None }, &snap, keep);
+                    engine.cached[si] = p.tokens;
+                    if restore_draft {
+                        engine.draft_owner = restored.then_some((si, snap.tokens.len()));
+                    } else if engine.draft_owner.is_some_and(|(o, _)| o == si) {
+                        engine.draft_owner = None;
+                    }
+                    (tier, Some(snap), was_ram)
                 };
-                let si = pick_free_slot(engine, &active, &p.tokens);
-                engine.evict_slot(si);
-                let keep = engine.cached[si].iter().zip(&snap.tokens).take_while(|(a, b)| a == b).count();
-                engine.gpu.load_kv_stream(si, None, &snap, keep);
-                if engine.draft_owner.is_some_and(|(o, _)| o == si) {
-                    engine.draft_owner = None;
+                engine.slot_saved[si] = false;
+                if let Some(mut snap) = restored_snap {
+                    let fixed = std::mem::take(&mut snap.fixed);
+                    if !fixed.is_empty() && engine.fixed_pool.len() < 2 {
+                        engine.fixed_pool.push(fixed);
+                    }
+                    let ram_max = engine.kv.ram_max();
+                    let keep_bytes = snap.bytes();
+                    let saved_ram: usize = active.iter().filter_map(|s| s.saved_snap.as_ref()).map(KvSnap::bytes).sum();
+                    let paused_ram: usize = paused.iter().map(|p| p.kv.ram_bytes()).sum();
+                    if was_ram
+                        && ram_max > 0
+                        && (!paused.is_empty() || !pending.is_empty() || !pending_siblings.is_empty())
+                        && paused_ram + saved_ram + keep_bytes <= ram_max
+                    {
+                        p.sess.saved_snap = Some(snap);
+                    }
                 }
-                engine.cached[si] = p.tokens;
                 p.sess.si = si;
                 p.sess.tokens_since_resume = 0;
-                eprintln!("[slot {si}] 再開 (pos {}, {tier} から復元)", engine.cached[si].len());
+                eprintln!("[slot {si}] 再開 (pos {}, {tier} から復元, {:.0} ms)", engine.cached[si].len(), t_resume.elapsed().as_secs_f64() * 1e3);
                 active.push(p.sess);
             } else {
                 break;
@@ -2017,10 +2148,8 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 }
                 Phase::Decode { .. } => unreachable!(),
             };
-            let sync_draft = active.len() == 1
-                && active[pidx].siblings.is_empty()
-                && paused.is_empty()
-                && pending_siblings.is_empty()
+            let sync_draft = active[pidx].siblings.is_empty()
+                && (max_streams == 1 || (active.len() == 1 && paused.is_empty() && pending_siblings.is_empty()))
                 && engine.draft.is_some()
                 && engine.draft_owner == Some((si, done));
             let logits = {
@@ -2040,6 +2169,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 Phase::Decode { .. } => unreachable!(),
             };
             engine.cached[si].extend_from_slice(&prompt_slice);
+            engine.slot_saved[si] = false;
             if sync_draft {
                 engine.draft_owner = Some((si, end));
             } else if engine.draft_owner.is_some_and(|(o, _)| o == si) {
@@ -2174,6 +2304,8 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             }
             engine.draft_owner = Some((si, engine.gpu.stream_pos(si)));
             engine.cached[si].extend_from_slice(&chunk[..a]);
+            engine.slot_saved[si] = false;
+            decode_step += a as u64;
             let mut stopped = false;
             {
                 let sess = &mut active[0];
@@ -2236,6 +2368,8 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 active[idx].pick(&engine.tok, &logits)
             };
             engine.cached[si].push(tok);
+            engine.slot_saved[si] = false;
+            decode_step += 1;
             if engine.draft_owner.is_some_and(|(o, _)| o == si) {
                 engine.draft_owner = None;
             }
@@ -2244,8 +2378,10 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             let items: Vec<(usize, u32)> = to_step.iter().map(|&(_, si, tok)| (si, tok)).collect();
             let amax = engine.gpu.batch_step(&items);
             engine.draft_owner = None;
+            decode_step += 1;
             for (row, &(idx, si, tok)) in to_step.iter().enumerate() {
                 engine.cached[si].push(tok);
+                engine.slot_saved[si] = false;
                 let (next, next_lp) = if active[idx].greedy && !active[idx].params.logprobs {
                     (amax[row], None)
                 } else {
@@ -2341,6 +2477,59 @@ mod tests {
         // 改行のない行を上限より多く送っても、読む量は上限で止まる
         let (m, _, _) = read_sent(vec![b'a'; 2 * (MAX_HEAD + MAX_BODY)]).unwrap();
         assert_eq!(m.len(), MAX_HEAD + MAX_BODY);
+    }
+
+    #[test]
+    fn preempt_avoids_cascade_for_multi_stream() {
+        // 4 スロットに 5 リクエスト同時到着、各 1024 トークン生成、quantum=256 のシミュレーション。
+        // バケツリレーが起きなければ 256 ステップに 1 回だけ入れ替わり、t=1024 で先頭が完了するため
+        // 総退避回数はたった 3 回で理論最小の 1280 ステップで全員完走する。
+        let max_streams = 4usize;
+        let quantum = 256usize;
+        let target = 1024usize;
+        let mut active: Vec<(usize, usize, usize)> = (0..max_streams).map(|id| (id, 0usize, 0usize)).collect(); // (id, n_gen, since_resume)
+        let mut pending: VecDeque<usize> = VecDeque::from([4usize]);
+        let mut paused: VecDeque<(usize, usize, u64)> = VecDeque::new(); // (id, n_gen, paused_at)
+        let mut decode_step = 0u64;
+        let mut swaps = 0usize;
+
+        while !active.is_empty() || !pending.is_empty() || !paused.is_empty() {
+            if let Some(vidx) = pick_preempt_victim(
+                active.iter().enumerate().map(|(i, &(_, _, since))| (i, since)),
+                active.len(),
+                max_streams,
+                !pending.is_empty(),
+                paused.front().map(|p| p.2),
+                decode_step,
+                quantum,
+            ) {
+                let (id, n_gen, _) = active.remove(vidx);
+                paused.push_back((id, n_gen, decode_step));
+                swaps += 1;
+            }
+            while active.len() < max_streams {
+                if let Some(id) = pending.pop_front() {
+                    active.push((id, 0, 0));
+                } else if let Some((id, n_gen, paused_at)) = paused.pop_front() {
+                    // 空き枠での即復帰を除き、退避後は少なくとも quantum ステップ待ってから再開される
+                    assert!(decode_step - paused_at >= quantum as u64 || active.len() + 1 < max_streams);
+                    active.push((id, n_gen, 0));
+                } else {
+                    break;
+                }
+            }
+            if active.is_empty() {
+                break;
+            }
+            for s in &mut active {
+                s.1 += 1;
+                s.2 += 1;
+            }
+            decode_step += 1;
+            active.retain(|s| s.1 < target);
+        }
+        assert_eq!(swaps, 3, "余計な連鎖退避が起きている: swaps={swaps}");
+        assert_eq!(decode_step, 1280);
     }
 }
 

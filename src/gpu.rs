@@ -127,6 +127,33 @@ impl KvSnap {
     pub fn bytes(&self) -> usize {
         self.fixed.len() + self.rows.iter().map(Vec::len).sum::<usize>() + self.qsa_k.iter().map(Vec::len).sum::<usize>()
     }
+
+    /// 増分保存のベースとして、global KV (`rows`)・QSA 圧縮キー (`qsa_k`)・トークン列だけを複製する。
+    /// `fixed` は直後の `save_kv_stream` で全上書きされるため複製しない
+    pub fn clone_prefix_base(&self) -> Self {
+        Self { tokens: self.tokens.clone(), head: false, has_draft: false, fixed: Vec::new(), rows: self.rows.clone(), qsa_k: self.qsa_k.clone() }
+    }
+}
+
+/// リングバッファ (行数 `ring`、1 行 `row_bytes` バイト) に位置 0..n を `pos % ring` で書いたとき、
+/// 直近 `win` 位置 (最大 `n.min(win)` 行) が入っている VRAM の連続区間 (最大 2 つ) を追加する
+pub(crate) fn ring_regions(base: P, ring: usize, win: usize, n: usize, row_bytes: usize, out: &mut Vec<(P, usize)>) {
+    let keep = n.min(win).min(ring);
+    if keep == 0 {
+        return;
+    }
+    if keep == ring {
+        out.push((base, ring * row_bytes));
+        return;
+    }
+    let lo = n - keep;
+    let start = lo % ring;
+    let first = keep.min(ring - start);
+    out.push((base + (start * row_bytes) as u64, first * row_bytes));
+    let second = keep - first;
+    if second > 0 {
+        out.push((base, second * row_bytes));
+    }
 }
 
 /// 本体の行列。q8 なら [行ごとの f32 スケール; int8 [rows][cols]] (SQ 形式の Q8_ROW)、そうでなければ BF16
@@ -352,11 +379,12 @@ pub struct Gpu {
     small: Bufs,
     big: Bufs, // expert の枠と同じ場所
     n_streams: usize,
-    ring: usize,          // SWA 層の KV リングバッファの行数
-    prefill_chunk: usize, // prefill 1 チャンクの上限 (1 ストリーム時は TMAX、複数時は PREFILL_MULTI)
-    pos: Vec<usize>,      // ストリームごとの位置 [n_streams]
-    kv_pin: usize,        // KV を主記憶へ写すときに経由するページ固定メモリ (PIN バイト)
-    kv_bytes: usize,      // global 層の KV の 1 位置のバイト数 (K か V の片方)。bf16 なら 2048、FP8 なら 1024
+    ring: usize,               // SWA 層の KV リングバッファの行数
+    prefill_chunk: usize,      // prefill 1 チャンクの上限 (1 ストリーム時は TMAX、複数時は PREFILL_MULTI)
+    pos: Vec<usize>,           // ストリームごとの位置 [n_streams]
+    kv_pin: usize,             // KV を主記憶へ写すときに経由するページ固定メモリ (PIN バイト、前後半分をダブルバッファで使う)
+    kv_events: [CudaEvent; 2], // KV のバッチ転送でダブルバッファの完了を待つイベント
+    kv_bytes: usize,           // global 層の KV の 1 位置のバイト数 (K か V の片方)。bf16 なら 2048、FP8 なら 1024
     ctx: usize,
     // T トークン分の GPU の処理を、CPU で MoE を計算する所で区切って記録した CUDA Graph。(T, mode, stream_key) ごと
     graphs: RefCell<HashMap<(usize, u8, u8), (Vec<CudaGraph>, Vec<usize>)>>,
@@ -971,9 +999,15 @@ impl Gpu {
             let swa_slots = (0..N_SLOT).filter(|&s| !GLOBAL_LAYERS.contains(&phys(s))).count();
             let ring_multi = EXTENT + PREFILL_MULTI;
             let hist_per_stream = N_SLOT * (1024 + 1024 + D + D) * 3 * 4;
-            let per_stream = kv_gpu_bytes(n_ctx, want_bytes) + swa_slots * ring_multi * 2 * 2048 + hist_per_stream + qsa_per_stream;
             let avail = free.saturating_sub(reserved * XSLOT + qsa_fixed_bytes + VRAM_MARGIN + KV_HEADROOM);
-            let fit = (avail / per_stream).clamp(1, req_streams);
+            let fit = (2..=req_streams)
+                .rev()
+                .find(|&k| {
+                    let kb = if kv_format(n_ctx * k, false) == 1 { 1024 } else { 2048 };
+                    let per = kv_gpu_bytes(n_ctx, kb) + swa_slots * ring_multi * 2 * 2048 + hist_per_stream + qsa_per_stream;
+                    k * per <= avail
+                })
+                .unwrap_or(1);
             if fit < req_streams {
                 eprintln!("VRAM の空き ({:.2} GB) に合わせて同時ストリーム数を {req_streams} → {fit} に下げた", free as f64 / 1e9);
             }
@@ -1159,6 +1193,7 @@ impl Gpu {
             pos: vec![0; n_streams],
             // SAFETY: 確保に失敗したら止まる。解放はしない
             kv_pin: unsafe { result::malloc_host(PIN, 0) }.expect("ページ固定メモリを確保できない") as usize,
+            kv_events: [ev(), ev()],
             kv_bytes,
             ctx: n_ctx,
             graphs: RefCell::new(HashMap::new()),
@@ -1893,9 +1928,9 @@ impl Gpu {
             Some(d @ Drafter::DFlash2(_)) => (2, d.kv_regions(usize::MAX).iter().map(|r| r.1 as u64).sum()),
         };
         let qsa_fp = self.cpu.qsa.map_or(0u64, crate::qsa::QsaIndexer::fingerprint);
-        // 先頭の 2 は形式の版。SWA のリングを書いた行だけ写すようにしたので 2 にした
+        // 先頭の 3 は形式の版。SWA / 下書きのリングを注意が読む直近窓の行だけ写すようにしたので 3 にした
         for v in
-            [2, self.ring as u64, self.kv_bytes as u64, rows.len() as u64, fixed_gpu, self.sq() as u64, self.gguf() as u64, draft_kind, draft_bytes, qsa_fp]
+            [3, self.ring as u64, self.kv_bytes as u64, rows.len() as u64, fixed_gpu, self.sq() as u64, self.gguf() as u64, draft_kind, draft_bytes, qsa_fp]
         {
             mix(&mut h, &v.to_le_bytes());
         }
@@ -1910,7 +1945,7 @@ impl Gpu {
     }
 
     /// 文脈が n 位置のストリーム si の文脈を作る VRAM の場所。(位置で読む global の KV, 丸ごと写す (場所, バイト数))。
-    /// SWA のリングは位置 % ring の行に書くので、n < ring なら先頭 n 行だけ写せばよい
+    /// SWA のリングは直近 EXTENT 位置だけを読むので、n > EXTENT でも最大 EXTENT 行 (リング境界で最大 2 区間) だけ写す
     fn kv_regions_stream(&self, si: usize, d: Option<&Drafter>, n: usize) -> (Vec<P>, Vec<(P, usize)>) {
         let (mut rows, mut fixed) = (vec![], vec![]);
         for i in 0..self.slots.len() {
@@ -1920,7 +1955,8 @@ impl Gpu {
             if global {
                 rows.extend([kc, vc]);
             } else {
-                fixed.extend([(kc, self.ring.min(n) * 2048), (vc, self.ring.min(n) * 2048)]);
+                ring_regions(kc, self.ring, EXTENT, n, 2048, &mut fixed);
+                ring_regions(vc, self.ring, EXTENT, n, 2048, &mut fixed);
             }
             fixed.extend((0..4).zip([1024, 1024, D, D]).map(|(k, ch)| (self.slot_hist(i, si, k), ch * 3 * 4)));
         }
@@ -1933,60 +1969,237 @@ impl Gpu {
         (rows, fixed)
     }
 
-    fn kv_read(&self, src: P, out: &mut [u8]) {
-        for (i, c) in out.chunks_mut(PIN).enumerate() {
-            // SAFETY: kv_pin は PIN バイトある。転送が終わってから写す
-            unsafe {
-                let pin = std::slice::from_raw_parts_mut(self.kv_pin as *mut u8, c.len());
-                result::memcpy_dtoh_async(pin, src + (i * PIN) as u64, self.stream.cu_stream()).unwrap();
-                self.stream.synchronize().unwrap();
-                par_copy(pin, c.as_mut_ptr());
+    /// 複数の VRAM 領域 `(dev_ptr, host_dst, len)` をページ固定のダブルバッファ経由でまとめて読む。
+    /// # Safety
+    /// 各 `(host_dst, len)` は互いに重ならず、呼び出し中有効な書き込み可能メモリを指すこと
+    unsafe fn kv_read_batch(&self, ops: &[(P, usize, usize)]) {
+        const HALF: usize = PIN / 2;
+        let pin_base = [self.kv_pin, self.kv_pin + HALF];
+        let cu = self.stream.cu_stream();
+        let mut pend: [Vec<(usize, usize, usize)>; 2] = [Vec::new(), Vec::new()];
+        let mut used = [0usize; 2];
+        let mut inflight = [false; 2];
+        let mut cur = 0usize;
+
+        let flush_cur = |cur: &mut usize, pend: &mut [Vec<(usize, usize, usize)>; 2], used: &mut [usize; 2], inflight: &mut [bool; 2]| {
+            let b = *cur;
+            if used[b] == 0 {
+                return;
+            }
+            self.kv_events[b].record(&self.stream).unwrap();
+            inflight[b] = true;
+            // 今のバッチの DMA が走る間に、前のバッチの完了を待って CPU コピーを重ねる
+            let other = 1 - b;
+            if inflight[other] {
+                self.kv_events[other].synchronize().unwrap();
+                unsafe { copy_segments(&pend[other], used[other]) };
+                pend[other].clear();
+                used[other] = 0;
+                inflight[other] = false;
+            }
+            *cur = other;
+        };
+
+        for &(dev, dst, total_len) in ops {
+            let mut off = 0usize;
+            while off < total_len {
+                if used[cur] == HALF {
+                    flush_cur(&mut cur, &mut pend, &mut used, &mut inflight);
+                }
+                if inflight[cur] {
+                    self.kv_events[cur].synchronize().unwrap();
+                    unsafe { copy_segments(&pend[cur], used[cur]) };
+                    pend[cur].clear();
+                    used[cur] = 0;
+                    inflight[cur] = false;
+                }
+                let take = (total_len - off).min(HALF - used[cur]);
+                let paddr = pin_base[cur] + used[cur];
+                // SAFETY: paddr..paddr+take は kv_pin の範囲内で、前の利用は終わっている
+                unsafe {
+                    let pin = std::slice::from_raw_parts_mut(paddr as *mut u8, take);
+                    result::memcpy_dtoh_async(pin, dev + off as u64, cu).unwrap();
+                }
+                pend[cur].push((paddr, dst + off, take));
+                used[cur] += take;
+                off += take;
+            }
+        }
+        if used[cur] > 0 {
+            flush_cur(&mut cur, &mut pend, &mut used, &mut inflight);
+        }
+        for b in 0..2 {
+            if inflight[b] {
+                self.kv_events[b].synchronize().unwrap();
+                unsafe { copy_segments(&pend[b], used[b]) };
+                pend[b].clear();
+                used[b] = 0;
+                inflight[b] = false;
             }
         }
     }
 
-    fn kv_write(&self, dst: P, src: &[u8]) {
-        for (i, c) in src.chunks(PIN).enumerate() {
-            // SAFETY: kv_pin は PIN バイトある。前の転送が終わってから上書きする
-            unsafe {
-                par_copy(c, self.kv_pin as *mut u8);
-                let pin = std::slice::from_raw_parts(self.kv_pin as *const u8, c.len());
-                result::memcpy_htod_async(dst + (i * PIN) as u64, pin, self.stream.cu_stream()).unwrap();
+    /// 複数の主記憶領域 `(dev_ptr, host_src, len)` をページ固定のダブルバッファ経由でまとめて VRAM へ書く。
+    /// # Safety
+    /// 各 `(host_src, len)` は呼び出し中有効な読み込み可能メモリを指すこと
+    unsafe fn kv_write_batch(&self, ops: &[(P, usize, usize)]) {
+        const HALF: usize = PIN / 2;
+        let pin_base = [self.kv_pin, self.kv_pin + HALF];
+        let cu = self.stream.cu_stream();
+        let mut h2p: Vec<(usize, usize, usize)> = Vec::new();
+        let mut p2d: Vec<(P, usize, usize)> = Vec::new();
+        let mut used = 0usize;
+        let mut inflight = [false; 2];
+        let mut cur = 0usize;
+        let mut last_issued: Option<usize> = None;
+
+        let submit = |cur: &mut usize,
+                      h2p: &mut Vec<(usize, usize, usize)>,
+                      p2d: &mut Vec<(P, usize, usize)>,
+                      used: &mut usize,
+                      inflight: &mut [bool; 2],
+                      last_issued: &mut Option<usize>| {
+            if *used == 0 {
+                return;
             }
-            self.stream.synchronize().unwrap();
+            let b = *cur;
+            if inflight[b] {
+                self.kv_events[b].synchronize().unwrap();
+                inflight[b] = false;
+            }
+            unsafe { copy_segments(h2p, *used) };
+            for &(dev, paddr, len) in p2d.iter() {
+                // SAFETY: paddr..paddr+len は pin[b] の範囲内で CPU コピー済み
+                unsafe {
+                    let pin = std::slice::from_raw_parts(paddr as *const u8, len);
+                    result::memcpy_htod_async(dev, pin, cu).unwrap();
+                }
+            }
+            self.kv_events[b].record(&self.stream).unwrap();
+            inflight[b] = true;
+            *last_issued = Some(b);
+            h2p.clear();
+            p2d.clear();
+            *used = 0;
+            *cur = 1 - b;
+        };
+
+        for &(dev, src, total_len) in ops {
+            let mut off = 0usize;
+            while off < total_len {
+                if used == HALF {
+                    submit(&mut cur, &mut h2p, &mut p2d, &mut used, &mut inflight, &mut last_issued);
+                }
+                let take = (total_len - off).min(HALF - used);
+                let paddr = pin_base[cur] + used;
+                h2p.push((src + off, paddr, take));
+                p2d.push((dev + off as u64, paddr, take));
+                used += take;
+                off += take;
+            }
+        }
+        if used > 0 {
+            submit(&mut cur, &mut h2p, &mut p2d, &mut used, &mut inflight, &mut last_issued);
+        }
+        // 同一ストリーム順序なので、最後に record したイベントの完了で全 HtoD 完了が保証される
+        if let Some(last) = last_issued {
+            self.kv_events[last].synchronize().unwrap();
         }
     }
 
-    /// ストリーム si の文脈を s に写す。s.tokens が tokens の先頭なら、global の KV はその続きだけを読む
+    /// ストリーム si の文脈を s に写す。s.tokens が tokens の先頭なら、global の KV と QSA 圧縮キーはその続きだけを読む
     pub fn save_kv_stream(&self, si: usize, d: Option<&Drafter>, s: &mut KvSnap, tokens: &[u32]) {
         assert_eq!(tokens.len(), self.pos[si]);
         let (rows, fixed) = self.kv_regions_stream(si, d, self.pos[si]);
-        let from = s.tokens.len() * self.kv_bytes;
+        let can_inc = !s.tokens.is_empty()
+            && tokens.starts_with(&s.tokens)
+            && s.rows.len() == rows.len()
+            && s.rows.iter().all(|v| v.len() >= s.tokens.len() * self.kv_bytes)
+            && match &self.qsa {
+                Some(q) => s.qsa_k.len() == q.layers.len() && s.qsa_k.iter().all(|v| v.len() >= (s.tokens.len() / 4) * 256),
+                None => true,
+            };
+        let prefix_len = if can_inc { s.tokens.len() } else { 0 };
+        let from = prefix_len * self.kv_bytes;
+        let to = self.pos[si] * self.kv_bytes;
+        let fixed_total: usize = fixed.iter().map(|f| f.1).sum();
+
+        // 事前に必要な容量をすべて確保してからポインタを集める (再確保でポインタが無効にならないように)
         s.rows.resize_with(rows.len(), Vec::new);
-        for (v, &p) in s.rows.iter_mut().zip(&rows) {
-            v.resize(self.pos[si] * self.kv_bytes, 0);
-            self.kv_read(p + from as u64, &mut v[from..]);
+        for v in &mut s.rows {
+            if prefix_len == 0 {
+                v.clear();
+            } else {
+                v.truncate(from);
+            }
+            if to > v.len() {
+                if v.capacity() < to {
+                    v.reserve_exact(to - v.len());
+                }
+                // SAFETY: 直下の kv_read_batch が [from..to] の全バイトを上書きする
+                unsafe { v.set_len(to) };
+            }
         }
-        s.fixed.resize(fixed.iter().map(|f| f.1).sum(), 0);
-        let mut at = 0;
-        for &(p, n) in &fixed {
-            self.kv_read(p, &mut s.fixed[at..at + n]);
-            at += n;
+        s.fixed.clear();
+        if fixed_total > 0 {
+            if s.fixed.capacity() < fixed_total {
+                s.fixed.reserve_exact(fixed_total);
+            }
+            // SAFETY: 直下の kv_read_batch が [0..fixed_total] の全バイトを上書きする
+            unsafe { s.fixed.set_len(fixed_total) };
         }
+        let mut qsa_range = None;
         if let Some(q) = &self.qsa {
-            let from_blk = s.tokens.len() / 4;
+            let from_blk = prefix_len / 4;
             let to_blk = self.pos[si] / 4;
+            let from_b = from_blk * 256;
+            let to_b = to_blk * 256;
             s.qsa_k.resize_with(q.layers.len(), Vec::new);
-            for (v, l) in s.qsa_k.iter_mut().zip(&q.layers) {
-                v.resize(to_blk * 256, 0);
-                if to_blk > from_blk {
-                    let base = l.k_comp + (si * q.max_blocks * 256) as u64;
-                    self.kv_read(base + (from_blk * 256) as u64, &mut v[from_blk * 256..to_blk * 256]);
+            for v in &mut s.qsa_k {
+                if prefix_len == 0 {
+                    v.clear();
+                } else {
+                    v.truncate(from_b);
+                }
+                if to_b > v.len() {
+                    if v.capacity() < to_b {
+                        v.reserve_exact(to_b - v.len());
+                    }
+                    // SAFETY: 直下の kv_read_batch が [from_b..to_b] の全バイトを上書きする
+                    unsafe { v.set_len(to_b) };
                 }
             }
+            qsa_range = Some((from_blk, to_blk));
         } else {
             s.qsa_k.clear();
         }
+
+        let mut ops: Vec<(P, usize, usize)> = Vec::with_capacity(rows.len() + fixed.len() + s.qsa_k.len());
+        if to > from {
+            for (v, &p) in s.rows.iter_mut().zip(&rows) {
+                ops.push((p + from as u64, unsafe { v.as_mut_ptr().add(from) } as usize, to - from));
+            }
+        }
+        let mut at = 0usize;
+        for &(p, n) in &fixed {
+            if n > 0 {
+                ops.push((p, unsafe { s.fixed.as_mut_ptr().add(at) } as usize, n));
+                at += n;
+            }
+        }
+        if let (Some(q), Some((from_blk, to_blk))) = (&self.qsa, qsa_range)
+            && to_blk > from_blk
+        {
+            let from_b = from_blk * 256;
+            let len_b = (to_blk - from_blk) * 256;
+            for (v, l) in s.qsa_k.iter_mut().zip(&q.layers) {
+                let base = l.k_comp + (si * q.max_blocks * 256) as u64;
+                ops.push((base + from_b as u64, unsafe { v.as_mut_ptr().add(from_b) } as usize, len_b));
+            }
+        }
+        // SAFETY: ops の各書き込み先は s.rows / s.fixed / s.qsa_k の重ならない確保済み領域
+        unsafe { self.kv_read_batch(&ops) };
+
         s.has_draft = d.is_some();
         s.tokens.clear();
         s.tokens.extend_from_slice(tokens);
@@ -2001,24 +2214,35 @@ impl Gpu {
     pub fn load_kv_stream(&mut self, si: usize, d: Option<&mut Drafter>, s: &KvSnap, keep: usize) -> bool {
         let restore_draft = s.has_draft && d.is_some();
         let (rows, fixed) = self.kv_regions_stream(si, if restore_draft { d.as_deref() } else { None }, s.tokens.len());
+        let mut ops: Vec<(P, usize, usize)> = Vec::with_capacity(rows.len() + fixed.len() + s.qsa_k.len());
+        let keep_b = keep * self.kv_bytes;
         for (v, &p) in s.rows.iter().zip(&rows) {
-            self.kv_write(p + (keep * self.kv_bytes) as u64, &v[keep * self.kv_bytes..]);
+            if v.len() > keep_b {
+                ops.push((p + keep_b as u64, v[keep_b..].as_ptr() as usize, v.len() - keep_b));
+            }
         }
-        let mut at = 0;
+        let mut at = 0usize;
         for &(p, n) in &fixed {
-            self.kv_write(p, &s.fixed[at..at + n]);
-            at += n;
+            if n > 0 {
+                ops.push((p, s.fixed[at..at + n].as_ptr() as usize, n));
+                at += n;
+            }
         }
+        assert!(at <= s.fixed.len());
         if let Some(q) = &self.qsa {
             let keep_blk = keep / 4;
             let to_blk = s.tokens.len() / 4;
-            for (v, l) in s.qsa_k.iter().zip(&q.layers) {
-                if to_blk > keep_blk {
+            if to_blk > keep_blk {
+                let keep_qb = keep_blk * 256;
+                let len_qb = (to_blk - keep_blk) * 256;
+                for (v, l) in s.qsa_k.iter().zip(&q.layers) {
                     let base = l.k_comp + (si * q.max_blocks * 256) as u64;
-                    self.kv_write(base + (keep_blk * 256) as u64, &v[keep_blk * 256..to_blk * 256]);
+                    ops.push((base + keep_qb as u64, v[keep_qb..keep_qb + len_qb].as_ptr() as usize, len_qb));
                 }
             }
         }
+        // SAFETY: ops の各読み込み元は s の有効な領域
+        unsafe { self.kv_write_batch(&ops) };
         self.pos[si] = s.tokens.len();
         if restore_draft && let Some(d) = d {
             d.set_ctx_end(self.pos[si]);
@@ -3323,24 +3547,63 @@ fn pin(src: &[u8]) -> &'static [u8] {
     }
 }
 
-/// 重みを全コアで写す。mmap のページフォルトも各スレッドに分かれる
+/// 複数の `(src_addr, dst_addr, len)` をまとめてコピーする。合計が大きいときは常駐スレッドプールで並列化する。
+///
+/// # Safety
+/// 各 `(src_addr, len)` は読み込み可能、各 `(dst_addr, len)` は書き込み可能で互いに重ならないこと
+unsafe fn copy_segments(segs: &[(usize, usize, usize)], total: usize) {
+    if total < (4 << 20) || crate::pool::workers() <= 1 {
+        for &(src, dst, len) in segs {
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+        return;
+    }
+    const TARGET: usize = 2 << 20;
+    let mut flat: Vec<(usize, usize, usize)> = Vec::with_capacity(segs.len() + total / TARGET);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut r_start = 0usize;
+    let mut r_bytes = 0usize;
+    for &(src, dst, len) in segs {
+        if len > TARGET {
+            if r_start < flat.len() {
+                ranges.push((r_start, flat.len()));
+                r_bytes = 0;
+            }
+            let mut off = 0usize;
+            while off < len {
+                let k = TARGET.min(len - off);
+                flat.push((src + off, dst + off, k));
+                ranges.push((flat.len() - 1, flat.len()));
+                off += k;
+            }
+            r_start = flat.len();
+        } else {
+            if r_bytes + len > TARGET && r_start < flat.len() {
+                ranges.push((r_start, flat.len()));
+                r_start = flat.len();
+                r_bytes = 0;
+            }
+            flat.push((src, dst, len));
+            r_bytes += len;
+        }
+    }
+    if r_start < flat.len() {
+        ranges.push((r_start, flat.len()));
+    }
+    crate::pool::run(ranges.len(), &|ti| {
+        let (a, b) = ranges[ti];
+        for &(src, dst, len) in &flat[a..b] {
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+    });
+}
+
+/// 重みを常駐スレッドプールで写す。mmap のページフォルトも各ワーカーに分かれる
 ///
 /// # Safety
 /// dst は src.len() バイト書き込めて、src と重ならない
 unsafe fn par_copy(src: &[u8], dst: *mut u8) {
-    if src.len() < 1 << 20 {
-        // SAFETY: 呼び出し側の約束どおり
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
-        return;
-    }
-    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let (size, dst) = (src.len().div_ceil(n), dst as usize);
-    std::thread::scope(|s| {
-        for (i, c) in src.chunks(size).enumerate() {
-            // SAFETY: 各スレッドは dst の重ならない範囲に書く
-            s.spawn(move || unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (dst + i * size) as *mut u8, c.len()) });
-        }
-    });
+    unsafe { copy_segments(&[(src.as_ptr() as usize, dst as usize, src.len())], src.len()) };
 }
 
 mod dflash2;
@@ -3463,6 +3726,57 @@ mod tests {
         assert!(!need_host_kv(16384, false, 0, bytes, reserved));
         // bf16 は FP8 の2倍の KV を要する
         assert!(need_host_kv(16384, true, need, 2048, reserved));
+    }
+
+    #[test]
+    fn ring_regions_covers_recent_window() {
+        let row = 8usize;
+        for (ring, win) in [(1536usize, 1024usize), (2560, 1024), (2048, 2048), (2048, 1025)] {
+            for n in [0usize, 1, 40, 1024, 1025, 1200, 1536, 1800, 2048, 2560, 4000] {
+                let mut src = vec![0u8; ring * row];
+                for pos in 0..n {
+                    let r = pos % ring;
+                    src[r * row..(r + 1) * row].copy_from_slice(&(pos as u64).to_le_bytes());
+                }
+                let mut regs = Vec::new();
+                ring_regions(0, ring, win, n, row, &mut regs);
+                let total: usize = regs.iter().map(|r| r.1).sum();
+                assert_eq!(total, n.min(win).min(ring) * row, "ring={ring} win={win} n={n}");
+                assert!(regs.len() <= 2);
+                if n.min(win).min(ring) == ring {
+                    assert_eq!(regs.len(), 1);
+                }
+                // 保存したバイト列を別バッファへ復元し、直近 win 位置がすべて一致することを確かめる
+                let mut saved = Vec::with_capacity(total);
+                for &(off, len) in &regs {
+                    saved.extend_from_slice(&src[off as usize..off as usize + len]);
+                }
+                let mut dst = vec![0xffu8; ring * row];
+                let mut at = 0;
+                for &(off, len) in &regs {
+                    dst[off as usize..off as usize + len].copy_from_slice(&saved[at..at + len]);
+                    at += len;
+                }
+                let keep = n.min(win).min(ring);
+                for pos in n - keep..n {
+                    let r = pos % ring;
+                    let got = u64::from_le_bytes(dst[r * row..(r + 1) * row].try_into().unwrap());
+                    assert_eq!(got, pos as u64, "ring={ring} win={win} n={n} pos={pos}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_segments_handles_small_and_large_batches() {
+        // 小さい区間・2MB超の区間を混ぜて 6MB 以上コピーし、全バイト一致を確かめる
+        let sizes = [12_288usize, 27_648, 2_097_152, 5_000_000, 333];
+        let src: Vec<Vec<u8>> = sizes.iter().enumerate().map(|(k, &n)| (0..n).map(|i| ((i * 31 + k * 17) & 0xff) as u8).collect()).collect();
+        let mut dst: Vec<Vec<u8>> = sizes.iter().map(|&n| vec![0u8; n]).collect();
+        let segs: Vec<(usize, usize, usize)> = src.iter().zip(dst.iter_mut()).map(|(s, d)| (s.as_ptr() as usize, d.as_mut_ptr() as usize, s.len())).collect();
+        let total: usize = sizes.iter().sum();
+        unsafe { copy_segments(&segs, total) };
+        assert_eq!(src, dst);
     }
 
     /// カーネルが NVRTC でコンパイルでき、KERNELS の名前がどれも gpu.cu にある (GPU がなくても確かめられる)

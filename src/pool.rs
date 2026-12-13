@@ -70,6 +70,11 @@ fn worker() {
     }
 }
 
+/// スレッドプールのワーカー数 (呼び出し元スレッドを含む)
+pub fn workers() -> usize {
+    *WORKERS
+}
+
 /// f(0), f(1), ..., f(n-1) を全スレッドで分けて実行する。呼び出し元のスレッドも働く。
 /// 入れ子にして呼んではいけない。
 pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
