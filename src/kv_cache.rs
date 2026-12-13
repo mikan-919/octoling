@@ -253,21 +253,53 @@ impl KvStore {
         self.ram_max > 0 || self.disk_dir.is_some()
     }
 
+    pub fn ram_max(&self) -> usize {
+        self.ram_max
+    }
+
+    pub fn ram_used(&self) -> usize {
+        self.ram.iter().map(|s| s.bytes()).sum()
+    }
+
     /// 完全に同じトークン列が RAM / 書き込み中 / SSD のいずれかにあるか
     pub fn has_exact(&mut self, tokens: &[u32]) -> bool {
         self.poll();
         self.ram.iter().any(|s| s.tokens == tokens) || self.in_flight.iter().any(|f| f.snap.tokens == tokens) || self.disk.iter().any(|d| d.tokens == tokens)
     }
 
-    /// 増分保存のベースになるスナップショットを RAM から取り出す (head なら複製、そうでなければ置き換え用に移動)
+    /// 完全に同じトークン列が十分な属性 (`head`, `draft`) 付きで既にキャッシュにあるか。
+    /// `need_head` で既存の RAM エントリが単独所有なら `head` フラグを昇格させて再保存を避ける
+    pub fn has_exact_for(&mut self, tokens: &[u32], need_head: bool, need_draft: bool) -> bool {
+        self.poll();
+        if let Some(i) = self.ram.iter().position(|s| s.tokens == tokens) {
+            if need_draft && !self.ram[i].has_draft {
+                return false;
+            }
+            if need_head && !self.ram[i].head {
+                if let Some(s) = Arc::get_mut(&mut self.ram[i]) {
+                    s.head = true;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if !need_head && !need_draft {
+            return self.in_flight.iter().any(|f| f.snap.tokens == tokens) || self.disk.iter().any(|d| d.tokens == tokens);
+        }
+        false
+    }
+
+    /// 増分保存のベースになるスナップショットを RAM から取り出す。
+    /// `head` のときと共有中は `fixed` を複製せず `rows` / `qsa_k` だけを複製する
     pub fn take_base(&mut self, tokens: &[u32]) -> KvSnap {
         self.poll();
         let base = (0..self.ram.len()).filter(|&i| tokens.starts_with(&self.ram[i].tokens)).max_by_key(|&i| self.ram[i].tokens.len());
         match base {
-            Some(i) if self.ram[i].head => (*self.ram[i]).clone(),
+            Some(i) if self.ram[i].head => self.ram[i].clone_prefix_base(),
             Some(i) => {
                 let arc = self.ram.remove(i);
-                Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())
+                Arc::try_unwrap(arc).unwrap_or_else(|a| a.clone_prefix_base())
             }
             None => KvSnap::default(),
         }
@@ -377,7 +409,17 @@ impl KvStore {
     pub fn offload_paused(&mut self, snap: KvSnap, paused_ram_bytes: usize) -> PausedKv {
         self.poll();
         let bytes = snap.bytes();
-        // RAM 予算に余裕がないときは SSD へ退避する (プレフィックスキャッシュを削っても収まらなければ SSD)
+        // まず古いプレフィックスキャッシュを削って paused 用の RAM 枠を空ける
+        if self.ram_max > 0 {
+            let mut prefix_bytes: usize = self.ram.iter().map(|s| s.bytes()).sum();
+            while prefix_bytes + paused_ram_bytes + bytes > self.ram_max && !self.ram.is_empty() {
+                if let Some(evicted) = self.ram.pop() {
+                    prefix_bytes = prefix_bytes.saturating_sub(evicted.bytes());
+                    self.spill_to_disk(evicted);
+                }
+            }
+        }
+        // それでも RAM 予算に収まらなければ SSD へ退避する
         if let Some(dir) = &self.disk_dir
             && self.ram_max > 0
             && paused_ram_bytes + bytes > self.ram_max
@@ -707,6 +749,43 @@ mod tests {
         assert_eq!(got.fixed, snap.fixed);
         assert_eq!(got.rows, snap.rows);
         assert_eq!(got.qsa_k, snap.qsa_k);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn take_base_head_skips_fixed_and_has_exact_for_promotes() {
+        let mut store = KvStore::new(1, 1024 * 1024, None, 0);
+        let s = dummy_snap((1..=32).collect(), 4096, 64, false, false);
+        store.put(s.clone());
+        // 通常エントリを head 要件で問い合わせると head に昇格し、再保存不要になる
+        assert!(store.has_exact_for(&s.tokens, true, false));
+        assert!(!store.has_exact_for(&s.tokens, false, true));
+        // head の take_base は rows を引き継ぎつつ fixed を複製しない
+        let mut query = s.tokens.clone();
+        query.push(999);
+        let base = store.take_base(&query);
+        assert_eq!(base.tokens, s.tokens);
+        assert_eq!(base.rows, s.rows);
+        assert!(base.fixed.is_empty());
+        assert!(store.has_exact(&s.tokens), "head エントリは RAM に残る");
+    }
+
+    #[test]
+    fn offload_paused_trims_prefix_cache_before_ssd() {
+        let dir = temp_dir("trim_prefix");
+        let sig = 0x1234_5678;
+        let s1 = dummy_snap((1..=80).collect(), 1024, 64, false, false);
+        let s2 = dummy_snap((100..=180).collect(), 1024, 64, false, false);
+        let sz = s1.bytes();
+        // RAM 上限をちょうど 1 件分にしてプレフィックスキャッシュを 1 件入れる
+        let mut store = KvStore::new(sig, sz, Some(dir.clone()), 16 * 1024 * 1024);
+        store.put(s1);
+        assert_eq!(store.ram.len(), 1);
+        // paused を 1 件退避すると、プレフィックスキャッシュを削って RAM に収まる (SSD へ落とさない)
+        let p = store.offload_paused(s2, 0);
+        assert!(matches!(p, PausedKv::Ram(_)));
+        assert!(store.ram.is_empty());
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 }

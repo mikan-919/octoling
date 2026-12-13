@@ -239,9 +239,13 @@ impl DSpark {
         (self.cal, self.sent) = ((1.0, 1.0), None);
     }
 
-    /// 文脈が n 位置のとき、退避と復元で写す場所 (場所, バイト数)。リングの行 (位置 % ring) のうち書いたものだけ
+    /// 文脈が n 位置のとき、退避と復元で写す場所 (場所, バイト数)。リングのうち注意が読む直近 win 行だけ
     pub(super) fn kv_regions(&self, n: usize) -> Vec<(P, usize)> {
-        let mut v: Vec<_> = self.layers.iter().flat_map(|l| [(l.kc, l.ring.min(n) * 2048), (l.vc, l.ring.min(n) * 2048)]).collect();
+        let mut v = Vec::with_capacity(self.layers.len() * 4 + 1);
+        for l in &self.layers {
+            ring_regions(l.kc, l.ring, l.win, n, 2048, &mut v);
+            ring_regions(l.vc, l.ring, l.win, n, 2048, &mut v);
+        }
         v.push((self.anchor, 4 * D * 4));
         v
     }
