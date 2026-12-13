@@ -1,6 +1,6 @@
 [package]
 name = "octoling"
-version = "0.3.2"
+version = "0.4.0"
 license = "MIT"
 edition = "2024"
 description = "Inference engine for Thinking Machines Lab's Inkling-2 Mini on a single NVIDIA GPU"
