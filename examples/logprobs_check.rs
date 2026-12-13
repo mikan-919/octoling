@@ -15,7 +15,20 @@ fn run_once(dir: &Path, prompt: &[u32], max_tokens: usize, top_logprobs: usize, 
     let ctx = std::env::var("OCTO_CTX").ok().and_then(|s| s.parse().ok()).unwrap_or(VRAM_CTX);
     let gpu = Gpu::new(Model::open(dir), ctx);
     let mut engine = Engine::new(gpu, dir);
-    let p = Params { max_tokens, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 42, first_tokens: None, stop: Vec::new(), logprobs: true, top_logprobs };
+    let p = Params {
+        max_tokens,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 42,
+        first_tokens: None,
+        stop: Vec::new(),
+        logprobs: true,
+        top_logprobs,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        logit_bias: Vec::new(),
+    };
     let mut out = Vec::new();
     engine
         .generate_with_logprobs(prompt, &p, |_, lps| {

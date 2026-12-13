@@ -41,6 +41,22 @@ pub struct Params {
     pub logprobs: bool,
     /// 各トークン位置で返す上位候補の数 (0〜20)
     pub top_logprobs: usize,
+    /// 既に出現した生成トークンへの一律ペナルティ (-2.0〜2.0)
+    pub presence_penalty: f32,
+    /// 既に出現した生成トークンへの出現回数比例ペナルティ (-2.0〜2.0)
+    pub frequency_penalty: f32,
+    /// 特定トークン ID のロジットに加算するバイアス (-100.0〜100.0、ID 昇順)
+    pub logit_bias: Vec<(u32, f32)>,
+}
+
+impl Params {
+    pub fn has_penalties(&self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+    }
+
+    pub fn has_logit_mods(&self) -> bool {
+        self.has_penalties() || !self.logit_bias.is_empty()
+    }
 }
 
 /// 1 トークン候補の文字列・UTF-8 バイト列・対数確率
@@ -204,6 +220,69 @@ fn parse_logprobs(v_lp: &Value, v_top: &Value) -> Result<(bool, usize), String> 
         _ => return Err(format!("top_logprobs は 0〜{MAX_TOP_LOGPROBS} の整数")),
     };
     Ok((logprobs, top_logprobs))
+}
+
+const MAX_PENALTY: f64 = 2.0;
+const MAX_LOGIT_BIAS: f64 = 100.0;
+
+/// presence_penalty / frequency_penalty の指定を読む (-2.0〜2.0、既定 0.0)
+fn parse_penalty(v: &Value, name: &str) -> Result<f32, String> {
+    match v {
+        Value::Null => Ok(0.0),
+        Value::Number(num) => match num.as_f64() {
+            Some(x) if x.is_finite() && (-MAX_PENALTY..=MAX_PENALTY).contains(&x) => Ok(x as f32),
+            _ => Err(format!("{name} は -{MAX_PENALTY:.1}〜{MAX_PENALTY:.1} の数")),
+        },
+        _ => Err(format!("{name} は -{MAX_PENALTY:.1}〜{MAX_PENALTY:.1} の数")),
+    }
+}
+
+/// logit_bias の指定を読む (`{"<token_id>": -100.0..=100.0}`、ID は 0..VOCAB)
+fn parse_logit_bias(v: &Value) -> Result<Vec<(u32, f32)>, String> {
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, val) in map {
+                let id: u32 = k.parse().map_err(|_| format!("logit_bias のトークン ID {k} は 0〜{} の整数", crate::model::VOCAB - 1))?;
+                if (id as usize) >= crate::model::VOCAB {
+                    return Err(format!("logit_bias のトークン ID {id} が語彙数 {} を超えている", crate::model::VOCAB));
+                }
+                let bias = val
+                    .as_f64()
+                    .filter(|x| x.is_finite() && (-MAX_LOGIT_BIAS..=MAX_LOGIT_BIAS).contains(x))
+                    .ok_or_else(|| format!("logit_bias[{k}] は -{MAX_LOGIT_BIAS:.1}〜{MAX_LOGIT_BIAS:.1} の数"))? as f32;
+                if bias != 0.0 {
+                    out.push((id, bias));
+                }
+            }
+            out.sort_unstable_by_key(|&(id, _)| id);
+            Ok(out)
+        }
+        _ => Err("logit_bias はオブジェクト".into()),
+    }
+}
+
+/// 生成済みトークン出現回数に応じた反復ペナルティと logit_bias を有限ロジットに適用する。
+/// `mask_logits` 等で `-inf` にマスクされたトークンは変更しない
+fn apply_logit_mods(logits: &mut [f32], p: &Params, counts: &HashMap<u32, u32>) {
+    if p.has_penalties() {
+        for (&id, &cnt) in counts {
+            if cnt > 0
+                && let Some(l) = logits.get_mut(id as usize)
+                && l.is_finite()
+            {
+                *l -= (cnt as f32) * p.frequency_penalty + p.presence_penalty;
+            }
+        }
+    }
+    for &(id, bias) in &p.logit_bias {
+        if let Some(l) = logits.get_mut(id as usize)
+            && l.is_finite()
+        {
+            *l += bias;
+        }
+    }
 }
 
 /// GPT-2 ByteLevel BPE の文字 → 元バイト逆引き表
@@ -565,6 +644,11 @@ impl Engine {
         if let Some(allowed) = &p.first_tokens {
             mask_logits(&mut logits, allowed);
         }
+        let mut gen_counts: HashMap<u32, u32> = HashMap::new();
+        let has_mods = p.has_logit_mods();
+        if has_mods {
+            apply_logit_mods(&mut logits, p, &gen_counts);
+        }
         let t_prefill = t0.elapsed().as_secs_f64();
         self.cached[0] = prompt.to_vec();
         self.slot_saved[0] = false;
@@ -613,10 +697,16 @@ impl Engine {
                 let mut a = 0;
                 next = loop {
                     a += 1;
-                    let (pick, pick_lp) = if !greedy || p.logprobs {
+                    if p.has_penalties() && chunk[a - 1] != self.sp.end_sampling {
+                        *gen_counts.entry(chunk[a - 1]).or_insert(0) += 1;
+                    }
+                    let (pick, pick_lp) = if !greedy || p.logprobs || has_mods {
                         // verify_logits は GPU バッファに in-place で softcap を掛けるので、行ごとに 1 回だけ読む
-                        let l = self.gpu.verify_logits(a - 1);
-                        let id = if greedy { amax[a - 1] } else { sample(&l, p, &mut rng) };
+                        let mut l = self.gpu.verify_logits(a - 1);
+                        if has_mods {
+                            apply_logit_mods(&mut l, p, &gen_counts);
+                        }
+                        let id = if greedy { if has_mods { argmax(&l) } else { amax[a - 1] } } else { sample(&l, p, &mut rng) };
                         let lp = p.logprobs.then(|| compute_token_logprob(Some(&self.tok), &l, id, p.top_logprobs));
                         (id, lp)
                     } else {
@@ -653,7 +743,7 @@ impl Engine {
                 }
             }
         } else {
-            // 貪欲法で logprobs 不要なら、次のトークンは GPU が logits から選ぶ
+            // 貪欲法で logprobs / ペナルティ / logit_bias 不要なら、次のトークンは GPU が logits から選ぶ
             let mut cur = Some(pick_with_logprob(&self.tok, &logits, p, greedy, &mut rng));
             loop {
                 if n == p.max_tokens || self.gpu.stream_pos(0) >= max_ctx {
@@ -664,10 +754,16 @@ impl Engine {
                 if t == self.sp.end_sampling || !self.emit(t, lp, &mut out, &mut on) {
                     break "stop";
                 }
-                cur = if greedy && !p.logprobs {
+                if p.has_penalties() {
+                    *gen_counts.entry(t).or_insert(0) += 1;
+                }
+                cur = if greedy && !p.logprobs && !has_mods {
                     Some((self.gpu.forward_greedy_stream(0, t), None))
                 } else {
                     logits = self.gpu.forward_stream(0, t);
+                    if has_mods {
+                        apply_logit_mods(&mut logits, p, &gen_counts);
+                    }
                     Some(pick_with_logprob(&self.tok, &logits, p, greedy, &mut rng))
                 };
                 self.cached[0].push(t);
@@ -1168,6 +1264,9 @@ fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String>
     let response_format = parse_response_format(&req["response_format"])?;
     let n = parse_n(&req["n"])?;
     let (logprobs, top_logprobs) = parse_logprobs(&req["logprobs"], &req["top_logprobs"])?;
+    let presence_penalty = parse_penalty(&req["presence_penalty"], "presence_penalty")?;
+    let frequency_penalty = parse_penalty(&req["frequency_penalty"], "frequency_penalty")?;
+    let logit_bias = parse_logit_bias(&req["logit_bias"])?;
     let choice = parse_tool_choice(&req["tool_choice"])?;
     let mut tools = req["tools"].as_array().cloned().unwrap_or_default();
     match &choice {
@@ -1216,6 +1315,9 @@ fn parse_chat_request(engine: &Engine, req: &Value) -> Result<ParsedReq, String>
         stop,
         logprobs,
         top_logprobs,
+        presence_penalty,
+        frequency_penalty,
+        logit_bias,
     };
     let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let id = format!("chatcmpl-{created}{:x}", seed & 0xffffff);
@@ -1750,6 +1852,8 @@ struct Session {
     greedy: bool,
     n_gen: usize,
     tokens_since_resume: usize,
+    /// GPU KV (`engine.cached[si][n_prompt..]`) に確定済みの生成トークンの出現回数 (`Phase::Decode::next` は未加算)
+    gen_counts: HashMap<u32, u32>,
     /// 前回退避したスナップショットの global KV / QSA 増分ベース (`fixed` は空)
     saved_snap: Option<KvSnap>,
     phase: Phase,
@@ -1773,8 +1877,21 @@ impl Session {
         }
     }
 
+    fn record_token(&mut self, tok: u32) {
+        if self.params.has_penalties() {
+            *self.gen_counts.entry(tok).or_insert(0) += 1;
+        }
+    }
+
     fn pick(&mut self, tok: &Tokenizer, logits: &[f32]) -> (u32, Option<TokenLogprob>) {
         pick_with_logprob(tok, logits, &self.params, self.greedy, &mut self.rng)
+    }
+
+    fn pick_modified(&mut self, tok: &Tokenizer, logits: &mut [f32]) -> (u32, Option<TokenLogprob>) {
+        if self.params.has_logit_mods() {
+            apply_logit_mods(logits, &self.params, &self.gen_counts);
+        }
+        self.pick(tok, logits)
     }
 
     fn sample(&mut self, logits: &[f32]) -> u32 {
@@ -1895,6 +2012,7 @@ fn activate_sibling(engine: &mut Engine, active: &mut Vec<Session>, sib: ReadySi
         greedy,
         n_gen: 0,
         tokens_since_resume: 0,
+        gen_counts: HashMap::new(),
         saved_snap: None,
         phase: Phase::Decode { next, next_lp, t0: Instant::now(), steps: 0, t_draft: 0.0, t_verify: 0.0 },
         siblings: Vec::new(),
@@ -2064,6 +2182,7 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                     greedy,
                     n_gen: 0,
                     tokens_since_resume: 0,
+                    gen_counts: HashMap::new(),
                     saved_snap: None,
                     phase: Phase::Prefill { prompt: parsed.prompt, head, head_saved: head <= reused, t0: Instant::now() },
                     siblings,
@@ -2187,6 +2306,10 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 if let Some(allowed) = &active[pidx].params.first_tokens {
                     mask_logits(&mut logits, allowed);
                 }
+                debug_assert!(active[pidx].gen_counts.is_empty());
+                if active[pidx].params.has_logit_mods() {
+                    apply_logit_mods(&mut logits, &active[pidx].params, &active[pidx].gen_counts);
+                }
                 let t_prefill = match &active[pidx].phase {
                     Phase::Prefill { t0, .. } => t0.elapsed().as_secs_f64(),
                     Phase::Decode { .. } => 0.0,
@@ -2255,14 +2378,14 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
                 finalize_session(engine, sess, reason);
                 continue;
             }
-            let (next, first_lp, room, greedy, want_lp, top_lp) = {
+            let (next, first_lp, room, greedy, want_lp, top_lp, has_mods) = {
                 let sess = &mut active[0];
                 let (next, first_lp) = match &mut sess.phase {
                     Phase::Decode { next, next_lp, .. } => (*next, next_lp.take()),
                     Phase::Prefill { .. } => unreachable!(),
                 };
                 let room = (sess.params.max_tokens - sess.n_gen).min(max_ctx - pos).min(SPEC_T);
-                (next, first_lp, room, sess.greedy, sess.params.logprobs, sess.params.top_logprobs)
+                (next, first_lp, room, sess.greedy, sess.params.logprobs, sess.params.top_logprobs, sess.params.has_logit_mods())
             };
             let mut chunk = vec![next];
             let mut chunk_lps: Vec<Option<TokenLogprob>> = Vec::with_capacity(SPEC_T);
@@ -2280,10 +2403,16 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             let mut a = 0;
             let (pick_next, pick_next_lp) = loop {
                 a += 1;
-                let (pick, pick_lp) = if !greedy || want_lp {
+                if chunk[a - 1] != engine.sp.end_sampling {
+                    active[0].record_token(chunk[a - 1]);
+                }
+                let (pick, pick_lp) = if !greedy || want_lp || has_mods {
                     // verify_logits は GPU 上で softcap を in-place 適用するので 1 行につき 1 回だけ呼ぶ
-                    let l = engine.gpu.verify_logits(a - 1);
-                    let id = if greedy { amax[a - 1] } else { active[0].sample(&l) };
+                    let mut l = engine.gpu.verify_logits(a - 1);
+                    if has_mods {
+                        apply_logit_mods(&mut l, &active[0].params, &active[0].gen_counts);
+                    }
+                    let id = if greedy { if has_mods { argmax(&l) } else { amax[a - 1] } } else { active[0].sample(&l) };
                     let lp = want_lp.then(|| compute_token_logprob(Some(&engine.tok), &l, id, top_lp));
                     (id, lp)
                 } else {
@@ -2361,11 +2490,13 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
 
         if to_step.len() == 1 {
             let (idx, si, tok) = to_step[0];
-            let (next, next_lp) = if active[idx].greedy && !active[idx].params.logprobs {
+            active[idx].record_token(tok);
+            let has_mods = active[idx].params.has_logit_mods();
+            let (next, next_lp) = if active[idx].greedy && !active[idx].params.logprobs && !has_mods {
                 (engine.gpu.forward_greedy_stream(si, tok), None)
             } else {
-                let logits = engine.gpu.forward_stream(si, tok);
-                active[idx].pick(&engine.tok, &logits)
+                let mut logits = engine.gpu.forward_stream(si, tok);
+                active[idx].pick_modified(&engine.tok, &mut logits)
             };
             engine.cached[si].push(tok);
             engine.slot_saved[si] = false;
@@ -2382,11 +2513,16 @@ fn serve_loop(engine: &mut Engine, rx: mpsc::Receiver<(TcpStream, Value)>) {
             for (row, &(idx, si, tok)) in to_step.iter().enumerate() {
                 engine.cached[si].push(tok);
                 engine.slot_saved[si] = false;
-                let (next, next_lp) = if active[idx].greedy && !active[idx].params.logprobs {
+                active[idx].record_token(tok);
+                let has_mods = active[idx].params.has_logit_mods();
+                let (next, next_lp) = if active[idx].greedy && !active[idx].params.logprobs && !has_mods {
                     (amax[row], None)
                 } else {
-                    let logits = engine.gpu.verify_logits(row);
-                    let id = if active[idx].greedy { amax[row] } else { active[idx].sample(&logits) };
+                    let mut logits = engine.gpu.verify_logits(row);
+                    if has_mods {
+                        apply_logit_mods(&mut logits, &active[idx].params, &active[idx].gen_counts);
+                    }
+                    let id = if active[idx].greedy { if has_mods { argmax(&logits) } else { amax[row] } } else { active[idx].sample(&logits) };
                     let lp = active[idx].params.logprobs.then(|| compute_token_logprob(Some(&engine.tok), &logits, id, active[idx].params.top_logprobs));
                     (id, lp)
                 };
@@ -2878,5 +3014,60 @@ mod logprobs_tests {
         let mut raw = String::new();
         c.read_to_string(&mut raw).unwrap();
         assert!(raw.contains(r#""logprobs":{"content":[{"bytes":[111,107]"#), "{raw}");
+    }
+
+    #[test]
+    fn parses_penalties_and_logit_bias() {
+        assert_eq!(parse_penalty(&Value::Null, "presence_penalty").unwrap(), 0.0);
+        assert_eq!(parse_penalty(&json!(-2.0), "presence_penalty").unwrap(), -2.0);
+        assert_eq!(parse_penalty(&json!(2), "frequency_penalty").unwrap(), 2.0);
+        assert!(parse_penalty(&json!(2.01), "presence_penalty").is_err());
+        assert!(parse_penalty(&json!(-2.5), "frequency_penalty").is_err());
+        assert!(parse_penalty(&json!("0.5"), "presence_penalty").is_err());
+
+        assert!(parse_logit_bias(&Value::Null).unwrap().is_empty());
+        let last = crate::model::VOCAB - 1;
+        let b = parse_logit_bias(&json!({format!("{last}"): -100, "12": 3.5, "7": 0.0, "0": 100.0})).unwrap();
+        assert_eq!(b, vec![(0, 100.0), (12, 3.5), (last as u32, -100.0)]);
+
+        let over = crate::model::VOCAB;
+        assert!(parse_logit_bias(&json!({format!("{over}"): 1.0})).is_err());
+        assert!(parse_logit_bias(&json!({"-1": 1.0})).is_err());
+        assert!(parse_logit_bias(&json!({"abc": 1.0})).is_err());
+        assert!(parse_logit_bias(&json!({"10": 100.1})).is_err());
+        assert!(parse_logit_bias(&json!({"10": -100.1})).is_err());
+        assert!(parse_logit_bias(&json!([1, 2])).is_err());
+    }
+
+    #[test]
+    fn applies_penalties_and_logit_bias_preserving_masked_tokens() {
+        let mut logits = vec![2.0, 5.0, 4.5, 3.0];
+        mask_logits(&mut logits, &[0, 1, 2]); // token 3 -> -inf
+        let p = Params {
+            max_tokens: 16,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 1,
+            first_tokens: None,
+            stop: Vec::new(),
+            logprobs: true,
+            top_logprobs: 2,
+            presence_penalty: 0.6,
+            frequency_penalty: 0.4,
+            logit_bias: vec![(0, 2.5), (3, 100.0)],
+        };
+        assert!(p.has_penalties() && p.has_logit_mods());
+        let mut counts = HashMap::new();
+        counts.insert(1u32, 3u32); // 5.0 - (3 * 0.4 + 0.6) = 3.2
+        counts.insert(2u32, 0u32); // 0 回はペナルティなし (4.5 のまま)
+        apply_logit_mods(&mut logits, &p, &counts);
+
+        assert!((logits[0] - 4.5).abs() < 1e-6); // 2.0 + 2.5
+        assert!((logits[1] - 3.2).abs() < 1e-6);
+        assert!((logits[2] - 4.5).abs() < 1e-6);
+        assert!(logits[3].is_infinite() && logits[3] < 0.0); // マスクされた -inf は維持
+        // 0 と 2 が同値 4.5 なので argmax は小さい ID の 0 を選ぶ
+        assert_eq!(argmax(&logits), 0);
     }
 }

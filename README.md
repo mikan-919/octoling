@@ -88,7 +88,7 @@ prefill の expert の計算を int8 にした commit cd7fe40 では、prefill �
 Strata `v0.2.23` のソース（`docs/INKLING_SM120.md`、`engine/include/strata/core/ink_*.hpp`、`engine/src/inkling2/cuda/ink_*.cuh`）を確認し、RTX 5060 Ti 16 GB（`sm_120`）・SQ-10 で実測したうえで採用・見送りを整理した。品質を変える近似は既定で有効にせず、オプトインに留める。
 
 **採用・実装済み**
-- **QSA Indexer 生成・検証カーネルの coalesced 32-SM 並列化** — `src/gpu.cu` の `qsa_k_proj_small`・`qsa_k_commit_small`・`qsa_q_raw_small`・`qsa_q_norm_small`（および `qsa_emit_k_blk`）で 4,608 バイト跨ぎの非 coalesced 読み込みを解消し、32 CTA に分割して重み読み込みを並列化した（浮動小数点の加算順は単一ワープ内積と同一で出力不変）。無負荷の RTX 5060 Ti 16 GB・SQ-10・`OCTO_CTX=16384` の実測では、8 層合計の QSA キー更新時間（`OCTO_STAMP=1`）が `verify8` で 1,503 µs → 148 µs（10.2 倍高速化）、貪欲法 4 トークン目でも 871 µs → 108 µs に短縮され、32 トークン英文プロンプト → 128 トークン生成（`spec_bench` 2 回計測）で貪欲法 **101.9/102.3 → 110.6/111.6 tok/s（+9.0%）**、DFlash2 投機的デコード **133.3/137.5 → 148.6/152.0 tok/s（+10.9%）** に向上した（19 トークン日本語プロンプト → 128 トークン生成でも貪欲法 111.6/111.7 tok/s、DFlash2 投機的デコード 147.3/150.1 tok/s、`MATCH`）。
+- **QSA Indexer 生成・検証・複数ストリームバッチカーネルの coalesced 32-SM 並列化** — `src/gpu.cu` の `qsa_k_proj_small`・`qsa_k_commit_small`・`qsa_k_proj_batch`・`qsa_k_commit_batch`・`qsa_q_raw_small`・`qsa_q_norm_small`（および `qsa_emit_k_blk`）で 4,608 バイト跨ぎの非 coalesced 読み込みを解消し、32 CTA に分割して重み読み込みを並列化した（浮動小数点の加算順は単一ワープ内積と同一で出力不変）。無負荷の RTX 5060 Ti 16 GB・SQ-10・`OCTO_CTX=16384` の実測では、8 層合計の QSA キー更新時間（`OCTO_STAMP=1`）が `verify8` で 1,503 µs → 148 µs（10.2 倍高速化）、貪欲法 4 トークン目でも 871 µs → 108 µs に短縮され、32 トークン英文プロンプト → 128 トークン生成（`spec_bench` 2 回計測）で貪欲法 **101.9/102.3 → 110.6/111.6 tok/s（+9.0%）**、DFlash2 投機的デコード **133.3/137.5 → 148.6/152.0 tok/s（+10.9%）** に向上した（19 トークン日本語プロンプト → 128 トークン生成でも貪欲法 111.6/111.7 tok/s、DFlash2 投機的デコード 147.3/150.1 tok/s、`MATCH`）。
 - **`OCTO_ADAPT_FETCH=2`（公式重み向け適応型 expert VRAM キャッシュ）** — Strata 0.2.23 の `ink_expert_policy.hpp`・`adapt_coverage_rules.hpp` を `src/gpu.rs` の `XCache` に移植（オプトイン、既定 0）。VRAM 被覆率 15%〜65% の中域では 2 トークン周期・減衰 0.92（それ以外は 4 トークン周期・減衰 0.70）で指数移動平均を更新し、先頭 25% の可動枠をピン留めしたうえで、`usage >= 2.0` かつ `min_gain > 1.5` のヒステリシスを満たす hot expert だけを昇格させて PCIe スラッシングを防ぐ。
 - **下書きモデルの VRAM 常駐ガード（`ink_draft_rule.hpp`）** — 既定の下書きモデル読み込み時に VRAM 空きが 800 MiB 未満なら読み込みを見送り、KV との圧迫や OOM を防ぐ（`OCTO_DRAFT=1` / `dspark` 明示時は強制読み込み）。複数ストリーム同時生成（`n > 1` の `batch_step`）では下書きモデルを自動で切る。
 - **SuffixDrafter（`OCTO_SUFFIX=1`）** — Strata 0.2.23 の 4-way 接尾辞木ドラフタ（`src/suffix.rs`、`min_match=3`・`max_match=32`）を `spec_bench` に加えて `serve`・`chat` の `Engine` にも統合（オプトイン、既定 off）。重みファイル無しで反復パターンの下書きに使える。
@@ -293,6 +293,8 @@ prompt 22 tokens (10 reused, prefill 58 ms), generated 101 tokens (126.2 tok/s, 
 | `reasoning_effort` | 思考の量。下の表 | `high`（0.9） |
 | `max_tokens`・`max_completion_tokens` | 生成するトークン数の上限 | 文脈長の上限 |
 | `temperature`・`top_p`・`top_k` | サンプリングの設定。`temperature` が 0 なら貪欲法 | 1.0・1.0・0（使わない） |
+| `presence_penalty`・`frequency_penalty` | 生成済みトークンへの反復抑制ペナルティ（-2.0〜2.0）。出現済みトークンのロジットから `count * frequency_penalty + presence_penalty` を引く | 0.0・0.0 |
+| `logit_bias` | トークン ID（文字列キー、0〜200057）ごとのロジット加算値（-100.0〜100.0）のオブジェクト | なし |
 | `n` | 1 回のリクエストで生成する候補の数（1〜128）。各候補は独立な種（`seed` から派生）で生成して `choices` に返す | 1 |
 | `seed` | 乱数の種 | 時刻から決める |
 | `logprobs`・`top_logprobs` | `logprobs` を `true` にすると、生成した各トークンの対数確率を `choices[].logprobs`（本文は `content`、思考があるときは `reasoning_content`）に返す。`top_logprobs`（0〜20）で各位置の上位候補も返す | `false`・`0` |
@@ -413,7 +415,7 @@ SQ-10 の expert は、量子化したまま GPU で展開してテンソルコ�
 
 - 文章だけを扱います。`content` に画像などの文章以外の部分があると HTTP 400 を返します。
 - モデルは Inkling-2 Mini だけです。
-- サンプリング・出力指定は `temperature`・`top_p`・`top_k`・`seed`・`stop`・`n`・`logprobs`・`top_logprobs`・`response_format` です。`presence_penalty`・`frequency_penalty`・`logit_bias` などは無視します。
+- サンプリング・出力指定は `temperature`・`top_p`・`top_k`・`presence_penalty`・`frequency_penalty`・`logit_bias`・`seed`・`stop`・`n`・`logprobs`・`top_logprobs`・`response_format` です。`user`・`service_tier` などその他の付帯項目は無視します。
 - `response_format` は `{"type": "text"}` と `{"type": "json_object"}` を受け付けます。`json_object` は生成後の本文を JSON オブジェクトとして検証し、検証に失敗したときは HTTP 400（`invalid JSON: ...`）を返します（トークン選択の文法強制はしないため、プロンプトでも JSON 出力を指示してください）。`{"type": "json_schema", ...}` は無視せず HTTP 400 を返します。
 - 投機的デコードの出力は、下書きなしの貪欲法の出力と同じとは限りません。確かめる計算（複数トークン）と1トークンずつの計算で足し算の順番が違い、第1候補と第2候補の差が小さい所で選ぶトークンが変わることがあります。
 - 認証はありません。外から接続できるアドレスで待ち受ける時は注意してください。
